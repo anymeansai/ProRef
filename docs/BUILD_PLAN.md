@@ -1,6 +1,6 @@
 # ProRef build plan
 
-Status: plan only. No code is written until this is approved.
+Status: approved by the owner on 15 December 2026, with the recommendation taken for every open question (section 6). Milestone 0, the shell, is built; see the README for where the build stands.
 "ProRef" is the working title taken from the repo name (see question Q4).
 
 How to read this:
@@ -558,6 +558,8 @@ I cannot listen. Every check above is a measurement. See R2 for how listening is
 ## 6. Risks and open questions
 
 ### Questions that need your answer
+
+Answered on 15 December 2026: build with the recommendations below. Q1 has its product ID; Q2 (the stem model's licence) still needs a go/no-go when milestone 6 starts, and Q6 (listening material) an upload when milestone 2 starts.
 
 **Q1. Store product.** Partly answered. Product ID supplied by the owner: `prod_VogR9uRJf6XFHl`. ProRef accepts only this ID.
 Still open:

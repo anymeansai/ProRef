@@ -122,9 +122,9 @@ juce_add_plugin(ProRef
     IS_MIDI_EFFECT              FALSE
     # The key panel needs the keyboard: on a Mac, JUCE puts a plug-in view that does not ask for it in
     # the host's window as one that ignores key presses, so a key could only be pasted from the field's
-    # menu, never typed.
-    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    AU_MAIN_TYPE                kAudioUnitType_Effect
+    # menu, never typed. A build that needs no activation leaves the keyboard to the host (the space
+    # bar starts and stops the transport there).
+    EDITOR_WANTS_KEYBOARD_FOCUS ${PROREF_REQUIRE_ACTIVATION}
     VST3_CATEGORIES             Fx Mastering Analyzer
     COPY_PLUGIN_AFTER_BUILD     ${PROREF_COPY_PLUGIN_AFTER_BUILD})
 
