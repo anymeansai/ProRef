@@ -1,9 +1,11 @@
 // The UI snapshot tool: ProRefSnapshot <output folder>
 //
-// Renders the interface to PNG files without putting a window on screen: the whole window as it
-// opens, the window waiting for a licence key, and the knob on its own (the part the rest of the
-// skin is built around). Nothing reaches the network or the user's own settings.
+// Renders the interface to PNG files without putting a window on screen: the window at work (a
+// mix playing, a reference loaded and heard), the window as it first opens, the window waiting for
+// a licence key, and the knob on its own (the part the rest of the skin is built around). Nothing
+// reaches the network or the user's own settings.
 
+#include "Parameters.h"
 #include "PluginProcessor.h"
 #include "licensing/Activation.h"
 #include "licensing/MachineId.h"
@@ -11,10 +13,14 @@
 #include "ui/Knob.h"
 #include "ui/LookAndFeel.h"
 
+#include "reference/Files.h"
+
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <cmath>
 #include <cstdio>
 #include <memory>
+#include <random>
 
 namespace
 {
@@ -35,6 +41,88 @@ namespace
     void pump (int milliseconds)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (milliseconds);
+    }
+
+    /** Something with the shape of music, for the pictures: noise that falls with frequency
+        (`tilt`: 0 is pink, more is darker), a bass note and a few tones, in a verse, a louder
+        chorus and a verse again.
+    */
+    signals::Stereo music (double sampleRate, double seconds, std::uint32_t seed, double tilt, double peak, bool sections)
+    {
+        signals::Stereo out;
+        const auto count = static_cast<int> (sampleRate * seconds);
+        out.left.resize (static_cast<size_t> (count));
+        out.right.resize (static_cast<size_t> (count));
+
+        std::mt19937 random (seed);
+        std::uniform_real_distribution<double> white (-1.0, 1.0);
+
+        // Pink noise: white noise through a few one-pole filters, summed (Paul Kellet's weights).
+        struct Pink
+        {
+            double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+
+            double next (double w)
+            {
+                b0 = 0.99765 * b0 + w * 0.0990460;
+                b1 = 0.96300 * b1 + w * 0.2965164;
+                b2 = 0.57000 * b2 + w * 1.0526913;
+                return (b0 + b1 + b2 + w * 0.1848) * 0.22;
+            }
+        };
+
+        Pink pinkLeft, pinkRight, pinkMid;
+        auto darkLeft = 0.0, darkRight = 0.0;
+        const auto darkCoefficient = std::exp (-2.0 * 3.14159265358979 * 900.0 / sampleRate);
+        const auto twoPi = 2.0 * 3.14159265358979;
+
+        for (int i = 0; i < count; ++i)
+        {
+            const auto t = i / sampleRate;
+            const auto mid = pinkMid.next (white (random));
+            auto l = mid + 0.45 * pinkLeft.next (white (random));
+            auto r = mid + 0.45 * pinkRight.next (white (random));
+
+            // Darker: some of the top taken away.
+            darkLeft = darkCoefficient * darkLeft + (1.0 - darkCoefficient) * l;
+            darkRight = darkCoefficient * darkRight + (1.0 - darkCoefficient) * r;
+            l = (1.0 - tilt) * l + tilt * 2.2 * darkLeft;
+            r = (1.0 - tilt) * r + tilt * 2.2 * darkRight;
+
+            // A bass note on every beat, and two held tones.
+            const auto beat = std::fmod (t, 0.5);
+            const auto bass = 0.55 * std::exp (-beat * 9.0) * std::sin (twoPi * 55.0 * t);
+            const auto tones = 0.05 * std::sin (twoPi * 440.0 * t) + 0.035 * std::sin (twoPi * 1320.0 * t);
+
+            auto level = 1.0;
+
+            if (sections)
+            {
+                const auto chorus = t > seconds * 0.36 && t < seconds * 0.74;
+                level = chorus ? 1.0 : 0.42;
+                level *= 0.82 + 0.18 * std::exp (-beat * 6.0);
+            }
+
+            out.left[static_cast<size_t> (i)] = static_cast<float> (peak * level * (l + bass + tones));
+            out.right[static_cast<size_t> (i)] = static_cast<float> (peak * level * (r + bass + tones));
+        }
+
+        return out;
+    }
+
+    void play (proref::Processor& processor, const signals::Stereo& s)
+    {
+        constexpr int blockSize = 512;
+        juce::AudioBuffer<float> block (2, blockSize);
+        juce::MidiBuffer midi;
+
+        for (int start = 0; start + blockSize <= s.size(); start += blockSize)
+        {
+            block.copyFrom (0, 0, s.left.data() + start, blockSize);
+            block.copyFrom (1, 0, s.right.data() + start, blockSize);
+            processor.processBlock (block, midi);
+            processor.getAnalysis().drain();
+        }
     }
 
     /** A transport that is never asked: the locked window is only drawn. */
@@ -147,13 +235,52 @@ int main (int argc, char* argv[])
         ok = writePng (sheet.createComponentSnapshot (sheet.getLocalBounds(), true, 2.0f), folder.getChildFile ("knob-states.png")) && ok;
     }
 
-    // The window as it opens.
+    // The window at work: my mix has played for half a minute, a reference is loaded with its
+    // region on the chorus, and B is being heard.
+    {
+        constexpr double rate = 48000.0;
+        files::TempFolder temp;
+        const auto file = temp.folder.getChildFile ("Summer Chorus (Master).wav");
+        ok = files::write (file, music (rate, 95.0, 7, 0.0, 0.44, true), rate) && ok;
+
+        proref::Processor processor;
+        processor.setPlayConfigDetails (2, 2, rate, 512);
+        processor.prepareToPlay (rate, 512);
+
+        std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+        editor->setSize (proref::Editor::baseWidth, proref::Editor::baseHeight);
+
+        processor.getReferences().load (0, file);
+        ok = processor.getReferences().waitUntilLoaded (30000) && ok;
+        pump (50);
+        processor.getReferences().findLoudest();
+        pump (50);
+
+        const auto mine = music (rate, 34.0, 21, 0.42, 0.21, false);
+        play (processor, mine);
+
+        if (auto* listen = processor.getState().getParameter (proref::params::id::listenB))
+            listen->setValueNotifyingHost (1.0f);
+
+        signals::Stereo more;
+        more.left.assign (mine.left.begin(), mine.left.begin() + static_cast<int> (rate * 4.0));
+        more.right.assign (mine.right.begin(), mine.right.begin() + static_cast<int> (rate * 4.0));
+        play (processor, more);
+
+        pump (150);
+        ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window.png")) && ok;
+
+        editor.reset();
+        processor.releaseResources();
+    }
+
+    // The window as it first opens: nothing played, nothing loaded.
     {
         proref::Processor processor;
         std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
         editor->setSize (proref::Editor::baseWidth, proref::Editor::baseHeight);
         pump (50);
-        ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window.png")) && ok;
+        ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window-empty.png")) && ok;
     }
 
     // The window waiting for a licence key.

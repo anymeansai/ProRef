@@ -398,6 +398,7 @@ void LoudnessMeter::resetIntegrated() noexcept
     rangeEnergy.fill (0.0);
     rangeCount.fill (0);
     peakMax = 0.0f;
+    sinceReset = 0;
 }
 
 int LoudnessMeter::binFor (double lufs) noexcept
@@ -434,6 +435,7 @@ void LoudnessMeter::finishSubBlock() noexcept
     subPeaks[static_cast<size_t> (subIndex)] = subPeak;
     subIndex = (subIndex + 1) % subBlocksPerShortTerm;
     ++subCount;
+    sinceReset = std::min (sinceReset + 1, subBlocksPerShortTerm);
 
     peakMax = std::max (peakMax, subPeak);
     subEnergy = 0.0;
@@ -453,7 +455,9 @@ void LoudnessMeter::finishSubBlock() noexcept
         return sum / blocks;
     };
 
-    if (subCount >= subBlocksPerMomentary)
+    // What is gathered since the last reset is made of audio since then only: a block that still
+    // holds some from before is left out.
+    if (sinceReset >= subBlocksPerMomentary)
     {
         const auto energy = meanOfLast (subBlocksPerMomentary);
         const auto lufs = energyToLufs (energy);
@@ -470,7 +474,7 @@ void LoudnessMeter::finishSubBlock() noexcept
         }
     }
 
-    if (subCount >= subBlocksPerShortTerm)
+    if (sinceReset >= subBlocksPerShortTerm)
     {
         const auto energy = meanOfLast (subBlocksPerShortTerm);
         const auto lufs = energyToLufs (energy);

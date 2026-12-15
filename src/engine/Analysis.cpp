@@ -6,6 +6,9 @@ namespace proref::engine
 Analysis::Analysis()
     : juce::Thread ("ProRef analysis")
 {
+    // Before any audio: nothing on the traces.
+    spectra.mineLive.fill (dsp::LiveTrace::floorDb);
+    spectra.referenceLive.fill (dsp::LiveTrace::floorDb);
 }
 
 Analysis::~Analysis()

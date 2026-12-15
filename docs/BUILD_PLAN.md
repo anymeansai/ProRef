@@ -454,6 +454,22 @@ Time is given in my working sessions. A session is one sitting in this chat. Eac
 
 Total: roughly 16–20 sessions.
 
+### M1 as built: where it differs from this plan
+
+M1 is done. These are the places where what was built is not what sections 1 to 3 say, and why.
+
+| Plan | Built | Why |
+|---|---|---|
+| Reference meters after the match gain | The reference is measured before the match gain | The meters show the reference as it is in its file; the level it is played at has its own read-out |
+| Resampler with 32 taps | 64 zero crossings a side (128 taps), 110 dB | Measured: 32 taps could not hold ±0.01 dB to 19 kHz |
+| Match direction: reference to me, me to reference, both to a target | Only the reference moves | A, my mix, stays bit-exact, which is what a referencing tool is trusted for. The other directions belong with the limiter's loudness target (M7) |
+| Three curves: input, output, reference | Two: my mix and the reference | Until the EQ exists (M2) input and output are the same signal |
+| Profile cache on disk | The profile is saved in the session | A session then opens with its references' measurements even when a file has gone missing; the disk cache comes with the stem cache (M6) |
+| Stereo analyzer (width, correlation) | Not in M1 | Arrives with the stereo match (M4), where it is used |
+| A/B switch in the header | In the top row of the panel | One component covers everything a locked plug-in must not offer |
+
+Added beyond the plan: the gap is drawn at equal loudness (the reference's curve is moved until both would measure the same, so the gap is a difference in tone); the reference's curve has a band showing where its spectrum stayed for nine tenths of the time; "Find loudest" puts the region on the loudest twenty seconds; a reset of the meters starts from audio after the reset only.
+
 **No placeholder DSP**: a module that is not finished is not in the build and not on the screen. M1's window shows only the referencing parts.
 
 **State from M1 on**: parameters, references (path, hash, region, gain, profile), match results, window scale. Saved with a version number; damaged state loads defaults and never crashes.

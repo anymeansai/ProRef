@@ -7,6 +7,7 @@
 
 namespace proref
 {
+class Processor;
 namespace licensing { class Activation; }
 namespace update { class UpdateChecker; }
 
@@ -22,7 +23,7 @@ inline constexpr int numThemes = 1;
 
 inline constexpr ThemeId defaultTheme = ThemeId::ember;
 
-/** The plug-in window. Depends only on the parameter tree, not on the processor class.
+/** The plug-in window: the header, and under it the referencing panel (ui/ReferencingPanel.h).
 
     Given an activation, the window shows the key panel over the controls for as long as this
     computer is not activated, and offers "Deactivate this computer…" in the settings menu once it
@@ -38,9 +39,9 @@ inline constexpr ThemeId defaultTheme = ThemeId::ember;
 class Editor final : public juce::AudioProcessorEditor
 {
 public:
-    Editor (juce::AudioProcessor&, juce::AudioProcessorValueTreeState&,
-            std::shared_ptr<licensing::Activation> activation = nullptr,
-            std::shared_ptr<update::UpdateChecker> updateChecker = nullptr);
+    explicit Editor (Processor&,
+                     std::shared_ptr<licensing::Activation> activation = nullptr,
+                     std::shared_ptr<update::UpdateChecker> updateChecker = nullptr);
     ~Editor() override;
 
     /** The size of the window at 100 %, in logical pixels. */

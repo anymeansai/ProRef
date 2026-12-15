@@ -137,6 +137,10 @@ PROREF_TEST (editorLockedShowsTheKeyPanel)
     CHECK (i.get ("settings")->isVisible());
     CHECK (! i.menuOffersDeactivate());
 
+    // The keys that switch what is heard do nothing either.
+    CHECK (! i.content()->keyPressed (juce::KeyPress ('b', juce::ModifierKeys(), 'b')));
+    CHECK (i.processor.getState().getRawParameterValue (proref::params::id::listenB)->load() < 0.5f);
+
     // For a screen reader: the panel, the field, the button and what is said have names.
     CHECK (i.panel()->getTitle() == "Activate ProRef");
     CHECK (i.field()->getTitle() == "Licence key");

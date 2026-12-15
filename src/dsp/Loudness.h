@@ -173,6 +173,7 @@ private:
     int recentIndex = 0;
     int recentFill = 0;
 
+    int sinceReset = 0;             // sub-blocks since the integrated figures were last reset, up to three seconds' worth
     float peakMax = 0.0f;
 };
 

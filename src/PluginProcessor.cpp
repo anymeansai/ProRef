@@ -157,7 +157,7 @@ void Processor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::Mi
 
 juce::AudioProcessorEditor* Processor::createEditor()
 {
-    return new Editor (*this, state, activation, updateChecker);
+    return new Editor (*this, activation, updateChecker);
 }
 
 void Processor::getStateInformation (juce::MemoryBlock& destData)

@@ -4,6 +4,8 @@
 #include "HeaderControls.h"
 #include "LookAndFeel.h"
 #include "Preferences.h"
+#include "PluginProcessor.h"
+#include "ReferencingPanel.h"
 #include "UpdateNotice.h"
 #include "licensing/Activation.h"
 #include "update/UpdateChecker.h"
@@ -39,44 +41,13 @@ namespace
     constexpr int checkForUpdatesMenuId = Editor::checkForUpdatesMenuItemId;
 
     //==============================================================================
-    /** Everything under the header. In this build that is the bare chassis and one line saying
-        what the build does: no control is shown before the module behind it exists.
-    */
-    class Controls final : public juce::Component
-    {
-    public:
-        explicit Controls (ui::Skin& skinToUse)
-            : skin (skinToUse)
-        {
-            setInterceptsMouseClicks (false, true);
-            setTitle ("ProRef");
-        }
-
-        void paint (juce::Graphics& g) override
-        {
-            const auto centre = getLocalBounds().toFloat().getCentre();
-            const auto& theme = skin.getTheme();
-
-            skin.drawText (g, ui::TextRole::label, "AUDIO PASSES THROUGH UNCHANGED", centre.x, centre.y - 9.0f,
-                           juce::Justification::horizontallyCentred, theme.soft);
-            skin.drawText (g, ui::TextRole::tooltip, juce::String ("Shell build ") + PROREF_VERSION_STRING, centre.x, centre.y + 11.0f,
-                           juce::Justification::horizontallyCentred, theme.soft.withAlpha (0.7f));
-        }
-
-    private:
-        ui::Skin& skin;
-
-        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Controls)
-    };
-
-    //==============================================================================
     /** The whole interface at its design size. The editor scales it to fit the window. */
     class Content final : public juce::Component
     {
     public:
-        Content (ui::Skin& skinToUse, const std::shared_ptr<licensing::Activation>& activation, bool withUpdateNotice)
+        Content (ui::Skin& skinToUse, Processor& processor, const std::shared_ptr<licensing::Activation>& activation, bool withUpdateNotice)
             : settingsButton (skinToUse),
-              controls (skinToUse),
+              controls (skinToUse, processor),
               skin (skinToUse)
         {
             setOpaque (true);
@@ -212,6 +183,8 @@ namespace
         {
             resized();
 
+            controls.themeChanged();
+
             if (activationPanel != nullptr)
                 activationPanel->themeChanged();
 
@@ -334,11 +307,15 @@ namespace
                 return true;
             }
 
+            // A and B switch what is heard, 1 to 8 choose a reference, wherever the focus is.
+            if (controls.isEnabled())
+                return controls.handleKey (key);
+
             return false;
         }
 
         ui::SettingsButton settingsButton;
-        Controls controls;
+        ui::ReferencingPanel controls;
         std::unique_ptr<ui::ActivationPanel> activationPanel;     // with an activation only
         std::unique_ptr<ui::DeactivatePanel> deactivatePanel;
         std::unique_ptr<ui::UpdateNotice> updateNotice;           // with an update check only
@@ -360,13 +337,13 @@ struct Editor::Impl final : private ui::Preferences::Listener,
                             private update::UpdateChecker::Listener,
                             private juce::MouseListener
 {
-    Impl (Editor& owner, std::shared_ptr<licensing::Activation> activationToUse,
+    Impl (Editor& owner, Processor& processor, std::shared_ptr<licensing::Activation> activationToUse,
           std::shared_ptr<update::UpdateChecker> updateCheckerToUse)
         : editor (owner),
           activation (std::move (activationToUse)),
           updateChecker (std::move (updateCheckerToUse)),
           lookAndFeel (std::make_shared<ui::ProRefLookAndFeel>()),
-          content (lookAndFeel->getSkin(), activation, updateChecker != nullptr)
+          content (lookAndFeel->getSkin(), processor, activation, updateChecker != nullptr)
     {
         theme = preferences->getTheme();
         lookAndFeel->setTheme (theme);
@@ -609,17 +586,14 @@ struct Editor::Impl final : private ui::Preferences::Listener,
 };
 
 //==============================================================================
-Editor::Editor (juce::AudioProcessor& p, juce::AudioProcessorValueTreeState& state,
+Editor::Editor (Processor& p,
                 std::shared_ptr<licensing::Activation> activation,
                 std::shared_ptr<update::UpdateChecker> updateChecker)
     : AudioProcessorEditor (p)
 {
     JUCE_ASSERT_MESSAGE_THREAD
 
-    // The parameters are not shown yet: the first control arrives with the first module.
-    juce::ignoreUnused (state);
-
-    impl = std::make_unique<Impl> (*this, std::move (activation), std::move (updateChecker));
+    impl = std::make_unique<Impl> (*this, p, std::move (activation), std::move (updateChecker));
 
     setOpaque (true);
 

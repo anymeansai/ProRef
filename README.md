@@ -6,7 +6,14 @@ One plug-in for four jobs: A/B referencing at matched loudness, a spectrum overl
 
 ## Status
 
-Milestone 0 of 8: the shell. The plug-in loads, passes audio through bit for bit with no latency, saves and restores its state, checks a licence key against the AnyMeans store when the build asks for one, and checks for updates. No module of the processing chain is in the build yet: each arrives in its own milestone, finished, or not at all.
+Milestone 1 of 8: referencing. The plug-in is a complete referencing tool with no latency:
+
+- eight reference slots (WAV, AIFF, FLAC, Ogg), loaded by the Load key or by dropping files on the window, with a region chosen on the waveform;
+- instant A/B at matched loudness, click-free, with a trim on top; A, your mix, passes through bit for bit;
+- loudness (short-term, integrated, range), true peak and peak-to-loudness ratio for both sides;
+- an analyzer with your mix and the reference over each other, and the gap between them shaded.
+
+It saves all of that with the session, checks a licence key against the AnyMeans store, and checks for updates. No module of the processing chain is in the build yet: each arrives in its own milestone, finished, or not at all.
 
 The build plan, with the architecture, the DSP choices, the test plan and the milestones, is in [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md).
 
@@ -33,6 +40,9 @@ Every push is built, tested, validated (pluginval at strictness 10, Apple's `auv
 | Path | Holds |
 | --- | --- |
 | `src/PluginProcessor.*`, `src/Parameters.*` | The plug-in and its parameters |
+| `src/dsp/` | Loudness and true peak, spectra, resampling, FFT |
+| `src/reference/` | Reference files: loading, slots, regions, the player |
+| `src/engine/` | The measuring thread, the A/B switch and what passes audio between threads |
 | `src/ui/` | The window and the Ember skin shared by the AnyMeans plug-ins |
 | `src/licensing/`, `src/update/` | Licence activation and the daily update check |
 | `tests/` | The tests: the processor as a host drives it, activation, updates, the window |
