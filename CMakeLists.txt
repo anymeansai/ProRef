@@ -69,6 +69,8 @@ file(GLOB_RECURSE PROREF_UI_SOURCES   CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_
 file(GLOB         PROREF_FONT_ASSETS  CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/*.ttf")
 file(GLOB         PROREF_LICENSING_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/licensing/*.cpp")
 file(GLOB         PROREF_UPDATE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/update/*.cpp")
+file(GLOB         PROREF_REFERENCE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/reference/*.cpp")
+file(GLOB         PROREF_ENGINE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.cpp")
 
 set(PROREF_COMMON_DEFINITIONS
     JUCE_WEB_BROWSER=0
@@ -85,6 +87,15 @@ add_library(ProRefMonocypher STATIC
     third_party/monocypher/monocypher-ed25519.c)
 target_include_directories(ProRefMonocypher SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher")
 set_target_properties(ProRefMonocypher PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+
+# PFFFT (FFTPACK's licence; third_party/pffft/LICENCE.md): every FFT. Built as it comes, without the
+# project's warnings. It picks SSE or NEON by itself, per architecture of a universal build.
+add_library(ProRefPffft STATIC third_party/pffft/pffft.c)
+target_include_directories(ProRefPffft SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pffft")
+set_target_properties(ProRefPffft PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+if(NOT MSVC)
+    target_compile_options(ProRefPffft PRIVATE -w)
+endif()
 
 juce_add_binary_data(ProRefAssets
     HEADER_NAME ProRefAssets.h
@@ -133,6 +144,8 @@ target_sources(ProRef PRIVATE
     src/PluginProcessor.cpp
     src/Parameters.cpp
     ${PROREF_DSP_SOURCES}
+    ${PROREF_REFERENCE_SOURCES}
+    ${PROREF_ENGINE_SOURCES}
     ${PROREF_UI_SOURCES}
     ${PROREF_LICENSING_SOURCES}
     ${PROREF_UPDATE_SOURCES})
@@ -145,6 +158,8 @@ target_link_libraries(ProRef
     PRIVATE
         ProRefAssets
         ProRefMonocypher
+        ProRefPffft
+        juce::juce_audio_formats
         juce::juce_audio_processors
         juce::juce_cryptography
         juce::juce_dsp
@@ -162,6 +177,8 @@ set(PROREF_PLUGIN_SOURCES
     src/PluginProcessor.cpp
     src/Parameters.cpp
     ${PROREF_DSP_SOURCES}
+    ${PROREF_REFERENCE_SOURCES}
+    ${PROREF_ENGINE_SOURCES}
     ${PROREF_UI_SOURCES}
     ${PROREF_LICENSING_SOURCES}
     ${PROREF_UPDATE_SOURCES})
@@ -180,6 +197,8 @@ function(proref_add_console_app target)
         PRIVATE
             ProRefAssets
             ProRefMonocypher
+            ProRefPffft
+            juce::juce_audio_formats
             juce::juce_audio_processors
             juce::juce_cryptography
             juce::juce_dsp
@@ -191,6 +210,8 @@ endfunction()
 if(PROREF_BUILD_TESTS)
     file(GLOB PROREF_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp"
                                                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/processor/*.cpp"
+                                                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dsp/*.cpp"
+                                                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/*.cpp"
                                                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/activation/*.cpp"
                                                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/*.cpp")
 

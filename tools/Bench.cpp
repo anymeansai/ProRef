@@ -6,9 +6,14 @@
 // times its budget (docs/BUILD_PLAN.md, 5.6), so that a build that became slow fails.
 //
 // Each module that is added gets a row of its own here, measured with the others switched off.
+// The figures are the audio thread's: the loudness meters and spectra run on another thread.
 
+#include "Parameters.h"
 #include "PluginProcessor.h"
+#include "dsp/Loudness.h"
+#include "dsp/Spectrum.h"
 
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <algorithm>
@@ -86,6 +91,50 @@ namespace
     }
 }
 
+namespace
+{
+    /** Everything the analysis thread works out, for both sides at once with the window open: two
+        loudness meters, two live traces and the long-term spectrum.
+    */
+    double measuringPercent (const juce::AudioBuffer<float>& source, int runs)
+    {
+        std::vector<double> results;
+
+        for (int run = 0; run < runs; ++run)
+        {
+            proref::dsp::LoudnessMeter mine, reference;
+            proref::dsp::LiveTrace mineTrace, referenceTrace;
+            proref::dsp::LongTermFramer framer;
+            mine.prepare (sampleRate);
+            reference.prepare (sampleRate);
+            mineTrace.prepare (sampleRate);
+            referenceTrace.prepare (sampleRate);
+            framer.prepare (sampleRate);
+            double sink = 0.0;
+
+            const auto start = std::chrono::steady_clock::now();
+
+            for (int position = 0; position + blockSize <= source.getNumSamples(); position += blockSize)
+            {
+                const auto* l = source.getReadPointer (0) + position;
+                const auto* r = source.getReadPointer (1) + position;
+                mine.process (l, r, blockSize);
+                reference.process (r, l, blockSize);
+                mineTrace.process (l, r, blockSize);
+                referenceTrace.process (r, l, blockSize);
+                framer.process (l, r, blockSize, [&sink] (const proref::dsp::GridSpectrum& frame, bool) { sink += frame[100]; });
+            }
+
+            sink += mine.read().integrated + reference.read().integrated;
+            const std::chrono::duration<double> taken = std::chrono::steady_clock::now() - start;
+            results.push_back (100.0 * taken.count() / (static_cast<double> (source.getNumSamples()) / sampleRate) + (std::isnan (sink) ? 0.0 : 0.0));
+        }
+
+        std::sort (results.begin(), results.end());
+        return results[results.size() / 2];
+    }
+}
+
 int main (int argc, char* argv[])
 {
     const juce::ScopedJuceInitialiser_GUI gui;
@@ -93,8 +142,39 @@ int main (int argc, char* argv[])
     const auto seconds = argc > 1 ? juce::jlimit (1, 600, juce::String (argv[1]).getIntValue()) : 60;
     const auto runs = argc > 2 ? juce::jlimit (1, 25, juce::String (argv[2]).getIntValue()) : 5;
 
+    // A reference for the rows that play one: half a minute of the same kind of noise, as a file.
+    const auto referenceFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                   .getChildFile ("ProRefBench-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".wav");
+
+    {
+        const auto audio = programNoise (static_cast<int> (sampleRate) * 30);
+        std::unique_ptr<juce::OutputStream> stream = referenceFile.createOutputStream();
+        juce::WavAudioFormat wav;
+        const auto writer = stream != nullptr
+            ? wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (sampleRate).withNumChannels (2).withBitsPerSample (24))
+            : nullptr;
+
+        if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples()))
+        {
+            std::printf ("Could not write the reference file for the benchmark.\n");
+            return 1;
+        }
+    }
+
+    const auto withReference = [&referenceFile] (proref::Processor& p, bool listenToIt)
+    {
+        p.getReferences().load (0, referenceFile);
+        p.getReferences().waitUntilLoaded (60000);
+
+        if (auto* parameter = p.getState().getParameter (proref::params::id::listenB))
+            parameter->setValueNotifyingHost (listenToIt ? 1.0f : 0.0f);
+    };
+
+    // The audio thread's share only: the measuring runs on a thread of its own, beside it.
     const Row rows[] = {
-        { "Shell (pass-through)", 0.5, [] (proref::Processor&) {} },
+        { "No reference", 1.0, [] (proref::Processor&) {} },
+        { "Reference loaded, listening to A", 1.0, [&withReference] (proref::Processor& p) { withReference (p, false); } },
+        { "Listening to B (reference, level-matched)", 1.0, [&withReference] (proref::Processor& p) { withReference (p, true); } },
     };
 
     const auto source = programNoise (static_cast<int> (sampleRate) * seconds);
@@ -112,6 +192,15 @@ int main (int argc, char* argv[])
         std::printf ("| %s | %.3f | %.1f | %s |\n", row.name, percent, row.budgetPercent, ok ? "ok" : "OVER");
     }
 
+    {
+        constexpr double budget = 5.0;
+        const auto percent = measuringPercent (source, runs);
+        const auto ok = percent <= budget * failAt;
+        failed = failed || ! ok;
+        std::printf ("| Measuring: meters and spectra (own thread, not audio) | %.3f | %.1f | %s |\n", percent, budget, ok ? "ok" : "OVER");
+    }
+
+    referenceFile.deleteFile();
     std::fflush (stdout);
     return failed ? 1 : 0;
 }

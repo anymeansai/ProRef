@@ -1,6 +1,10 @@
 #pragma once
 
+#include "engine/Analysis.h"
+#include "engine/Monitor.h"
 #include "licensing/Activation.h"
+#include "reference/ReferenceLibrary.h"
+#include "reference/ReferencePlayer.h"
 #include "update/UpdateChecker.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -12,8 +16,10 @@ namespace proref
 
 /** The plug-in. Stereo in, stereo out.
 
-    This is the shell: the audio passes through bit for bit and nothing is delayed. Each module
-    of the build plan (docs/BUILD_PLAN.md) is added here in its own milestone.
+    As it stands it is a referencing tool: A is my signal, which passes through bit for bit and
+    undelayed; B is a reference track, brought to my loudness; both are measured all the time.
+    Each processing module of the build plan (docs/BUILD_PLAN.md) is added here in its own
+    milestone.
 */
 class Processor final : public juce::AudioProcessor
 {
@@ -80,6 +86,18 @@ public:
     /** True while the plug-in waits to be activated. Any thread, lock-free. */
     bool isLocked() const noexcept { return activation != nullptr && ! activation->isActivated(); }
 
+    /** The reference slots, the player of the active one, the measurements and the A/B switch. */
+    reference::ReferenceLibrary& getReferences() noexcept { return references; }
+    reference::ReferencePlayer& getPlayer() noexcept { return player; }
+    engine::Analysis& getAnalysis() noexcept { return analysis; }
+    const engine::Monitor& getMonitor() const noexcept { return monitor; }
+
+    /** The gain the level match gives the reference right now, in dB, without the trim; and
+        whether it has what it needs to work it out (my loudness and the reference's).
+    */
+    float getMatchGainDb() const noexcept { return matchGainDb.load (std::memory_order_acquire); }
+    bool isMatchKnown() const noexcept { return matchKnown.load (std::memory_order_acquire); }
+
 private:
     void render (juce::AudioBuffer<float>&, bool forceBypass) noexcept;
 
@@ -88,6 +106,21 @@ private:
     juce::AudioProcessorValueTreeState state;
 
     juce::AudioParameterBool* bypassParam = nullptr;
+    std::atomic<float>* listenB = nullptr;
+    std::atomic<float>* levelMatch = nullptr;
+    std::atomic<float>* referenceTrim = nullptr;
+    std::atomic<float>* monitorMode = nullptr;
+    std::atomic<float>* playMode = nullptr;
+
+    reference::ReferencePlayer player;                  // before the library, which feeds it
+    reference::ReferenceLibrary references { player };
+    engine::Analysis analysis;
+    engine::Monitor monitor;
+
+    juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time
+    int chunkSize = 512;
+    std::atomic<float> matchGainDb { 0.0f };
+    std::atomic<bool> matchKnown { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Processor)
 };
