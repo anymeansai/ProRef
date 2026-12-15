@@ -10,7 +10,7 @@
 
 #include <cstring>
 #include <limits>
-#include <vector>
+#include <new>
 
 namespace
 {
@@ -210,15 +210,18 @@ PROREF_TEST (audioThreadDoesNotAllocate)
 
     CHECK (counted == 0);
 
-    // The counter itself counts.
+    // The counter itself counts. (The operators are called by name: a compiler may leave out the
+    // allocation of a new-expression whose memory it can see is never needed, and clang does.)
     {
         const test::AllocationCount allocations;
-        const std::vector<int> something (64, 1);
+        void* plain = ::operator new (64);
+        void* aligned = ::operator new (64, std::align_val_t (64));
         counted = allocations.count();
-        CHECK (something.size() == 64);
+        ::operator delete (aligned, std::align_val_t (64));
+        ::operator delete (plain);
     }
 
-    CHECK (counted >= 1);
+    CHECK (counted == 2);
 }
 
 PROREF_TEST (stateSurvivesSaveAndReload)

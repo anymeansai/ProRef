@@ -469,7 +469,7 @@ jobs:
 
           # And the uninstaller takes all of it away again. (It hands over to a copy of itself and
           # returns at once, so wait for the files to go.)
-          uninstaller=("/c/ProgramData/AnyMeans/ProRef/uninstall/unins000.exe)
+          uninstaller=("/c/ProgramData/AnyMeans/ProRef/uninstall/unins000.exe")
           test -f "${uninstaller[0]}"
           "${uninstaller[0]}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
           for _ in $(seq 1 30); do
