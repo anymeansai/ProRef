@@ -1,0 +1,494 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            cmake_args: '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64'
+            pluginval_zip: pluginval_macOS.zip
+            pluginval_bin: pluginval.app/Contents/MacOS/pluginval
+          - name: Windows
+            os: windows-2022
+            cmake_args: ''
+            pluginval_zip: pluginval_Windows.zip
+            pluginval_bin: pluginval.exe
+          # Linux is switched off. Uncomment this entry to build it again.
+          # - name: Linux
+          #   os: ubuntu-22.04
+          #   cmake_args: ''
+          #   pluginval_zip: pluginval_Linux.zip
+          #   pluginval_bin: pluginval
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libfreetype6-dev libfontconfig1-dev xvfb
+
+      # Configuring downloads JUCE from GitHub, which occasionally fails: try three times.
+      - name: Configure
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "${{ matrix.cmake_args }}"; then
+              exit 0
+            fi
+            echo "::warning::Configure failed (attempt $attempt of 3)."
+            rm -rf build
+            sleep 30
+          done
+          exit 1
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Tests
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      # The macOS build is universal but the runner is Apple Silicon, so the tests above ran
+      # the arm64 half only. Run them again on the Intel half under Rosetta.
+      - name: Tests on the Intel half (Rosetta)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          tests=$(find build -type f -name ProRefTests | head -n 1)
+          test -n "$tests"
+          if arch -x86_64 /usr/bin/true 2> /dev/null; then
+            arch -x86_64 "$tests"
+          else
+            echo "::warning::Rosetta is not available on this runner; the Intel half was not tested."
+          fi
+
+      # How much of one core the audio thread needs, against the budgets in docs/BUILD_PLAN.md (5.6).
+      # The table goes into the run's summary; a figure over one and a half times its budget fails.
+      - name: CPU benchmark
+        shell: bash
+        run: |
+          bench=$(find build -type f \( -name ProRefBench -o -name ProRefBench.exe \) | head -n 1)
+          test -n "$bench"
+          "$bench" 60 5 | tee bench.txt
+          { echo "### CPU, ${{ matrix.name }}"; echo; tail -n +3 bench.txt; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The interface drawn to PNG files (no window is opened), to look at without installing anything.
+      - name: Render the interface
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          snapshot=$(find build -type f -name ProRefSnapshot | head -n 1)
+          test -n "$snapshot"
+          "$snapshot" snapshots
+
+      - name: Upload the rendered interface
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProRef-Interface
+          path: snapshots/*.png
+          if-no-files-found: error
+
+      - name: Upload CPU figures
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProRef-CPU-${{ matrix.name }}
+          path: bench.txt
+          if-no-files-found: error
+
+      - name: Validate with pluginval
+        shell: bash
+        run: |
+          curl -sSL --retry 3 -o pluginval.zip \
+            "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/${{ matrix.pluginval_zip }}"
+          if [ "$RUNNER_OS" = "Windows" ]; then 7z x -y pluginval.zip > /dev/null; else unzip -oq pluginval.zip; fi
+          plugin="build/ProRef_artefacts/Release/VST3/ProRef.vst3"
+          args=(--strictness-level 10 --validate-in-process --output-dir pluginval-logs --validate "$plugin")
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a "./${{ matrix.pluginval_bin }}" "${args[@]}"
+          else
+            "./${{ matrix.pluginval_bin }}" "${args[@]}"
+          fi
+
+      # Hosts find an Audio Unit through the system's registry, so it is validated from the
+      # user's Components folder: first with Apple's own auval (what Logic Pro runs), then
+      # with pluginval.
+      - name: Validate the Audio Unit
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          components="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$components"
+          rm -rf "$components/ProRef.component"
+          ditto build/ProRef_artefacts/Release/AU/ProRef.component "$components/ProRef.component"
+          bash tools/validate-au.sh
+          "./${{ matrix.pluginval_bin }}" --strictness-level 10 --validate-in-process \
+            --output-dir pluginval-logs --validate "$components/ProRef.component"
+
+      - name: Upload pluginval logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pluginval-logs-${{ matrix.name }}
+          path: pluginval-logs
+          if-no-files-found: ignore
+
+      # The End User Licence Agreement and the privacy policy (legal/), and the third-party notices,
+      # as the installers show them and as files to read: build/legal has EULA.rtf, PRIVACY.rtf (the
+      # Windows installer's pages), EULA.html, PRIVACY.html (the macOS installer's pages) and
+      # THIRD_PARTY_NOTICES.html; build/legal-docs has the copies that go into the zips and the
+      # Windows installer, under the names a customer sees. Not a word is changed (the script checks).
+      - name: Render the legal texts
+        shell: bash
+        run: |
+          py=""
+          for candidate in python3 python; do
+            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 8))' > /dev/null 2>&1; then
+              py="$candidate"
+              break
+            fi
+          done
+          if [ -z "$py" ]; then echo "::error::No Python 3.8 or later on this runner."; exit 1; fi
+          "$py" tools/render-legal.py build/legal
+          rm -rf build/legal-docs
+          mkdir -p build/legal-docs
+          cp build/legal/EULA.html "build/legal-docs/EULA.html"
+          cp build/legal/PRIVACY.html "build/legal-docs/Privacy Policy.html"
+          cp build/legal/THIRD_PARTY_NOTICES.html "build/legal-docs/Third-Party Notices.html"
+          ls -l build/legal build/legal-docs
+
+      # Developer ID signing and notarisation. Needs six repository secrets; if any is missing the
+      # step names it and the build carries on unsigned, as before. The identities' full names are
+      # read from the certificates (see tools/macos-sign.sh), not written here.
+      - name: Set up code signing
+        id: signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_APP_CERT_P12_BASE64: ${{ secrets.MACOS_APP_CERT_P12_BASE64 }}
+          MACOS_INSTALLER_CERT_P12_BASE64: ${{ secrets.MACOS_INSTALLER_CERT_P12_BASE64 }}
+          MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8_BASE64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+        run: bash tools/macos-sign.sh setup
+
+      - name: Package
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: |
+          mkdir -p dist
+          # Every zip holds the plug-in and, next to it, the EULA, the privacy policy and the
+          # third-party notices.
+          top="$PWD"
+          docs="$top/build/legal-docs"
+          documents=("$docs"/*.html)
+          test "${#documents[@]}" -eq 3
+          zip_with_docs() # <bundle> <zip> (macOS): the bundle and the documents at the top of the zip
+          {
+            local stage
+            stage="$RUNNER_TEMP/zip-stage/$(basename "$1")"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            ditto "$1" "$stage/$(basename "$1")"
+            cp "$docs"/*.html "$stage/"
+            ditto -c -k "$stage" "$2"
+          }
+          cd build/ProRef_artefacts/Release/VST3
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            if [ "$SIGNED" = "true" ]; then
+              # Developer ID, hardened runtime and a secure timestamp; then Apple notarises both
+              # bundles (sent together in one zip) and the tickets are stapled to them, so the
+              # zips for manual installs open without a Gatekeeper warning too.
+              bash "$GITHUB_WORKSPACE/tools/macos-sign.sh" sign ProRef.vst3 ../AU/ProRef.component
+              mkdir -p "$RUNNER_TEMP/notarise/ProRef"
+              ditto ProRef.vst3 "$RUNNER_TEMP/notarise/ProRef/ProRef.vst3"
+              ditto ../AU/ProRef.component "$RUNNER_TEMP/notarise/ProRef/ProRef.component"
+              ditto -c -k --keepParent "$RUNNER_TEMP/notarise/ProRef" "$RUNNER_TEMP/notarise/ProRef-bundles.zip"
+              bash "$GITHUB_WORKSPACE/tools/macos-sign.sh" notarize "$RUNNER_TEMP/notarise/ProRef-bundles.zip"
+              bash "$GITHUB_WORKSPACE/tools/macos-sign.sh" staple ProRef.vst3 ../AU/ProRef.component
+            else
+              # JUCE signs the bundle before it writes moduleinfo.json into it, which leaves
+              # the signature's seal broken (JUCE 8.0.18 still does: its VST3 manifest helper is now
+              # built as a project of its own, but runs after the signing step as before). Sign
+              # again (ad hoc) now that the bundle is complete.
+              codesign --force --sign - ProRef.vst3
+              codesign --force --sign - ../AU/ProRef.component
+            fi
+            codesign --verify --strict ProRef.vst3
+            zip_with_docs ProRef.vst3 "$GITHUB_WORKSPACE/dist/ProRef-VST3-macOS.zip"
+            cd ../AU
+            codesign --verify --strict ProRef.component
+            zip_with_docs ProRef.component "$GITHUB_WORKSPACE/dist/ProRef-AU-macOS.zip"
+            mkdir -p "$GITHUB_WORKSPACE/meta"
+            echo "${SIGNED:-false}" > "$GITHUB_WORKSPACE/meta/macos-signed.txt"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "$GITHUB_WORKSPACE/dist/ProRef-VST3-Windows.zip" ProRef.vst3 > /dev/null
+            (cd "$docs" && 7z a -tzip "$GITHUB_WORKSPACE/dist/ProRef-VST3-Windows.zip" ./*.html > /dev/null)
+          else
+            zip -qry "$GITHUB_WORKSPACE/dist/ProRef-VST3-Linux.zip" ProRef.vst3
+            (cd "$docs" && zip -q "$GITHUB_WORKSPACE/dist/ProRef-VST3-Linux.zip" ./*.html)
+          fi
+          # Check that the three documents are at the top of each zip, next to the plug-in.
+          cd "$top"
+          for z in dist/*.zip; do
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              names=$(7z l -slt "$z" | tr -d '\r' | sed -n 's/^Path = //p')
+            else
+              names=$(unzip -Z1 "$z")
+            fi
+            for name in "EULA.html" "Privacy Policy.html" "Third-Party Notices.html"; do
+              if ! grep -qxF "$name" <<< "$names"; then
+                echo "::error::$name is not at the top of $z."
+                exit 1
+              fi
+            done
+            echo "$z: the plug-in, EULA.html, Privacy Policy.html and Third-Party Notices.html"
+          done
+
+      - name: Upload plug-in
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProRef-VST3-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+      # The macOS installer, a product archive (installer/macos/distribution.xml) around a component
+      # package that puts the VST3 in /Library/Audio/Plug-Ins/VST3 and the Audio Unit in
+      # /Library/Audio/Plug-Ins/Components. It shows the privacy policy (its Read Me page) and the End
+      # User Licence Agreement, which the user must agree to. With the signing secrets it is signed with
+      # the Developer ID Installer identity and notarised; without them it is not, and macOS asks
+      # before opening it.
+      - name: Build macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: |
+          version=$(sed -n 's/^project(ProRef VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          root="$RUNNER_TEMP/pkgroot"
+          plist="$RUNNER_TEMP/components.plist"
+          components="$RUNNER_TEMP/pkgcomponents"
+          resources="$RUNNER_TEMP/pkgresources"
+          distribution="$RUNNER_TEMP/distribution.xml"
+          pkg="installer/ProRef-$version-macOS.pkg"
+          rm -rf "$components" "$resources"
+          mkdir -p "$root/Library/Audio/Plug-Ins/VST3" "$root/Library/Audio/Plug-Ins/Components" installer \
+            "$components" "$resources"
+          ditto build/ProRef_artefacts/Release/VST3/ProRef.vst3 "$root/Library/Audio/Plug-Ins/VST3/ProRef.vst3"
+          ditto build/ProRef_artefacts/Release/AU/ProRef.component "$root/Library/Audio/Plug-Ins/Components/ProRef.component"
+          codesign --verify --strict "$root/Library/Audio/Plug-Ins/VST3/ProRef.vst3"
+          codesign --verify --strict "$root/Library/Audio/Plug-Ins/Components/ProRef.component"
+
+          # Always install into the system plug-in folders (never "relocate" onto a copy found
+          # elsewhere on the disk), and allow installing over a newer version. One entry per bundle.
+          pkgbuild --analyze --root "$root" "$plist"
+          cat "$plist"
+          index=0
+          while /usr/libexec/PlistBuddy -c "Print :$index:RootRelativeBundlePath" "$plist" > /dev/null 2>&1; do
+            # pkgbuild lists "relocatable" only for the kinds of bundle that can be relocated.
+            if /usr/libexec/PlistBuddy -c "Print :$index:BundleIsRelocatable" "$plist" > /dev/null 2>&1; then
+              /usr/libexec/PlistBuddy -c "Set :$index:BundleIsRelocatable false" "$plist"
+            fi
+            /usr/libexec/PlistBuddy -c "Set :$index:BundleIsVersionChecked false" "$plist"
+            index=$((index + 1))
+          done
+          test "$index" -eq 2
+
+          # After installing, make the system look at its Audio Units again, so that Logic Pro
+          # and GarageBand see ProRef without a restart.
+          scripts="$RUNNER_TEMP/pkgscripts"
+          mkdir -p "$scripts"
+          printf '%s\n' '#!/bin/sh' \
+            '/usr/bin/killall -9 AudioComponentRegistrar > /dev/null 2>&1' \
+            'exit 0' > "$scripts/postinstall"
+          chmod 755 "$scripts/postinstall"
+          cat "$scripts/postinstall"
+
+          # The component package (unsigned: the product archive around it is what is signed).
+          pkgbuild --root "$root" --component-plist "$plist" --scripts "$scripts" \
+            --identifier com.anymeans.proref.pkg --version "$version" --install-location / "$components/ProRef.pkg"
+
+          # The product archive: universal (Intel and Apple Silicon), from the build's minimum macOS on,
+          # with the privacy policy and the EULA as tools/render-legal.py wrote them.
+          minimum=$(sed -n 's/^set(CMAKE_OSX_DEPLOYMENT_TARGET "\([0-9.]*\)".*/\1/p' CMakeLists.txt)
+          test -n "$minimum"
+          if ! grep -q "<os-version min=\"$minimum\"/>" installer/macos/distribution.xml; then
+            echo "::error::installer/macos/distribution.xml must ask for macOS $minimum or later, the build's deployment target."
+            exit 1
+          fi
+          kbytes=$(du -sk "$root" | cut -f1)
+          sed -e "s/__VERSION__/$version/g" -e "s/__INSTALL_KBYTES__/$kbytes/g" \
+            installer/macos/distribution.xml > "$distribution"
+          if grep -q "__[A-Z_]*__" "$distribution"; then
+            echo "::error::A placeholder in installer/macos/distribution.xml was not filled in."
+            exit 1
+          fi
+          xmllint --noout "$distribution"
+          cp build/legal/EULA.html build/legal/PRIVACY.html "$resources/"
+
+          signing=()
+          if [ "$SIGNED" = "true" ]; then
+            if [ -z "${MACOS_INSTALLER_IDENTITY:-}" ]; then
+              echo "::error::The Developer ID Installer identity was not passed on by the signing setup."
+              exit 1
+            fi
+            signing=(--sign "$MACOS_INSTALLER_IDENTITY" --timestamp)
+          fi
+          productbuild --distribution "$distribution" --resources "$resources" --package-path "$components" \
+            "${signing[@]}" "$pkg"
+
+          # What went in: the licence to agree to, the privacy policy, exactly as rendered.
+          expanded="$RUNNER_TEMP/pkg-expanded"
+          rm -rf "$expanded"
+          pkgutil --expand "$pkg" "$expanded"
+          test "$(xmllint --xpath 'string(/installer-gui-script/license/@file)' "$expanded/Distribution")" = EULA.html
+          test "$(xmllint --xpath 'string(/installer-gui-script/readme/@file)' "$expanded/Distribution")" = PRIVACY.html
+          for page in EULA.html PRIVACY.html; do
+            found=$(find "$expanded/Resources" -name "$page" | head -n 1)
+            test -n "$found"
+            cmp "$found" "build/legal/$page"
+          done
+
+          if [ "$SIGNED" = "true" ]; then
+            pkgutil --check-signature "$pkg"
+            bash tools/macos-sign.sh notarize "$pkg"
+            bash tools/macos-sign.sh staple "$pkg"
+            # What a customer's Mac will say when they double-click it.
+            spctl -a -vvv -t install "$pkg" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
+            grep -q "source=Notarized Developer ID" "$RUNNER_TEMP/spctl.txt"
+          fi
+
+          # Prove it: install it on this machine and validate the installed copies. The copy
+          # of the Audio Unit validated earlier is taken away first, so that the system finds
+          # the installed one.
+          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/ProRef.component"
+          sudo installer -pkg "$pkg" -target /
+          installed="/Library/Audio/Plug-Ins/VST3/ProRef.vst3"
+          test -f "$installed/Contents/MacOS/ProRef"
+          codesign --verify --strict "$installed"
+          "./${{ matrix.pluginval_bin }}" --strictness-level 5 --validate-in-process --validate "$installed"
+          unit="/Library/Audio/Plug-Ins/Components/ProRef.component"
+          test -f "$unit/Contents/MacOS/ProRef"
+          codesign --verify --strict "$unit"
+          bash tools/validate-au.sh
+          "./${{ matrix.pluginval_bin }}" --strictness-level 5 --validate-in-process --validate "$unit"
+
+      - name: Upload macOS installer
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProRef-Installer-macOS
+          path: installer/*.pkg
+          if-no-files-found: error
+
+      - name: Upload build notes
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-macOS
+          path: meta/
+          if-no-files-found: ignore
+
+      - name: Remove signing keys
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: bash tools/macos-sign.sh cleanup
+
+      # A standard Windows installer (Inno Setup, preinstalled on the runner) that puts the
+      # VST3 in C:\Program Files\Common Files\VST3. It is not code-signed, so Windows
+      # SmartScreen asks before running it.
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^project(ProRef VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          iscc=""
+          for candidate in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do
+            if [ -f "$candidate" ]; then iscc="$candidate"; break; fi
+          done
+          if [ -z "$iscc" ]; then
+            choco install innosetup --no-progress -y
+            iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          fi
+          mkdir -p installer-out
+          # Git Bash would rewrite arguments that start with a slash; these are Windows switches.
+          export MSYS2_ARG_CONV_EXCL='*'
+          "$iscc" "/DAppVersion=$version" \
+            "/DSourceDir=$(cygpath -w "$GITHUB_WORKSPACE/build/ProRef_artefacts/Release/VST3")" \
+            "/DLegalDir=$(cygpath -w "$GITHUB_WORKSPACE/build/legal")" \
+            "/DOutputDir=$(cygpath -w "$GITHUB_WORKSPACE/installer-out")" \
+            "$(cygpath -w "$GITHUB_WORKSPACE/installer/ProRef.iss")"
+          setup="installer-out/ProRef-$version-Windows-Setup.exe"
+          test -f "$setup"
+
+          # Prove it: install it silently on this machine and validate the installed copy.
+          "./$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/LOG=$(cygpath -w "$GITHUB_WORKSPACE/installer-out/install.log")"
+          installed="/c/Program Files/Common Files/VST3/ProRef.vst3"
+          test -f "$installed/Contents/x86_64-win/ProRef.vst3"
+          "./${{ matrix.pluginval_bin }}" --strictness-level 5 --validate-in-process --validate "$(cygpath -w "$installed")"
+          # The EULA, the privacy policy and the third-party notices, to read.
+          docs=("/c/Program Files/AnyMeans Audio/ProRef")
+          for file in "EULA.html" "Privacy Policy.html" "Third-Party Notices.html"; do
+            if [ ! -f "${docs[0]}/$file" ]; then
+              echo "::error::The installer did not install $file into C:\\Program Files\\AnyMeans Audio\\ProRef."
+              exit 1
+            fi
+          done
+          ls -l "${docs[0]}"
+
+          # And the uninstaller takes all of it away again. (It hands over to a copy of itself and
+          # returns at once, so wait for the files to go.)
+          uninstaller=("/c/ProgramData/AnyMeans/ProRef/uninstall/unins000.exe)
+          test -f "${uninstaller[0]}"
+          "${uninstaller[0]}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for _ in $(seq 1 30); do
+            if [ ! -e "$installed" ] && [ ! -e "${docs[0]}" ]; then break; fi
+            sleep 2
+          done
+          if [ -e "$installed" ] || [ -e "${docs[0]}" ]; then
+            echo "::error::The uninstaller left the plug-in or the documents behind."
+            exit 1
+          fi
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProRef-Installer-Windows
+          path: installer-out/*.exe
+          if-no-files-found: error
+
+  # No job publishes these builds on the repository's Releases page: the repository is public and
+  # the builds are made with the licence lock off (docs/ACTIVATION.md). The installers and zips of
+  # each run are its artifacts.

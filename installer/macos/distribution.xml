@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The macOS installer of ProRef: a product archive around the component package ProRef.pkg.
+  It shows the privacy policy (the Read Me page) and the End User Licence Agreement, which the user
+  must agree to before anything is installed. EULA.html and PRIVACY.html are written by
+  tools/render-legal.py from legal/EULA.md and legal/PRIVACY.md and passed to productbuild as resources.
+  The build workflow (.github/workflows/build.yml) fills in __VERSION__ and __INSTALL_KBYTES__ and checks
+  that os-version min is the build's deployment target (CMAKE_OSX_DEPLOYMENT_TARGET in CMakeLists.txt).
+-->
+<installer-gui-script minSpecVersion="2">
+    <title>ProRef</title>
+    <readme file="PRIVACY.html" mime-type="text/html"/>
+    <license file="EULA.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="10.15"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.anymeans.proref.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.anymeans.proref.pkg" visible="false">
+        <pkg-ref id="com.anymeans.proref.pkg"/>
+    </choice>
+    <pkg-ref id="com.anymeans.proref.pkg" version="__VERSION__" installKBytes="__INSTALL_KBYTES__" onConclusion="none">ProRef.pkg</pkg-ref>
+</installer-gui-script>
