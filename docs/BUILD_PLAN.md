@@ -559,8 +559,11 @@ I cannot listen. Every check above is a measurement. See R2 for how listening is
 
 ### Questions that need your answer
 
-**Q1. Store product.** The store has no ProRef product ID yet (it lists ArtFreq, ArtFreq Pro, Crème, Vocalyst). The EULA text also lists products by name and does not include this one.
-Recommendation: have the product created and the EULA list updated; I read the ID from the store. M0 can start without it, with the activation lock switched off, as Crème's build option allows.
+**Q1. Store product.** Partly answered. Product ID supplied by the owner: `prod_VogR9uRJf6XFHl`. ProRef accepts only this ID.
+Still open:
+- The store's live activation spec does not list ProRef yet (it lists ArtFreq, ArtFreq Pro, Crème, Vocalyst). Until the store server knows this ID, a real key will be refused. The plug-in side does not depend on that.
+- The EULA text lists products by name and does not include this one.
+Recommendation: have the store server and the EULA list updated before M8. M0 builds with this ID in place and the activation lock switched off, as Crème's build option allows, until a test key activates.
 
 **Q2. Stem separation model.** I cannot train a separator in this workflow; that needs GPUs for weeks and licensed multitrack data. The realistic choices:
 
