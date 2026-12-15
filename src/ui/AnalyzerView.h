@@ -62,6 +62,9 @@ private:
     dsp::TraceSpectrum mineLive {}, referenceLive {};
     bool referencePlaying = false;
 
+    dsp::GridSpectrum mineLongTerm {};      // as last given, to tell when there is something new
+    double mineSeconds = 0.0;
+
     dsp::GridSpectrum mineDb {}, referenceDb {}, referenceLowDb {}, referenceHighDb {}, gapDb {};
     double minePower = 0.0, referencePower = 0.0;       // loudness-weighted, for the equal-loudness shift
     float referenceShift = 0.0f;

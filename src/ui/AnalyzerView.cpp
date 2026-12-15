@@ -88,6 +88,13 @@ void AnalyzerView::clearReference()
 
 void AnalyzerView::update (const engine::SpectrumSnapshot& snapshot)
 {
+    // Nothing new (nothing is playing): nothing to work out or to draw again.
+    if (snapshot.mineLive == mineLive && snapshot.referenceLive == referenceLive && snapshot.referencePlaying == referencePlaying
+        && snapshot.mineLongTerm == mineLongTerm && std::abs (snapshot.mineSeconds - mineSeconds) < 1.0e-9)
+        return;
+
+    mineLongTerm = snapshot.mineLongTerm;
+    mineSeconds = snapshot.mineSeconds;
     mineLive = snapshot.mineLive;
     referenceLive = snapshot.referenceLive;
     referencePlaying = snapshot.referencePlaying;
