@@ -67,9 +67,8 @@ The plug-in is activated only if all of that holds. Otherwise it shows the key p
 
 ## Where ProRef stands at the store
 
-ProRef's product ID is `prod_VogR9uRJf6XFHl`. On 15 December 2026 the store's own activation spec listed ArtFreq, ArtFreq Pro, Crème and Vocalyst, and not yet ProRef. Until the store's Worker knows this ID:
+ProRef's product ID is `prod_VogR9uRJf6XFHl`. The store's activation spec lists it (checked on 15 December 2026), and ProRef accepts only this ID.
 
-- `/api/activate` refuses a ProRef key (403), and the plug-in shows the store's text;
-- `/api/version` answers 404 `unknown_product`, which the plug-in ignores: no update notice.
+So builds are made with the lock on (`PROREF_REQUIRE_ACTIVATION=ON`, the default): until this computer is activated the plug-in passes the audio through untouched and shows the key panel. `-DPROREF_REQUIRE_ACTIVATION=OFF` makes a development build that works without a key; it is never what ships.
 
-So builds are made with the lock off (`PROREF_REQUIRE_ACTIVATION=OFF`, the default): the plug-in works without a key. Switch it on (`-DPROREF_REQUIRE_ACTIVATION=ON`) once the store lists the product and a test key has activated and deactivated against it. No test key is kept in this repository.
+Not yet done: a real activation and deactivation with a ProRef test key against the live store. The plug-in's side is covered by the tests in `tests/activation/`, which use a stand-in for the store. No test key is kept in this repository.

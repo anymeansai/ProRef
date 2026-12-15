@@ -25,9 +25,10 @@ option(PROREF_BUILD_TESTS "Build the test runner and the CPU benchmark" ON)
 option(PROREF_BUILD_TOOLS "Build the headless UI snapshot tool" ON)
 option(PROREF_COPY_PLUGIN_AFTER_BUILD "Copy the built plug-in into the user's plug-in folders" OFF)
 option(PROREF_ENABLE_LTO "Enable link-time optimisation in Release builds" ON)
-# Off: the plug-in works without a licence key, as test builds do. On: it passes the audio through
-# untouched and shows the key panel until this computer is activated (see docs/ACTIVATION.md).
-option(PROREF_REQUIRE_ACTIVATION "Lock the plug-in until this computer is activated with a licence key" OFF)
+# On (the default, and what ships): the plug-in passes the audio through untouched and shows the key
+# panel until this computer is activated (see docs/ACTIVATION.md). Off: it works without a licence
+# key, for development only.
+option(PROREF_REQUIRE_ACTIVATION "Lock the plug-in until this computer is activated with a licence key" ON)
 
 # ---------------------------------------------------------------------------
 # JUCE (pinned). Point FETCHCONTENT_SOURCE_DIR_JUCE at a local checkout to

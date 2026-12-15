@@ -176,7 +176,7 @@ PROREF_TEST (licenceIsNeverInTheProjectState)
 PROREF_TEST (theBuildSwitchDecidesThePlugIn)
 {
    #if PROREF_REQUIRE_ACTIVATION
-    // On: the plug-in waits for the process's own activation, with the store's settings. (This reads
+    // On (the default): the plug-in waits for the process's own activation, with the store's settings. (This reads
     // the per-user licence file, if there is one, but never writes it, and sends nothing.)
     std::unique_ptr<juce::AudioProcessor> plugin (createPluginFilter());
     auto* processor = dynamic_cast<proref::Processor*> (plugin.get());
@@ -196,7 +196,7 @@ PROREF_TEST (theBuildSwitchDecidesThePlugIn)
         CHECK (processor->getUpdateChecker()->getOptions().serverBaseUrl == config::serverBaseUrl);
     }
    #else
-    // Off (the default): exactly the plug-in as it was. No activation, never locked, no network.
+    // Off (development builds): the plug-in without a lock. No activation, never locked, no network.
     std::unique_ptr<juce::AudioProcessor> plugin (createPluginFilter());
     auto* processor = dynamic_cast<proref::Processor*> (plugin.get());
     CHECK (processor != nullptr);

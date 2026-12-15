@@ -561,11 +561,11 @@ I cannot listen. Every check above is a measurement. See R2 for how listening is
 
 Answered on 15 December 2026: build with the recommendations below. Q1 has its product ID; Q2 (the stem model's licence) still needs a go/no-go when milestone 6 starts, and Q6 (listening material) an upload when milestone 2 starts.
 
-**Q1. Store product.** Partly answered. Product ID supplied by the owner: `prod_VogR9uRJf6XFHl`. ProRef accepts only this ID.
+**Q1. Store product.** Answered. Product ID supplied by the owner: `prod_VogR9uRJf6XFHl`. ProRef accepts only this ID.
 Still open:
-- The store's live activation spec does not list ProRef yet (it lists ArtFreq, ArtFreq Pro, Crème, Vocalyst). Until the store server knows this ID, a real key will be refused. The plug-in side does not depend on that.
-- The EULA text lists products by name and does not include this one.
-Recommendation: have the store server and the EULA list updated before M8. M0 builds with this ID in place and the activation lock switched off, as Crème's build option allows, until a test key activates.
+- The store's activation spec lists ProRef (checked on 15 December 2026), so builds are made with the activation lock on.
+- Still open: a real activation and deactivation with a ProRef test key, and the EULA text, which lists products by name and does not include this one.
+Recommendation: have the EULA list updated before M8.
 
 **Q2. Stem separation model.** I cannot train a separator in this workflow; that needs GPUs for weeks and licensed multitrack data. The realistic choices:
 

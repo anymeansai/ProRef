@@ -489,6 +489,5 @@ jobs:
           path: installer-out/*.exe
           if-no-files-found: error
 
-  # No job publishes these builds on the repository's Releases page: the repository is public and
-  # the builds are made with the licence lock off (docs/ACTIVATION.md). The installers and zips of
-  # each run are its artifacts.
+  # No job publishes these builds on the repository's Releases page yet: the plug-in is not
+  # finished. The installers and zips of each run are its artifacts.

@@ -24,7 +24,7 @@ Every push is built, tested, validated (pluginval at strictness 10, Apple's `auv
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `PROREF_REQUIRE_ACTIVATION` | `OFF` | Lock the plug-in until this computer is activated with a licence key ([docs/ACTIVATION.md](docs/ACTIVATION.md)) |
+| `PROREF_REQUIRE_ACTIVATION` | `ON` | Lock the plug-in until this computer is activated with a licence key ([docs/ACTIVATION.md](docs/ACTIVATION.md)) |
 | `PROREF_BUILD_TESTS` | `ON` | Build `ProRefTests` and the CPU benchmark `ProRefBench` |
 | `PROREF_BUILD_TOOLS` | `ON` | Build `ProRefSnapshot`, which draws the interface to PNG files |
 
