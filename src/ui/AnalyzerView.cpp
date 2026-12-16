@@ -45,7 +45,130 @@ namespace
     const juce::Colour referenceColour = ember::col::glow;
     const juce::Colour lackColour = ember::col::glow;                       // the reference has more here
     const juce::Colour excessColour { 0xffd2466c };                         // my mix has more here
+    const juce::Colour eqColour { 0xff86e3d0 };                             // the EQ curve: the one cool colour on the screen
+    const juce::Colour beforeColour { 0xff8c93a6 };                         // my mix as it arrives
+
+    constexpr float eqHalfHeight = 0.40f;       // of the plot: where +18 dB and -18 dB of the EQ's scale lie
+    constexpr int handleWidth = 16;
+    constexpr double octave = 2.0;
 }
+
+//==============================================================================
+/** One end of the action region: a tab on the top edge of the plot with a line down from it.
+    Dragged along the frequency axis, or moved with the arrow keys once it has the focus.
+*/
+class AnalyzerView::Handle final : public juce::Component
+{
+public:
+    Handle (AnalyzerView& ownerToUse, bool isLowEnd)
+        : owner (ownerToUse), lowEnd (isLowEnd)
+    {
+        setTitle (lowEnd ? "EQ region: low end" : "EQ region: high end");
+        setDescription ("The EQ match changes nothing outside the region. Drag, or use the left and right arrow keys.");
+        setHelpText (getDescription());
+        setWantsKeyboardFocus (true);
+        setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        setRepaintsOnMouseActivity (true);
+    }
+
+    double hertz() const noexcept { return lowEnd ? owner.regionLow : owner.regionHigh; }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto x = std::round (getWidth() * 0.5f);
+        const auto lively = isMouseOverOrDragging() || hasKeyboardFocus (false);
+        const auto colour = eqColour.withAlpha (owner.tone.matched ? (lively ? 1.0f : 0.75f) : (lively ? 0.6f : 0.35f));
+
+        g.setColour (colour.withMultipliedAlpha (0.55f));
+        g.fillRect (x, tabHeight, 1.0f, static_cast<float> (getHeight()) - tabHeight);
+
+        const juce::Rectangle<float> tab (x - 4.5f, 1.0f, 10.0f, tabHeight - 1.0f);
+        g.setColour (ember::col::chassisLo);
+        g.fillRoundedRectangle (tab.expanded (1.0f), 3.5f);
+        g.setColour (colour);
+        g.fillRoundedRectangle (tab, 2.5f);
+
+        if (focusFromKeyboard && hasKeyboardFocus (false))
+        {
+            g.setColour (ember::col::ink.withAlpha (0.6f));
+            g.drawRoundedRectangle (tab.expanded (2.5f), 4.5f, 1.25f);
+        }
+    }
+
+    void mouseDown (const juce::MouseEvent&) override
+    {
+        if (owner.onRegionDragStart != nullptr)
+            owner.onRegionDragStart (lowEnd);
+    }
+
+    void mouseDrag (const juce::MouseEvent& event) override
+    {
+        const auto inOwner = event.getEventRelativeTo (&owner);
+        owner.moveHandle (lowEnd, owner.frequencyOfX (static_cast<float> (inOwner.x)), true);
+    }
+
+    void mouseUp (const juce::MouseEvent&) override
+    {
+        if (owner.onRegionDragEnd != nullptr)
+            owner.onRegionDragEnd (lowEnd);
+    }
+
+    void mouseDoubleClick (const juce::MouseEvent&) override
+    {
+        // Back to the end of the scale: the whole range.
+        owner.moveHandle (lowEnd, lowEnd ? dsp::spectrumMinHz : dsp::spectrumMaxHz, false);
+    }
+
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        const auto steps = key.isKeyCode (juce::KeyPress::leftKey) ? -1 : (key.isKeyCode (juce::KeyPress::rightKey) ? 1 : 0);
+
+        if (steps == 0)
+            return false;
+
+        // A twelfth of an octave a press; a forty-eighth with Shift.
+        const auto fraction = key.getModifiers().isShiftDown() ? 48.0 : 12.0;
+        owner.moveHandle (lowEnd, hertz() * std::pow (octave, steps / fraction), false);
+        return true;
+    }
+
+    void focusGained (FocusChangeType cause) override
+    {
+        focusFromKeyboard = cause != focusChangedByMouseClick;
+        repaint();
+    }
+
+    void focusLost (FocusChangeType) override
+    {
+        focusFromKeyboard = false;
+        repaint();
+    }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        struct Value final : public juce::AccessibilityRangedNumericValueInterface
+        {
+            explicit Value (Handle& h) : handle (h) {}
+
+            bool isReadOnly() const override            { return false; }
+            double getCurrentValue() const override     { return handle.hertz(); }
+            void setValue (double newValue) override    { handle.owner.moveHandle (handle.lowEnd, newValue, false); }
+            AccessibleValueRange getRange() const override { return { { dsp::spectrumMinHz, dsp::spectrumMaxHz }, 1.0 }; }
+
+            Handle& handle;
+        };
+
+        return std::make_unique<juce::AccessibilityHandler> (*this, juce::AccessibilityRole::slider, juce::AccessibilityActions(),
+                                                             juce::AccessibilityHandler::Interfaces { std::make_unique<Value> (*this) });
+    }
+
+    static constexpr float tabHeight = 13.0f;
+
+private:
+    AnalyzerView& owner;
+    const bool lowEnd;
+    bool focusFromKeyboard = false;
+};
 
 AnalyzerView::AnalyzerView (Skin& skinToUse)
     : skin (skinToUse)
@@ -56,6 +179,87 @@ AnalyzerView::AnalyzerView (Skin& skinToUse)
 
     mineLive.fill (dsp::LiveTrace::floorDb);
     referenceLive.fill (dsp::LiveTrace::floorDb);
+
+    lowHandle = std::make_unique<Handle> (*this, true);
+    highHandle = std::make_unique<Handle> (*this, false);
+    addChildComponent (*lowHandle);
+    addChildComponent (*highHandle);
+}
+
+AnalyzerView::~AnalyzerView() = default;
+
+juce::Component& AnalyzerView::getRegionHandle (bool lowEnd)
+{
+    return lowEnd ? *lowHandle : *highHandle;
+}
+
+void AnalyzerView::resized()
+{
+    layOutHandles();
+}
+
+void AnalyzerView::layOutHandles()
+{
+    const auto plot = plotArea().getSmallestIntegerContainer();
+    const auto top = plot.getY() - static_cast<int> (Handle::tabHeight);
+
+    lowHandle->setBounds (juce::roundToInt (xOf (regionLow)) - handleWidth / 2, top, handleWidth, plot.getBottom() - top);
+    highHandle->setBounds (juce::roundToInt (xOf (regionHigh)) - handleWidth / 2, top, handleWidth, plot.getBottom() - top);
+}
+
+double AnalyzerView::frequencyOfX (float x) const noexcept
+{
+    const auto plot = plotArea();
+    const auto position = juce::jlimit (0.0, 1.0, static_cast<double> ((x - plot.getX()) / juce::jmax (1.0f, plot.getWidth())));
+    return dsp::spectrumMinHz * std::pow (dsp::spectrumMaxHz / dsp::spectrumMinHz, position);
+}
+
+void AnalyzerView::moveHandle (bool lowEnd, double hertz, bool dragging)
+{
+    // The two ends stay a third of an octave apart.
+    const auto apart = std::pow (octave, 1.0 / 3.0);
+
+    hertz = lowEnd ? juce::jlimit (dsp::spectrumMinHz, static_cast<double> (regionHigh) / apart, hertz)
+                   : juce::jlimit (static_cast<double> (regionLow) * apart, dsp::spectrumMaxHz, hertz);
+
+    if (onRegionChange != nullptr)
+        onRegionChange (lowEnd, static_cast<float> (hertz), dragging);
+}
+
+void AnalyzerView::setRegion (float lowHz, float highHz)
+{
+    lowHz = juce::jlimit (static_cast<float> (dsp::spectrumMinHz), static_cast<float> (dsp::spectrumMaxHz), lowHz);
+    highHz = juce::jlimit (lowHz, static_cast<float> (dsp::spectrumMaxHz), highHz);
+
+    if (juce::exactlyEqual (lowHz, regionLow) && juce::exactlyEqual (highHz, regionHigh))
+        return;
+
+    regionLow = lowHz;
+    regionHigh = highHz;
+    layOutHandles();
+    repaint();
+}
+
+void AnalyzerView::setTone (const engine::ToneView& view)
+{
+    if (view.revision == tone.revision && view.matched == tone.matched)
+        return;
+
+    tone = view;
+    lowHandle->setVisible (tone.matched);       // the region is the EQ's: nothing to set before a match
+    highHandle->setVisible (tone.matched);
+    lowHandle->repaint();
+    highHandle->repaint();
+    repaint();
+}
+
+bool AnalyzerView::getEqAt (double frequency, float& eqDb) const noexcept
+{
+    if (! tone.matched)
+        return false;
+
+    eqDb = dsp::curveAt (tone.applied, frequency);
+    return true;
 }
 
 void AnalyzerView::setReference (const reference::Profile& profile)
@@ -90,8 +294,15 @@ void AnalyzerView::update (const engine::SpectrumSnapshot& snapshot)
 {
     // Nothing new (nothing is playing): nothing to work out or to draw again.
     if (snapshot.mineLive == mineLive && snapshot.referenceLive == referenceLive && snapshot.referencePlaying == referencePlaying
-        && snapshot.mineLongTerm == mineLongTerm && std::abs (snapshot.mineSeconds - mineSeconds) < 1.0e-9)
+        && snapshot.mineLongTerm == mineLongTerm && std::abs (snapshot.mineSeconds - mineSeconds) < 1.0e-9
+        && snapshot.inputLongTerm == inputLongTerm)
         return;
+
+    inputLongTerm = snapshot.inputLongTerm;
+    inputKnown = snapshot.inputSeconds >= secondsBeforeCurve && dsp::weightedPower (snapshot.inputLongTerm) > 0.0;
+
+    if (inputKnown)
+        inputDb = toSmoothDb (snapshot.inputLongTerm);
 
     mineLongTerm = snapshot.mineLongTerm;
     mineSeconds = snapshot.mineSeconds;
@@ -352,6 +563,13 @@ void AnalyzerView::paint (juce::Graphics& g)
                 g.strokePath (line, juce::PathStrokeType (1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
 
+            // My mix as it arrives, while the EQ makes it leave differently.
+            if (inputKnown && tone.active)
+            {
+                g.setColour (beforeColour.withAlpha (0.85f));
+                g.strokePath (gridPath (inputDb, 0.0f), juce::PathStrokeType (1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+
             if (mineKnown)
             {
                 const auto line = gridPath (mineDb, 0.0f);
@@ -360,6 +578,79 @@ void AnalyzerView::paint (juce::Graphics& g)
                 g.strokePath (line, juce::PathStrokeType (5.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
                 g.setColour (mineColour);
                 g.strokePath (line, juce::PathStrokeType (1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+
+            // The EQ of the match, on its own scale about the middle of the plot.
+            if (tone.matched)
+            {
+                const auto zeroY = std::round (plot.getCentreY());
+                const auto perDb = plot.getHeight() * eqHalfHeight / eqSpanDb;
+                const auto xOfPoint = [&] (int i) { return plot.getX() + plot.getWidth() * static_cast<float> (i) / static_cast<float> (dsp::gridPoints - 1); };
+
+                const auto eqPath = [&] (const dsp::GridCurve& curve)
+                {
+                    juce::Path path;
+
+                    for (int i = 0; i < dsp::gridPoints; ++i)
+                    {
+                        const auto y = zeroY - perDb * juce::jlimit (-eqSpanDb, eqSpanDb, curve[static_cast<size_t> (i)]);
+
+                        if (i == 0)
+                            path.startNewSubPath (xOfPoint (i), y);
+                        else
+                            path.lineTo (xOfPoint (i), y);
+                    }
+
+                    return path;
+                };
+
+                // Outside the action region nothing is changed: it is drawn darker.
+                g.setColour (juce::Colours::black.withAlpha (0.28f));
+
+                if (regionLow > static_cast<float> (dsp::spectrumMinHz))
+                    g.fillRect (plot.withRight (xOf (regionLow)));
+
+                if (regionHigh < static_cast<float> (dsp::spectrumMaxHz))
+                    g.fillRect (plot.withLeft (xOf (regionHigh)));
+
+                g.setColour (eqColour.withAlpha (0.22f));
+                g.fillRect (plot.getX(), zeroY, plot.getWidth(), 1.0f);
+
+                for (const auto mark : { 12.0f, -12.0f })
+                {
+                    g.setColour (eqColour.withAlpha (0.09f));
+                    g.fillRect (plot.getX(), std::round (zeroY - perDb * mark), plot.getWidth(), 1.0f);
+                }
+
+                // The whole curve, as it would be at an Amount of 100 %.
+                g.setColour (eqColour.withAlpha (0.32f));
+                g.strokePath (eqPath (tone.target), juce::PathStrokeType (1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+                // What the EQ does now.
+                auto applied = eqPath (tone.applied);
+                auto area = applied;
+                area.lineTo (plot.getRight(), zeroY);
+                area.lineTo (plot.getX(), zeroY);
+                area.closeSubPath();
+
+                g.setColour (eqColour.withAlpha (tone.active ? 0.10f : 0.0f));
+                g.fillPath (area);
+                g.setColour (eqColour.withAlpha (0.18f));
+                g.strokePath (applied, juce::PathStrokeType (5.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.setColour (eqColour.withAlpha (tone.active ? 1.0f : 0.55f));
+                g.strokePath (applied, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+                // The EQ's own scale, on a patch of the glass so that it reads over the lines.
+                for (const auto mark : { 12.0f, 0.0f, -12.0f })
+                {
+                    const auto text = juce::approximatelyEqual (mark, 0.0f) ? juce::String ("EQ 0 dB") : formatSigned (mark, 0);
+                    const auto width = skin.getTextWidth (TextRole::tick, text);
+                    const auto y = zeroY - perDb * mark - 7.0f;
+
+                    g.setColour (juce::Colours::black.withAlpha (0.55f));
+                    g.fillRoundedRectangle (plot.getRight() - 9.0f - width, y - 6.0f, width + 8.0f, 12.0f, 3.0f);
+                    skin.drawText (g, TextRole::tick, text, plot.getRight() - 5.0f, y, juce::Justification::right, eqColour.withAlpha (0.8f));
+                }
             }
 
             // Under the pointer: a hairline.
@@ -371,23 +662,54 @@ void AnalyzerView::paint (juce::Graphics& g)
         }
 
         //==============================================================================
-        // What the lines are.
+        // Under the pointer: the frequency, the gap there and what the EQ does there.
+        const auto headY = glass.getY() + 15.0f;
+        auto headRight = plot.getRight();
+
+        if (hoverX >= plot.getX() && hoverX <= plot.getRight())
         {
-            const auto y = glass.getY() + 15.0f;
-            auto x = plot.getX();
+            const auto frequency = frequencyOfX (hoverX);
+            auto text = formatFrequency (frequency);
+            float gap = 0.0f, eq = 0.0f;
+
+            if (getGapAt (frequency, gap))
+                text << "   GAP " << formatSigned (gap) << " dB";
+
+            if (getEqAt (frequency, eq))
+                text << "   EQ " << formatSigned (eq) << " dB";
+
+            skin.drawText (g, TextRole::value, text, plot.getRight(), headY, juce::Justification::right, ember::col::screenInk);
+            headRight -= skin.getTextWidth (TextRole::value, text) + 16.0f;
+        }
+        else if (! mineKnown && ! referenceKnown)
+        {
+            skin.drawText (g, TextRole::menuHeader, "PLAY YOUR MIX AND LOAD A REFERENCE TO COMPARE THEM", plot.getRight(), headY,
+                           juce::Justification::right, ember::col::screenFaint);
+        }
+
+        // What the lines are: as many as there is room for, the most telling first.
+        {
+            auto x = plot.getX() + (tone.matched ? 14.0f : 0.0f);      // clear of the region's tab
 
             const auto entry = [&] (const juce::String& text, juce::Colour colour, bool block)
             {
+                const auto width = 20.0f + skin.getTextWidth (TextRole::menuHeader, text);
+
+                if (x + width > headRight)
+                {
+                    x = headRight;      // and nothing after it either
+                    return;
+                }
+
                 g.setColour (colour.withAlpha (block ? 0.45f : 1.0f));
 
                 if (block)
-                    g.fillRoundedRectangle (x, y - 4.0f, 14.0f, 8.0f, 2.0f);
+                    g.fillRoundedRectangle (x, headY - 4.0f, 14.0f, 8.0f, 2.0f);
                 else
-                    g.fillRoundedRectangle (x, y - 1.0f, 14.0f, 2.0f, 1.0f);
+                    g.fillRoundedRectangle (x, headY - 1.0f, 14.0f, 2.0f, 1.0f);
 
-                x += 20.0f;
-                skin.drawText (g, TextRole::menuHeader, text, x, y, juce::Justification::left, ember::col::screenSoft);
-                x += skin.getTextWidth (TextRole::menuHeader, text) + 18.0f;
+                skin.drawText (g, TextRole::menuHeader, text, x + 20.0f, headY, juce::Justification::left, ember::col::screenSoft);
+                x += width + 18.0f;
             };
 
             entry ("MY MIX", mineColour, false);
@@ -395,31 +717,17 @@ void AnalyzerView::paint (juce::Graphics& g)
             if (referenceKnown)
                 entry ("REFERENCE", referenceColour, false);
 
+            if (tone.matched)
+                entry ("EQ", eqColour, false);
+
+            if (inputKnown && tone.active)
+                entry ("BEFORE EQ", beforeColour, false);
+
             if (hasGap())
             {
-                entry ("REFERENCE HAS MORE", lackColour, true);
-                entry ("MY MIX HAS MORE", excessColour, true);
+                entry (tone.matched ? "REF HAS MORE" : "REFERENCE HAS MORE", lackColour, true);
+                entry (tone.matched ? "MIX HAS MORE" : "MY MIX HAS MORE", excessColour, true);
             }
-        }
-
-        // Under the pointer: the frequency, and the gap there.
-        if (hoverX >= plot.getX() && hoverX <= plot.getRight())
-        {
-            const auto frequency = dsp::spectrumMinHz * std::pow (dsp::spectrumMaxHz / dsp::spectrumMinHz,
-                                                                  static_cast<double> ((hoverX - plot.getX()) / plot.getWidth()));
-            auto text = formatFrequency (frequency);
-            auto colour = ember::col::screenInk;
-            float gap = 0.0f;
-
-            if (getGapAt (frequency, gap))
-                text << "   GAP " << formatSigned (gap) << " dB";
-
-            skin.drawText (g, TextRole::value, text, plot.getRight(), glass.getY() + 15.0f, juce::Justification::right, colour);
-        }
-        else if (! mineKnown && ! referenceKnown)
-        {
-            skin.drawText (g, TextRole::menuHeader, "PLAY YOUR MIX AND LOAD A REFERENCE TO COMPARE THEM", plot.getRight(), glass.getY() + 15.0f,
-                           juce::Justification::right, ember::col::screenFaint);
         }
     }
 

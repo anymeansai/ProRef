@@ -29,7 +29,7 @@ inline constexpr ThemeId defaultTheme = ThemeId::ember;
     computer is not activated, and offers "Deactivate this computer…" in the settings menu once it
     is. Without one (a build that needs no activation) there is neither.
 
-    Given an update check, the window shows a small notice at its foot when a newer version is out,
+    Given an update check, the window shows a small notice in its header when a newer version is out,
     and offers "Check for updates" (a tick) in the settings menu. Without one there is neither.
 
     The interface is designed at baseWidth x baseHeight and scaled as a whole, so the

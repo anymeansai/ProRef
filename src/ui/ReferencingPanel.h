@@ -18,7 +18,8 @@ namespace proref::ui
 {
 
 /** Everything under the header: the A/B switch and the level match, the analyzer, the reference
-    slots with the waveform and region of the active one, and the meters.
+    slots with the waveform and region of the active one, the meters, and along the foot the
+    modules that change the sound: so far the EQ match, with its MATCH key.
 
     It reads the processor's measurements thirty times a second and never makes the audio thread
     wait. Audio files dropped anywhere on it go into the reference slots.
@@ -33,7 +34,7 @@ public:
     ~ReferencingPanel() override;
 
     /** A key that reached the window without anything using it: A and B switch, 1 to 8 choose a
-        reference. True if it was used.
+        reference, M matches. True if it was used.
     */
     bool handleKey (const juce::KeyPress&);
 
@@ -45,6 +46,10 @@ public:
 
     /** What the level read-out beside the level match shows. */
     juce::String getLevelReadout() const        { return levelText; }
+
+    /** What the read-out beside MATCH says. */
+    juce::String getMatchReadout() const        { return matchText; }
+    juce::String getLatencyReadout() const      { return latencyText; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -70,6 +75,14 @@ public:
     static constexpr const char* loadId = "load";
     static constexpr const char* clearId = "clear";
     static constexpr const char* trimId = "trim";
+    static constexpr const char* toneId = "tone";
+    static constexpr const char* toneOnId = "tone-on";
+    static constexpr const char* toneSmoothId = "tone-smooth";
+    static constexpr const char* matchId = "match";
+    static constexpr const char* matchClearId = "match-clear";
+    static constexpr const char* latencyModeId = "latency-mode";
+    static constexpr const char* regionLowId = "region-low";
+    static constexpr const char* regionHighId = "region-high";
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
@@ -77,6 +90,8 @@ private:
 
     void refreshSlots();
     void refreshLevelReadout();
+    void refreshTone();
+    void pressMatch();
     void chooseFile();
     void setListening (bool toB);
 
@@ -95,14 +110,29 @@ private:
     MetersView meters;
     KnobSlider trimKnob;
 
+    // The EQ match.
+    KnobSlider toneKnob;
+    KeyButton toneKey;
+    Segmented smoothSelector;
+    KeyButton matchEqKey, matchClearKey;
+    Segmented latencySelector;
+
     std::unique_ptr<juce::ParameterAttachment> listenAttachment, matchAttachment, monitorAttachment, modeAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment;
+    std::unique_ptr<juce::ParameterAttachment> toneOnAttachment, smoothAttachment, latencyAttachment, regionLowAttachment, regionHighAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment;
     std::unique_ptr<juce::FileChooser> chooser;
 
     reference::ReferenceLibrary::Slot activeSlot;
     int activeIndex = 0;
     juce::String levelText;
     bool levelOver = false;
+
+    juce::String matchText, latencyText;
+    bool matchTextIsNote = false, matched = false;
+    int toneRevision = -1;
+    double captureShown = -1.0;
+    juce::String matchNote;                 // why MATCH could not match, for a few seconds
+    juce::uint32 matchNoteUntil = 0;
     bool dropping = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ReferencingPanel)

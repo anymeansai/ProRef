@@ -28,8 +28,7 @@ namespace
         constexpr int controlsTop = 62;             // everything below the header
         constexpr int settingsButtonSize = 28;
         constexpr int menuDrop = 14;                // from the settings button down to the menu's panel
-        constexpr int noticeBottom = 12;            // the update notice: at the foot of the window
-        constexpr int noticeMaxWidth = 420;         // centred, clear of the window's resize corner at every size
+        constexpr int noticeMaxWidth = 420;         // the update notice: in the header, centred, clear of the logo and the button
     }
 
     constexpr int tooltipDelay = 600;               // milliseconds the pointer rests before a tooltip shows
@@ -58,7 +57,7 @@ namespace
 
             addAndMakeVisible (controls);
 
-            // With an update check: the notice, at the foot of the window, shown while there is
+            // With an update check: the notice, in the middle of the header, shown while there is
             // something to tell and nothing covers the controls.
             if (withUpdateNotice)
             {
@@ -221,7 +220,7 @@ namespace
                 return;
 
             const auto width = juce::jmin (updateNotice->getIdealWidth(), layout::noticeMaxWidth);
-            updateNotice->setBounds ((getWidth() - width) / 2, getHeight() - layout::noticeBottom - ui::UpdateNotice::preferredHeight,
+            updateNotice->setBounds ((getWidth() - width) / 2, layout::headerCentreY - ui::UpdateNotice::preferredHeight / 2,
                                      width, ui::UpdateNotice::preferredHeight);
         }
 

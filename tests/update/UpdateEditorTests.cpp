@@ -327,9 +327,9 @@ PROREF_TEST (updateNoticeCoversNoControlAtAnySize)
             auto* notice = w.notice();
             const auto area = inContent (w, *notice);
 
-            // Inside the window, with a margin, and in the free strip at its foot.
+            // Inside the window, with a margin, and in the header: no control is ever under it.
             CHECK (w.content()->getLocalBounds().reduced (6).contains (area));
-            CHECK (area.getY() >= proref::Editor::baseHeight - 48);
+            CHECK (area.getBottom() <= 62 - 8);
 
             for (auto* control : controlsOf (w))
                 CHECK_MSG (! area.intersects (inContent (w, *control)),

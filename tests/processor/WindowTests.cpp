@@ -218,7 +218,8 @@ PROREF_TEST (windowHasEveryControlNamedAndInPlace)
 
     juce::StringArray ids { Panel::listenAId, Panel::listenBId, Panel::levelMatchId, Panel::monitorId, Panel::analyzerId,
                             Panel::waveformId, Panel::metersId, Panel::playId, Panel::playModeId, Panel::findLoudestId,
-                            Panel::loadId, Panel::clearId, Panel::trimId };
+                            Panel::loadId, Panel::clearId, Panel::trimId, Panel::toneId, Panel::toneOnId, Panel::toneSmoothId,
+                            Panel::matchId, Panel::matchClearId, Panel::latencyModeId };
 
     for (int i = 1; i <= reference::ReferenceLibrary::numSlots; ++i)
         ids.add (Panel::slotIdPrefix + juce::String (i));
@@ -240,7 +241,7 @@ PROREF_TEST (windowHasEveryControlNamedAndInPlace)
         const auto area = w.content()->getLocalArea (c, c->getLocalBounds());
         CHECK_MSG (window.reduced (8).contains (area), id << " reaches outside the window");
 
-        // Under the header, and clear of the strip at the foot where the update notice shows.
+        // Under the header, where the update notice shows.
         CHECK_MSG (area.getY() >= 62, id << " is in the header");
 
         // The two sides of the A/B switch share its well; everything else has its own place.
@@ -472,6 +473,221 @@ PROREF_TEST (windowShowsWhatIsMeasured)
     CHECK (! w.analyzer()->hasGap());
     CHECK (w.meters()->getReading (ui::MetersView::integrated, true) == "--");
     CHECK (w.panel()->getLevelReadout() == "--");
+}
+
+PROREF_TEST (windowMatchKeySaysWhatItNeedsAndThenMatches)
+{
+    Window w;
+    auto* match = w.button (Panel::matchId);
+    auto* clear = w.button (Panel::matchClearId);
+    CHECK (match != nullptr && clear != nullptr);
+
+    if (match == nullptr || clear == nullptr)
+        return;
+
+    // Nothing loaded, nothing played: the read-out asks for my mix, and MATCH says what is missing.
+    CHECK (w.panel()->getMatchReadout() == "PLAY YOUR MIX");
+    CHECK (! match->getToggleState() && ! clear->isEnabled());
+    CHECK (! w.analyzer()->showsEq());
+    CHECK (! w.analyzer()->getRegionHandle (true).isVisible() && ! w.analyzer()->getRegionHandle (false).isVisible());
+
+    w.click (Panel::matchId);
+    CHECK (w.panel()->getMatchReadout() == "LOAD A REFERENCE FIRST");
+    CHECK (! w.processor.getTone().getView().matched);
+
+    w.load (0, "bright.wav", noise (20.0, 5, 0.25));
+    w.click (Panel::matchId);
+    CHECK (w.panel()->getMatchReadout() == "PLAY YOUR MIX FIRST");
+    CHECK (! w.processor.getTone().getView().matched);
+
+    // My mix plays (the same noise with its top taken away): the read-out counts what it has.
+    w.play (noise (8.0, 6, 0.5, 800.0));
+    w.click (Panel::matchId);                    // clears the note
+    CHECK (w.processor.getTone().getView().matched);
+    CHECK (match->getToggleState() && clear->isEnabled());
+    CHECK (w.panel()->getMatchReadout() == "BRIGHT");
+    CHECK (w.analyzer()->showsEq());
+    CHECK (w.analyzer()->getRegionHandle (true).isVisible() && w.analyzer()->getRegionHandle (false).isVisible());
+
+    // The curve it shows lifts the top that my mix lacks, by the Amount: half as a session opens.
+    float atHalf = 0.0f, atFull = 0.0f, low = 0.0f;
+    CHECK (w.analyzer()->getEqAt (6000.0, atHalf));
+    CHECK (w.analyzer()->getEqAt (150.0, low));
+    CHECK_MSG (atHalf > 2.0f && atHalf > low + 2.0f, "EQ at 6 kHz " << atHalf << " dB, at 150 Hz " << low << " dB");
+
+    w.set (params::id::toneAmount, 100.0f);
+    w.processor.getTone().update();
+    w.panel()->refreshNow();
+    CHECK (w.analyzer()->getEqAt (6000.0, atFull));
+    CHECK_NEAR (atFull, 2.0f * atHalf, 0.15);
+
+    // Power off: the curve stays to look at, and is the same curve.
+    w.click (Panel::toneOnId);
+    CHECK (w.value (params::id::toneOn) < 0.5f);
+    w.processor.getTone().update();
+    w.panel()->refreshNow();
+    CHECK (w.analyzer()->showsEq());
+    CHECK (! w.processor.getTone().getView().active);
+    w.click (Panel::toneOnId);
+    CHECK (w.value (params::id::toneOn) > 0.5f);
+
+    // CLEAR MATCH: back to before, and the key M matches again.
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! w.processor.getTone().getView().matched);
+    CHECK (! match->getToggleState() && ! clear->isEnabled());
+    CHECK (! w.analyzer()->showsEq());
+    CHECK (w.panel()->getMatchReadout().endsWith ("s OF YOUR MIX READY"));
+
+    CHECK (pressKey (w, 'm'));
+    CHECK (w.processor.getTone().getView().matched);
+    CHECK (match->getToggleState());
+
+    // The window closed and opened again shows the match as it is.
+    w.close();
+    w.open();
+    w.panel()->refreshNow();
+    CHECK (w.button (Panel::matchId)->getToggleState());
+    CHECK (w.analyzer()->showsEq());
+    CHECK (w.panel()->getMatchReadout() == "BRIGHT");
+}
+
+PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
+{
+    Window w;
+
+    // The Amount: half as a session opens, in per cent.
+    auto* tone = dynamic_cast<juce::Slider*> (w.get (Panel::toneId));
+    CHECK (tone != nullptr);
+
+    if (tone != nullptr)
+    {
+        CHECK_NEAR (tone->getValue(), 50.0, 0.01);
+        CHECK (tone->getTextFromValue (50.0) == "50 %");
+        tone->setValue (80.0, juce::sendNotificationSync);
+        CHECK_NEAR (w.value (params::id::toneAmount), 80.0, 0.01);
+        w.set (params::id::toneAmount, 25.0f);
+        CHECK_NEAR (tone->getValue(), 25.0, 0.01);
+        CHECK_NEAR (tone->getValueFromText ("65 %"), 65.0, 0.001);
+    }
+
+    // Power: on as a session opens.
+    CHECK (w.button (Panel::toneOnId)->getToggleState());
+    w.set (params::id::toneOn, 0.0f);
+    CHECK (! w.button (Panel::toneOnId)->getToggleState());
+    w.click (Panel::toneOnId);
+    CHECK (w.value (params::id::toneOn) > 0.5f);
+
+    // Smooth and the latency mode.
+    auto* smooth = dynamic_cast<ui::Segmented*> (w.get (Panel::toneSmoothId));
+    auto* latency = dynamic_cast<ui::Segmented*> (w.get (Panel::latencyModeId));
+    CHECK (smooth != nullptr && latency != nullptr);
+
+    if (smooth != nullptr && latency != nullptr)
+    {
+        CHECK (smooth->getSelected() == 2);
+        smooth->getSegment (0)->triggerClick();
+        pump (30);
+        CHECK_NEAR (w.value (params::id::toneSmooth), 0.0, 0.01);
+        w.set (params::id::toneSmooth, 4.0f);
+        CHECK (smooth->getSelected() == 4);
+
+        // Mastering as a session opens: the plug-in is as late as the window says.
+        CHECK (latency->getSelected() == 0);
+        CHECK (w.processor.getLatencySamples() == 4095);
+        CHECK (w.panel()->getLatencyReadout() == "85 ms");
+
+        latency->getSegment (1)->triggerClick();
+        pump (60);
+        w.panel()->refreshNow();
+        CHECK_NEAR (w.value (params::id::latencyMode), 1.0, 0.01);
+        CHECK (w.processor.getLatencySamples() == 0);
+        CHECK (w.panel()->getLatencyReadout() == "0 ms");
+
+        w.set (params::id::latencyMode, 0.0f);
+        pump (60);
+        w.panel()->refreshNow();
+        CHECK (latency->getSelected() == 0);
+        CHECK (w.panel()->getLatencyReadout() == "85 ms");
+    }
+}
+
+PROREF_TEST (windowEqRegionHandlesMoveByDragAndByKeys)
+{
+    Window w;
+    w.load (0, "bright.wav", noise (20.0, 5, 0.25));
+    w.play (noise (8.0, 6, 0.5, 800.0));
+    w.click (Panel::matchId);
+    CHECK (w.processor.getTone().getView().matched);
+
+    auto* analyzer = w.analyzer();
+    auto& low = analyzer->getRegionHandle (true);
+    auto& high = analyzer->getRegionHandle (false);
+    CHECK (low.getComponentID() == Panel::regionLowId && high.getComponentID() == Panel::regionHighId);
+    CHECK (low.getTitle().isNotEmpty() && high.getTitle().isNotEmpty());
+    CHECK (low.isVisible() && high.isVisible());
+
+    // The whole range as a session opens.
+    CHECK_NEAR (w.value (params::id::toneLow), 20.0, 0.01);
+    CHECK_NEAR (w.value (params::id::toneHigh), 20000.0, 0.5);
+
+    // Dragged: the handle goes where the pointer is on the frequency scale, and so does the parameter.
+    const auto dragTo = [&] (juce::Component& handle, double hertz)
+    {
+        const auto x = analyzer->xOfFrequency (hertz) - static_cast<float> (handle.getX());
+        handle.mouseDown (mouseAt (handle, static_cast<float> (handle.getWidth()) * 0.5f, static_cast<float> (handle.getWidth()) * 0.5f, false));
+        handle.mouseDrag (mouseAt (handle, x, static_cast<float> (handle.getWidth()) * 0.5f, true));
+        handle.mouseUp (mouseAt (handle, x, static_cast<float> (handle.getWidth()) * 0.5f, true));
+        pump (30);
+    };
+
+    dragTo (low, 200.0);
+    CHECK_MSG (std::abs (std::log2 (w.value (params::id::toneLow) / 200.0)) < 0.03, "low end at " << w.value (params::id::toneLow) << " Hz");
+    CHECK_NEAR (analyzer->getRegionLow(), w.value (params::id::toneLow), 0.01);
+    CHECK_NEAR (analyzer->xOfFrequency (200.0), static_cast<float> (low.getBounds().getCentreX()), 1.5);
+
+    dragTo (high, 5000.0);
+    CHECK_MSG (std::abs (std::log2 (w.value (params::id::toneHigh) / 5000.0)) < 0.03, "high end at " << w.value (params::id::toneHigh) << " Hz");
+
+    // Outside the region the EQ does nothing; inside it still lifts the top.
+    w.processor.getTone().update();
+    w.panel()->refreshNow();
+    float below = 1.0f, above = 1.0f, inside = 0.0f;
+    CHECK (analyzer->getEqAt (60.0, below) && analyzer->getEqAt (12000.0, above) && analyzer->getEqAt (3500.0, inside));
+    CHECK_NEAR (below, 0.0, 0.05);
+    CHECK_NEAR (above, 0.0, 0.05);
+    CHECK_MSG (inside > 1.0f, "EQ at 3.5 kHz inside the region " << inside << " dB");
+
+    // The ends never come closer than a third of an octave.
+    dragTo (low, 12000.0);
+    CHECK_NEAR (std::log2 (w.value (params::id::toneHigh) / w.value (params::id::toneLow)), 1.0 / 3.0, 0.02);
+    dragTo (low, 200.0);
+
+    // Keys: a twelfth of an octave a press, a forty-eighth with Shift.
+    const auto before = w.value (params::id::toneLow);
+    CHECK (low.keyPressed (juce::KeyPress (juce::KeyPress::rightKey)));
+    pump (30);
+    CHECK_NEAR (std::log2 (w.value (params::id::toneLow) / before), 1.0 / 12.0, 0.004);
+    CHECK (low.keyPressed (juce::KeyPress (juce::KeyPress::leftKey, juce::ModifierKeys::shiftModifier, 0)));
+    pump (30);
+    CHECK_NEAR (std::log2 (w.value (params::id::toneLow) / before), 1.0 / 12.0 - 1.0 / 48.0, 0.004);
+    CHECK (! low.keyPressed (juce::KeyPress (juce::KeyPress::upKey)));
+
+    // A double click: back to the end of the scale.
+    low.mouseDoubleClick (mouseAt (low, 8.0f, 8.0f, false, 2));
+    high.mouseDoubleClick (mouseAt (high, 8.0f, 8.0f, false, 2));
+    pump (30);
+    CHECK_NEAR (w.value (params::id::toneLow), 20.0, 0.01);
+    CHECK_NEAR (w.value (params::id::toneHigh), 20000.0, 0.5);
+
+    // A host's automation moves the handles.
+    w.set (params::id::toneLow, 400.0f);
+    CHECK_NEAR (analyzer->getRegionLow(), 400.0, 1.0);
+    CHECK_NEAR (analyzer->xOfFrequency (400.0), static_cast<float> (low.getBounds().getCentreX()), 1.5);
+
+    // The window draws with a match in it, at its smallest and its largest.
+    for (const auto scale : { 0.75f, 2.0f })
+        CHECK (w.editor->createComponentSnapshot (w.editor->getLocalBounds(), true, scale).isValid());
 }
 
 PROREF_TEST (windowTakesDroppedFilesAndSlotKeys)

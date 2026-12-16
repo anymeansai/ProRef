@@ -235,8 +235,8 @@ int main (int argc, char* argv[])
         ok = writePng (sheet.createComponentSnapshot (sheet.getLocalBounds(), true, 2.0f), folder.getChildFile ("knob-states.png")) && ok;
     }
 
-    // The window at work: my mix has played for half a minute, a reference is loaded with its
-    // region on the chorus, and B is being heard.
+    // The window at work: a reference is loaded with its region on the chorus, my mix has played
+    // and been matched to it, and B is being heard.
     {
         constexpr double rate = 48000.0;
         files::TempFolder temp;
@@ -257,6 +257,10 @@ int main (int argc, char* argv[])
         pump (50);
 
         const auto mine = music (rate, 34.0, 21, 0.42, 0.21, false);
+        play (processor, mine);
+
+        // MATCH, and my mix once more through the EQ it made.
+        ok = processor.matchNow() == proref::Processor::MatchOutcome::matched && ok;
         play (processor, mine);
 
         if (auto* listen = processor.getState().getParameter (proref::params::id::listenB))

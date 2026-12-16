@@ -2,7 +2,11 @@
 
 #include "Widgets.h"
 #include "engine/Analysis.h"
+#include "engine/ToneMatch.h"
 #include "reference/ReferenceAudio.h"
+
+#include <functional>
+#include <memory>
 
 namespace proref::ui
 {
@@ -20,11 +24,18 @@ namespace proref::ui
     until the two would measure the same, so the gap shows a difference in tone, not in level.
     Everything is drawn with a slope of 4.5 dB per octave around 1 kHz, which makes a balanced mix
     lie roughly level.
+
+    Once there is a match, the EQ it makes is drawn over all of that on a scale of its own (18 dB
+    either way of the middle of the plot): what it does now, and faintly what it would do at an
+    Amount of 100 %. My mix is then drawn twice, as it arrives and as it leaves. Two handles mark
+    the action region, outside which the EQ does nothing; they are dragged, or moved with the
+    arrow keys.
 */
 class AnalyzerView final : public juce::Component
 {
 public:
     explicit AnalyzerView (Skin&);
+    ~AnalyzerView() override;
 
     /** The reference's region as measured, or nothing to compare against. */
     void setReference (const reference::Profile&);
@@ -39,7 +50,33 @@ public:
     bool getGapAt (double frequency, float& gapDb) const noexcept;
     bool hasGap() const noexcept                { return mineKnown && referenceKnown; }
 
+    //==============================================================================
+    /** The EQ match as it is now. */
+    void setTone (const engine::ToneView&);
+    bool showsEq() const noexcept               { return tone.matched; }
+
+    /** What the EQ does at a frequency, in dB; false while there is no match. */
+    bool getEqAt (double frequency, float& eqDb) const noexcept;
+
+    /** The action region's ends, in Hz. */
+    void setRegion (float lowHz, float highHz);
+    float getRegionLow() const noexcept         { return regionLow; }
+    float getRegionHigh() const noexcept        { return regionHigh; }
+
+    /** A handle is being moved: which (true for the low end), and where to. The owner sets the
+        parameter, which comes back through setRegion(). A drag is one gesture.
+    */
+    std::function<void (bool lowEnd)> onRegionDragStart, onRegionDragEnd;
+    std::function<void (bool lowEnd, float hertz, bool dragging)> onRegionChange;
+
+    juce::Component& getRegionHandle (bool lowEnd);
+
+    /** Where a frequency is drawn, in this component's coordinates, and the other way round. */
+    float xOfFrequency (double frequency) const noexcept    { return xOf (frequency); }
+    double frequencyOfX (float x) const noexcept;
+
     void paint (juce::Graphics&) override;
+    void resized() override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
 
@@ -48,8 +85,13 @@ public:
 
     static constexpr float tiltDbPerOctave = 4.5f;
     static constexpr float spanDb = 60.0f;
+    static constexpr float eqSpanDb = 18.0f;
 
 private:
+    class Handle;
+
+    void layOutHandles();
+    void moveHandle (bool lowEnd, double hertz, bool dragging);
     juce::Rectangle<float> plotArea() const noexcept;
     float xOf (double frequency) const noexcept;
     float yOf (float decibels, double frequency) const noexcept;
@@ -64,6 +106,14 @@ private:
 
     dsp::GridSpectrum mineLongTerm {};      // as last given, to tell when there is something new
     double mineSeconds = 0.0;
+
+    dsp::GridSpectrum inputLongTerm {};
+    dsp::GridSpectrum inputDb {};
+    bool inputKnown = false;
+
+    engine::ToneView tone;
+    float regionLow = 20.0f, regionHigh = 20000.0f;
+    std::unique_ptr<Handle> lowHandle, highHandle;
 
     dsp::GridSpectrum mineDb {}, referenceDb {}, referenceLowDb {}, referenceHighDb {}, gapDb {};
     double minePower = 0.0, referencePower = 0.0;       // loudness-weighted, for the equal-loudness shift
