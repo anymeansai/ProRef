@@ -170,11 +170,56 @@ int main (int argc, char* argv[])
             parameter->setValueNotifyingHost (listenToIt ? 1.0f : 0.0f);
     };
 
+    // An EQ match at work, at its whole Amount: my mix is the reference's kind of noise with its
+    // top taken away, so that the EQ has a curve to make and is not the plain delay of a flat one.
+    const auto withMatch = [&withReference] (proref::Processor& p, bool lowLatency)
+    {
+        withReference (p, false);
+
+        const auto set = [&p] (const char* id, float value)
+        {
+            if (auto* parameter = p.getState().getParameter (id))
+                parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+        };
+
+        set (proref::params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+        set (proref::params::id::toneAmount, 100.0f);
+
+        auto dull = programNoise (static_cast<int> (sampleRate) * 6);
+        const auto keep = static_cast<float> (std::exp (-2.0 * 3.14159265358979 * 1500.0 / sampleRate));
+
+        for (int c = 0; c < 2; ++c)
+        {
+            auto* samples = dull.getWritePointer (c);
+            auto state = 0.0f;
+
+            for (int i = 0; i < dull.getNumSamples(); ++i)
+            {
+                state = keep * state + (1.0f - keep) * samples[i];
+                samples[i] = 0.3f * samples[i] + 1.6f * state;
+            }
+        }
+
+        juce::MidiBuffer midi;
+
+        for (int position = 0; position + blockSize <= dull.getNumSamples(); position += blockSize)
+        {
+            juce::AudioBuffer<float> block (dull.getArrayOfWritePointers(), 2, position, blockSize);
+            p.processBlock (block, midi);
+            p.getAnalysis().drain();        // far faster than it would play: the measuring keeps up here
+        }
+
+        if (p.matchNow() != proref::Processor::MatchOutcome::matched || ! (p.getTone().update(), p.getTone().getView().active))
+            std::printf ("The benchmark's EQ match was not made: its rows measure a plain delay.\n");
+    };
+
     // The audio thread's share only: the measuring runs on a thread of its own, beside it.
     const Row rows[] = {
         { "No reference", 1.0, [] (proref::Processor&) {} },
         { "Reference loaded, listening to A", 1.0, [&withReference] (proref::Processor& p) { withReference (p, false); } },
         { "Listening to B (reference, level-matched)", 1.0, [&withReference] (proref::Processor& p) { withReference (p, true); } },
+        { "EQ match, Mastering (linear phase)", 3.0, [&withMatch] (proref::Processor& p) { withMatch (p, false); } },
+        { "EQ match, Low latency (minimum phase)", 3.0, [&withMatch] (proref::Processor& p) { withMatch (p, true); } },
     };
 
     const auto source = programNoise (static_cast<int> (sampleRate) * seconds);

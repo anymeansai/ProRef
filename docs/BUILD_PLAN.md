@@ -1,6 +1,6 @@
 # ProRef build plan
 
-Status: approved by the owner on 15 December 2026, with the recommendation taken for every open question (section 6). Milestone 0, the shell, is built; see the README for where the build stands.
+Status: approved by the owner on 15 December 2026, with the recommendation taken for every open question (section 6). See the README for where the build stands.
 "ProRef" is the working title taken from the repo name (see question Q4).
 
 How to read this:
@@ -470,7 +470,26 @@ M1 is done. These are the places where what was built is not what sections 1 to 
 
 Added beyond the plan: the gap is drawn at equal loudness (the reference's curve is moved until both would measure the same, so the gap is a difference in tone); the reference's curve has a band showing where its spectrum stayed for nine tenths of the time; "Find loudest" puts the region on the loudest twenty seconds; a reset of the meters starts from audio after the reset only.
 
-**No placeholder DSP**: a module that is not finished is not in the build and not on the screen. M1's window shows only the referencing parts.
+### M2 as built: where it differs from this plan
+
+M2, the EQ match, is done. The curve, the filter and the convolver are as section 2.5 says; these are the differences.
+
+| Plan | Built | Why |
+|---|---|---|
+| Capture: a frozen stretch of my mix's audio | The last 60 seconds of my mix's long-term spectrum, kept a second at a time (silence left out); MATCH takes what is there, 3 seconds at least | Lighter, never stale, and the same estimator as the reference's region. Nothing has to be armed before the chorus plays |
+| The spectra are reduced to 1/3-octave bands, then the difference is smoothed | Both spectra are smoothed in power over the Smooth width, then the difference is smoothed in dB over the same width | With Smooth at 1/12 octave the match can follow narrow differences; a fixed 1/3-octave reduction would have hidden them |
+| Boosts taper below 30 Hz and above 16 kHz; none within 10 dB of my noise floor | Boosts fade from 30 Hz down to nothing at 20 Hz and from 16 kHz up to nothing at 20 kHz, and from 20 dB down to 10 dB above the floor of my spectrum | The same safety, with stated ends and no step |
+| "Match results" are saved | The two spectra are saved (mine as captured, the reference's region), with the reference's name | Amount, Smooth and the region can be changed in a reopened session without capturing again |
+| Five big knobs along the foot; MATCH, the capture's length and the latency mode in the header | A strip at the foot of the panel: a small Tone knob (the Amount), power, Smooth, MATCH, CLEAR MATCH, a read-out of the capture and of what was matched to, the latency mode | The referencing window of M1 keeps its place and its size; the knobs of M3 to M5 join the strip |
+| In/out at matched loudness on a modifier key | The EQ's power key | An EQ match barely moves loudness (the level difference is taken out of the curve). The matched in/out arrives with the dynamics module (M3), which does |
+| EQ curve in white | Mint, about the middle of the plot on its own scale (plus and minus 12 dB marked), with my mix before the EQ in grey | White is my mix; the EQ's curve has to read apart from both spectra |
+| Update notice at the window's foot | In the header | The foot is the module strip now |
+
+The FIR is 8192 taps long at 48 kHz (16384 at 96 kHz, 32768 at 192 kHz), Kaiser window with β = 6, designed on an FFT eight times its length; the convolver runs its first 64 taps directly and the rest in blocks of 64 and of 1024, so it adds no delay of its own. A flat curve is a plain delay, bit for bit. Measured on a Linux build: 0.24 % of a core at 48 kHz in blocks of 512, against a budget of 3 %. Tonal balance in the listening tool's clips (`ProRefClips`): 3.7 dB from the reference before, 1.8 dB at an Amount of 50 %, 0.3 dB at 100 % (RMS over third-octave bands, 40 Hz to 16 kHz).
+
+"Mine" on the analyzer and the meters is the plug-in's output from M2 on (A as it is heard); the capture for MATCH is the input, so matching again with the EQ on does not chase its own tail.
+
+**No placeholder DSP**: a module that is not finished is not in the build and not on the screen. The window shows only the parts that are finished.
 
 **State from M1 on**: parameters, references (path, hash, region, gain, profile), match results, window scale. Saved with a version number; damaged state loads defaults and never crashes.
 

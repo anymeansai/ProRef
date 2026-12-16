@@ -235,4 +235,9 @@ if(PROREF_BUILD_TOOLS)
     proref_add_console_app(ProRefSnapshot)
     target_sources(ProRefSnapshot PRIVATE tools/Snapshot.cpp)
     target_include_directories(ProRefSnapshot PRIVATE tests)
+
+    # Listening tool: renders before/after clips through the plug-in
+    proref_add_console_app(ProRefClips)
+    target_sources(ProRefClips PRIVATE tools/Clips.cpp)
+    target_include_directories(ProRefClips PRIVATE tests)
 endif()
