@@ -2,12 +2,46 @@
 
 #include <pffft.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
 namespace proref::dsp
 {
 
+AlignedFloats::AlignedFloats (size_t n)
+    : values (static_cast<float*> (pffft_aligned_malloc (sizeof (float) * std::max<size_t> (n, 1)))), count (n)
+{
+    clear();
+}
+
+AlignedFloats::~AlignedFloats()
+{
+    if (values != nullptr)
+        pffft_aligned_free (values);
+}
+
+AlignedFloats::AlignedFloats (AlignedFloats&& other) noexcept
+    : values (other.values), count (other.count)
+{
+    other.values = nullptr;
+    other.count = 0;
+}
+
+AlignedFloats& AlignedFloats::operator= (AlignedFloats&& other) noexcept
+{
+    std::swap (values, other.values);
+    std::swap (count, other.count);
+    return *this;
+}
+
+void AlignedFloats::clear() noexcept
+{
+    if (values != nullptr)
+        std::memset (values, 0, sizeof (float) * count);
+}
+
+//==============================================================================
 struct RealFft::Impl
 {
     explicit Impl (int size)
@@ -91,6 +125,21 @@ void RealFft::inverse (const float* real, const float* imaginary, float* time) n
 
     for (int i = 0; i < fftSize; ++i)
         time[i] = impl->out[i] * scale;
+}
+
+void RealFft::forwardRaw (const float* time, float* spectrum) noexcept
+{
+    pffft_transform (impl->setup, time, spectrum, impl->work, PFFFT_FORWARD);
+}
+
+void RealFft::inverseRaw (const float* spectrum, float* time) noexcept
+{
+    pffft_transform (impl->setup, spectrum, time, impl->work, PFFFT_BACKWARD);
+}
+
+void RealFft::multiplyAdd (const float* a, const float* b, float* sum, float scale) const noexcept
+{
+    pffft_zconvolve_accumulate (impl->setup, a, b, sum, scale);
 }
 
 } // namespace proref::dsp
