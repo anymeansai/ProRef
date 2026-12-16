@@ -39,11 +39,20 @@ namespace
         return true;
     }
 
-    /** Runs the input through the processor in blocks of the given sizes, in turn. */
+    /** Runs the input through the processor in blocks of the given sizes, in turn. The plug-in is
+        late by its latency, locked or not: silence follows the input until all of it is out, and
+        what is returned is the output from the latency on, as a host lines it up.
+    */
     juce::AudioBuffer<float> run (proref::Processor& p, const juce::AudioBuffer<float>& input, std::initializer_list<int> blockSizes,
                                   bool bypassedCall = false)
     {
-        auto buffer = input;
+        const auto latency = p.getLatencySamples();
+        juce::AudioBuffer<float> buffer (input.getNumChannels(), input.getNumSamples() + latency);
+        buffer.clear();
+
+        for (int c = 0; c < input.getNumChannels(); ++c)
+            buffer.copyFrom (c, 0, input, c, 0, input.getNumSamples());
+
         juce::MidiBuffer midi;
         auto sizes = std::vector<int> (blockSizes);
         size_t next = 0;
@@ -61,7 +70,12 @@ namespace
             start += length;
         }
 
-        return buffer;
+        juce::AudioBuffer<float> output (input.getNumChannels(), input.getNumSamples());
+
+        for (int c = 0; c < input.getNumChannels(); ++c)
+            output.copyFrom (c, 0, buffer, c, latency, input.getNumSamples());
+
+        return output;
     }
 
     struct LockedProcessor

@@ -1,0 +1,294 @@
+#include "ToneMatch.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace proref::engine
+{
+
+ToneMatch::ToneMatch (std::function<ToneSettings()> settingsReader)
+    : juce::Thread ("ProRef tone match"), readSettings (std::move (settingsReader))
+{
+}
+
+void ToneMatch::shutdown()
+{
+    signalThreadShouldExit();
+    notify();
+    stopThread (5000);
+}
+
+ToneMatch::~ToneMatch()
+{
+    shutdown();
+
+    // Nothing runs any more: what the convolver holds is ours again.
+    for (auto* node : held)
+        delete node;
+}
+
+int ToneMatch::latencyFor (double rate, bool lowLatency) noexcept
+{
+    return lowLatency ? 0 : 4096 * dsp::rateScale (rate) - 1;
+}
+
+void ToneMatch::prepare (double newSampleRate, int maxBlockSize)
+{
+    {
+        const juce::ScopedLock sl (designLock);
+
+        // Audio is not running: everything the convolver held, and anything on its way there,
+        // is taken back before it is made again for this rate.
+        convolver.setKernel (nullptr);
+
+        while (convolver.takeRetired() != nullptr) {}
+
+        for (auto& node : held)
+        {
+            delete node;
+            node = nullptr;
+        }
+
+        returning.fill (false);
+        delete handoff.take();
+        handoff.collect();
+
+        if (designer == nullptr || ! juce::exactlyEqual (designer->getSampleRate(), newSampleRate))
+            designer = std::make_unique<dsp::EqDesigner> (newSampleRate);
+
+        sampleRate = newSampleRate;
+        taps.assign (static_cast<size_t> (designer->getLength()), 0.0f);
+        convolver.prepare (designer->getLength(), designer->getLatency (dsp::EqPhase::linear));
+
+        for (auto& channel : dry)
+            channel.assign (static_cast<size_t> (std::max (64, maxBlockSize)), 0.0f);
+
+        fadeSamples = std::max (1, static_cast<int> (std::lround (newSampleRate * fadeSeconds)));
+        bypassMix = 0.0f;
+        started = false;
+
+        dirty.store (false);
+        design (readSettings(), true);
+    }
+
+    if (! isThreadRunning())
+        startThread (juce::Thread::Priority::normal);
+}
+
+//==============================================================================
+void ToneMatch::setMatch (const MatchData& data)
+{
+    {
+        const juce::ScopedLock sl (designLock);
+        match = data;
+        dirty.store (true);
+    }
+
+    notify();
+}
+
+void ToneMatch::clearMatch()
+{
+    setMatch ({});
+}
+
+MatchData ToneMatch::getMatch() const
+{
+    const juce::ScopedLock sl (designLock);
+    return match;
+}
+
+ToneView ToneMatch::getView() const
+{
+    const juce::ScopedLock sl (viewLock);
+    return view;
+}
+
+void ToneMatch::update()
+{
+    const juce::ScopedLock sl (designLock);
+
+    if (designer == nullptr)
+        return;
+
+    handoff.collect();
+    const auto settings = readSettings();
+
+    if (! dirty.exchange (false) && anythingDesigned && settings == designed)
+        return;
+
+    design (settings, false);
+}
+
+void ToneMatch::run()
+{
+    while (! threadShouldExit())
+    {
+        update();
+        wait (15);
+    }
+}
+
+void ToneMatch::design (const ToneSettings& settings, bool direct)
+{
+    // The whole curve, from the two spectra of the match.
+    dsp::MatchSettings shape;
+    shape.smoothOctaves = dsp::smoothWidths[static_cast<size_t> (juce::jlimit (0, static_cast<int> (dsp::smoothWidths.size()) - 1, settings.smooth))];
+    shape.lowHz = settings.lowHz;
+    shape.highHz = settings.highHz;
+    target = match.valid ? dsp::solveMatch (match.mine, match.reference, shape) : dsp::MatchCurve {};
+
+    // As much of it as the Amount says, if the module is on.
+    const auto wanted = target.valid && settings.on ? dsp::scaledCurve (target.db, juce::jlimit (0.0f, 1.0f, settings.amount))
+                                                    : dsp::GridCurve {};
+    const auto phase = settings.lowLatency ? dsp::EqPhase::minimum : dsp::EqPhase::linear;
+    const auto latency = designer->getLatency (phase);
+    const auto flat = dsp::EqDesigner::isFlat (wanted);
+
+    Kernel kernel;
+    dsp::GridCurve response {};
+
+    if (flat)
+    {
+        // Nothing to do is a plain delay: the signal comes out as it went in, bit for bit.
+        kernel = dsp::ConvolverKernel::delay (designer->getLength(), latency);
+    }
+    else
+    {
+        designer->design (wanted, phase, taps.data(), response);
+        kernel = builder.build (taps.data(), designer->getLength(), latency);
+    }
+
+    if (direct)
+    {
+        auto* node = new Handoff::Node { std::move (kernel) };
+        held[0] = node;
+        convolver.setKernel (node->value.get());
+    }
+    else
+    {
+        handoff.give (std::move (kernel));
+    }
+
+    const auto modeChanged = anythingDesigned && settings.lowLatency != designed.lowLatency;
+    designed = settings;
+    anythingDesigned = true;
+
+    if (modeChanged && ! direct && onLatencyModeChange != nullptr)
+        onLatencyModeChange();
+
+    const juce::ScopedLock sl (viewLock);
+    view.matched = target.valid;
+    view.active = ! flat;
+    view.target = target.db;
+    view.applied = response;
+    view.offsetDb = target.offsetDb;
+    view.referenceName = match.valid ? match.referenceName : juce::String();
+    ++view.revision;
+}
+
+//==============================================================================
+void ToneMatch::handBackRetired() noexcept
+{
+    while (const auto* kernel = convolver.takeRetired())
+        for (size_t i = 0; i < held.size(); ++i)
+            if (held[i] != nullptr && held[i]->value.get() == kernel)
+                returning[i] = true;
+
+    for (size_t i = 0; i < held.size(); ++i)
+    {
+        if (returning[i] && handoff.handBack (held[i]))
+        {
+            held[i] = nullptr;
+            returning[i] = false;
+        }
+    }
+}
+
+void ToneMatch::takeKernel() noexcept
+{
+    if (convolver.isFading())
+        return;
+
+    handBackRetired();
+    const auto slot = std::find (held.begin(), held.end(), nullptr);
+
+    if (slot == held.end())
+        return;     // nowhere to keep another yet
+
+    auto* node = handoff.take();
+
+    if (node == nullptr)
+        return;
+
+    *slot = node;
+
+    // Before any audio has run there is nothing to fade from.
+    if (started)
+        convolver.fadeTo (node->value.get(), fadeSamples);
+    else
+        convolver.setKernel (node->value.get());
+
+    handBackRetired();
+}
+
+void ToneMatch::process (float* left, float* right, int numSamples, bool bypass) noexcept
+{
+    takeKernel();
+
+    const auto capacity = static_cast<int> (dry[0].size());
+    const auto goal = bypass ? 1.0f : 0.0f;
+    const auto step = 1.0f / static_cast<float> (fadeSamples);
+
+    if (! started)
+        bypassMix = goal;
+
+    for (int done = 0; done < numSamples;)
+    {
+        const auto count = std::min (numSamples - done, capacity);
+        auto* l = left + done;
+        auto* r = right + done;
+        const auto* dryLeft = dry[0].data();
+        const auto* dryRight = dry[1].data();
+
+        convolver.process (l, r, dry[0].data(), dry[1].data(), count);
+
+        if (juce::exactlyEqual (bypassMix, goal))
+        {
+            if (bypass)
+            {
+                std::copy (dryLeft, dryLeft + count, l);
+                std::copy (dryRight, dryRight + count, r);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                bypassMix = bypass ? std::min (1.0f, bypassMix + step) : std::max (0.0f, bypassMix - step);
+                l[i] += bypassMix * (dryLeft[i] - l[i]);
+                r[i] += bypassMix * (dryRight[i] - r[i]);
+            }
+        }
+
+        done += count;
+    }
+
+    started = true;
+    handBackRetired();
+}
+
+void ToneMatch::processLocked (float* left, float* right, int numSamples) noexcept
+{
+    convolver.processDelayOnly (left, right, numSamples);
+    handBackRetired();
+}
+
+void ToneMatch::reset() noexcept
+{
+    convolver.reset();
+    handBackRetired();
+    started = false;
+}
+
+} // namespace proref::engine

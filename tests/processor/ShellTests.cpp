@@ -1,5 +1,5 @@
-// The shell as a host drives it: stereo only, nothing delayed, the input out again bit for bit at
-// every sample rate and block size, nothing allocated on the audio thread, and a state that
+// The shell as a host drives it: stereo only, exactly as late as it says, the input out again bit for
+// bit at every sample rate and block size, nothing allocated on the audio thread, and a state that
 // survives being saved, reloaded, damaged and replaced.
 
 #include "Allocations.h"
@@ -41,10 +41,19 @@ namespace
         return true;
     }
 
-    /** Runs the input through the processor in blocks of one size. */
+    /** Runs the input through the processor in blocks of one size. The plug-in is late by its
+        latency: silence follows the input until all of it is out, and what is returned is the
+        output from the latency on, as a host lines it up.
+    */
     juce::AudioBuffer<float> run (proref::Processor& p, const juce::AudioBuffer<float>& input, int blockSize, bool bypassedCall = false)
     {
-        auto buffer = input;
+        const auto latency = p.getLatencySamples();
+        juce::AudioBuffer<float> buffer (input.getNumChannels(), input.getNumSamples() + latency);
+        buffer.clear();
+
+        for (int c = 0; c < input.getNumChannels(); ++c)
+            buffer.copyFrom (c, 0, input, c, 0, input.getNumSamples());
+
         juce::MidiBuffer midi;
 
         for (int start = 0; start < buffer.getNumSamples(); start += blockSize)
@@ -58,7 +67,12 @@ namespace
                 p.processBlock (block, midi);
         }
 
-        return buffer;
+        juce::AudioBuffer<float> output (input.getNumChannels(), input.getNumSamples());
+
+        for (int c = 0; c < input.getNumChannels(); ++c)
+            output.copyFrom (c, 0, buffer, c, latency, input.getNumSamples());
+
+        return output;
     }
 
     void prepare (proref::Processor& p, double sampleRate, int blockSize)
@@ -161,23 +175,40 @@ PROREF_TEST (shellBypassChangesNothing)
     }
 }
 
-PROREF_TEST (shellHasNoLatency)
+PROREF_TEST (shellIsExactlyAsLateAsItSays)
 {
     for (const auto sampleRate : sampleRates)
     {
-        proref::Processor p;
-        prepare (p, sampleRate, 512);
-        CHECK (p.getLatencySamples() == 0);
+        for (const auto lowLatency : { false, true })
+        {
+            proref::Processor p;
+            auto* mode = p.getState().getParameter (proref::params::id::latencyMode);
+            mode->setValueNotifyingHost (lowLatency ? 1.0f : 0.0f);
+            prepare (p, sampleRate, 512);
 
-        // An impulse comes out where it went in.
-        juce::AudioBuffer<float> impulse (2, 2048);
-        impulse.clear();
-        impulse.setSample (0, 100, 1.0f);
-        impulse.setSample (1, 100, -1.0f);
+            // Mastering: the linear-phase EQ's 4095 samples at 44.1 and 48 kHz, twice and four
+            // times that (and one) at the higher rates. Low latency: none.
+            const auto scale = sampleRate > 100000.0 ? 4 : (sampleRate > 50000.0 ? 2 : 1);
+            const auto latency = lowLatency ? 0 : 4096 * scale - 1;
+            CHECK (p.getLatencySamples() == latency);
 
-        const auto output = run (p, impulse, 512);
-        CHECK (juce::exactlyEqual (output.getSample (0, 100), 1.0f) && juce::exactlyEqual (output.getSample (1, 100), -1.0f));
-        CHECK (juce::exactlyEqual (output.getMagnitude (0, 100), 0.0f) && juce::exactlyEqual (output.getMagnitude (101, 2048 - 101), 0.0f));
+            // An impulse comes out exactly that much later, and nothing else comes out.
+            juce::AudioBuffer<float> impulse (2, latency + 2048);
+            impulse.clear();
+            impulse.setSample (0, 100, 1.0f);
+            impulse.setSample (1, 100, -1.0f);
+            juce::MidiBuffer midi;
+
+            for (int start = 0; start < impulse.getNumSamples(); start += 512)
+            {
+                juce::AudioBuffer<float> block (impulse.getArrayOfWritePointers(), 2, start, juce::jmin (512, impulse.getNumSamples() - start));
+                p.processBlock (block, midi);
+            }
+
+            const auto at = 100 + latency;
+            CHECK (juce::exactlyEqual (impulse.getSample (0, at), 1.0f) && juce::exactlyEqual (impulse.getSample (1, at), -1.0f));
+            CHECK (juce::exactlyEqual (impulse.getMagnitude (0, at), 0.0f) && juce::exactlyEqual (impulse.getMagnitude (at + 1, impulse.getNumSamples() - at - 1), 0.0f));
+        }
     }
 }
 

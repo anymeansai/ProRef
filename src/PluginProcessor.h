@@ -2,6 +2,7 @@
 
 #include "engine/Analysis.h"
 #include "engine/Monitor.h"
+#include "engine/ToneMatch.h"
 #include "licensing/Activation.h"
 #include "reference/ReferenceLibrary.h"
 #include "reference/ReferencePlayer.h"
@@ -16,19 +17,23 @@ namespace proref
 
 /** The plug-in. Stereo in, stereo out.
 
-    As it stands it is a referencing tool: A is my signal, which passes through bit for bit and
-    undelayed; B is a reference track, brought to my loudness; both are measured all the time.
-    Each processing module of the build plan (docs/BUILD_PLAN.md) is added here in its own
-    milestone.
+    A is my signal through the plug-in's chain, B is a reference track brought to my loudness;
+    both are measured all the time. The chain as it stands is the EQ match: until MATCH has been
+    pressed it does nothing, and A is my signal bit for bit, late by the plug-in's latency. Each
+    further module of the build plan (docs/BUILD_PLAN.md) is added here in its own milestone.
+
+    The latency depends on the latency mode alone: never on bypass, power buttons, Amounts or
+    whether there is a match.
 */
-class Processor final : public juce::AudioProcessor
+class Processor final : public juce::AudioProcessor,
+                        private juce::AsyncUpdater
 {
 public:
     /** A plug-in that needs no activation. */
     Processor();
 
     /** A plug-in that is locked until the activation says this computer is activated: until then
-        its output is its input, bit for bit, and its editor shows the key panel. With no activation
+        its output is its input, bit for bit (as late as the plug-in is), and its editor shows the key panel. With no activation
         (nullptr) it is never locked. The plug-in itself is made with the process's own activation
         when it is built with PROREF_REQUIRE_ACTIVATION (see createPluginFilter); the tests give it
         one of their own.
@@ -98,8 +103,37 @@ public:
     float getMatchGainDb() const noexcept { return matchGainDb.load (std::memory_order_acquire); }
     bool isMatchKnown() const noexcept { return matchKnown.load (std::memory_order_acquire); }
 
+    //==============================================================================
+    /** The EQ match. */
+    engine::ToneMatch& getTone() noexcept { return tone; }
+
+    enum class MatchOutcome
+    {
+        matched,
+        needsReference,     // the active slot has nothing to match to
+        needsAudio          // not enough of my mix has played yet
+    };
+
+    /** MATCH: takes my input as captured over the last minute and the active reference's region,
+        and makes the EQ from them. Not from the audio thread.
+    */
+    MatchOutcome matchNow();
+
+    /** Forgets the match: the chain does nothing again. */
+    void clearMatch();
+
+    /** How much of my mix has to have played before a match can be made, in seconds. */
+    static constexpr double minimumCaptureSeconds = 3.0;
+
+    /** Reports the latency of the latency mode as it is now. The plug-in does this by itself
+        when the mode changes; the tests do not wait for the message it sends itself.
+    */
+    void updateLatency();
+
 private:
     void render (juce::AudioBuffer<float>&, bool forceBypass) noexcept;
+    engine::ToneSettings readToneSettings() const noexcept;
+    void handleAsyncUpdate() override;
 
     const std::shared_ptr<licensing::Activation> activation;   // before the state: there for as long as anything else
     const std::shared_ptr<update::UpdateChecker> updateChecker;
@@ -111,11 +145,19 @@ private:
     std::atomic<float>* referenceTrim = nullptr;
     std::atomic<float>* monitorMode = nullptr;
     std::atomic<float>* playMode = nullptr;
+    std::atomic<float>* toneAmount = nullptr;
+    std::atomic<float>* toneSmooth = nullptr;
+    std::atomic<float>* toneOn = nullptr;
+    std::atomic<float>* toneLow = nullptr;
+    std::atomic<float>* toneHigh = nullptr;
+    std::atomic<float>* latencyMode = nullptr;
 
     reference::ReferencePlayer player;                  // before the library, which feeds it
     reference::ReferenceLibrary references { player };
     engine::Analysis analysis;
     engine::Monitor monitor;
+    engine::ToneMatch tone;
+    double preparedRate = 0.0;
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time
     int chunkSize = 512;

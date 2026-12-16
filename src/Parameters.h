@@ -18,6 +18,14 @@ namespace id
     inline constexpr const char* referenceTrim = "referenceTrim"; // dB on top of that, or instead of it
     inline constexpr const char* monitor = "monitor";           // stereo, left, right, mid, side
     inline constexpr const char* playMode = "playMode";         // latch, cue, sync, free
+
+    // The EQ match (the Tone module).
+    inline constexpr const char* toneAmount = "toneAmount";     // how much of the match curve, percent of its dB
+    inline constexpr const char* toneSmooth = "toneSmooth";     // how wide a band counts as one
+    inline constexpr const char* toneOn = "toneOn";             // the module's power button
+    inline constexpr const char* toneLow = "toneLow";           // the action region, Hz
+    inline constexpr const char* toneHigh = "toneHigh";
+    inline constexpr const char* latencyMode = "latencyMode";   // mastering (linear phase), low latency
 }
 
 namespace range
@@ -26,11 +34,22 @@ namespace range
 
     /** The furthest the level match moves the reference, in dB either way. */
     inline constexpr float matchLimit = 24.0f;
+
+    /** The Amount of the EQ match: never 100 % until it is turned there. */
+    inline constexpr float toneAmountDefault = 50.0f;
+
+    /** The action region's ends, in Hz, and the closest they come to each other, in octaves. */
+    inline constexpr float regionMin = 20.0f, regionMax = 20000.0f;
+    inline constexpr float regionMinOctaves = 1.0f / 3.0f;
 }
 
 /** The choices, in the order of engine::MonitorMode and reference::PlayMode. */
 juce::StringArray monitorChoices();
 juce::StringArray playModeChoices();
+
+/** In the order of dsp::smoothWidths, and of ToneSettings::lowLatency. */
+juce::StringArray smoothChoices();
+juce::StringArray latencyChoices();
 
 /** Builds the parameter layout used by the processor's AudioProcessorValueTreeState. */
 juce::AudioProcessorValueTreeState::ParameterLayout createLayout();

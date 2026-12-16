@@ -3,6 +3,70 @@
 namespace proref::engine
 {
 
+void SpectrumHistory::prepare (int seconds, int framesPerSecond)
+{
+    sums.assign (static_cast<size_t> (seconds), dsp::GridSpectrum {});
+    frames.assign (static_cast<size_t> (seconds), 0);
+    framesPerSlot = std::max (1, framesPerSecond);
+    index = 0;
+}
+
+void SpectrumHistory::clear() noexcept
+{
+    for (auto& sum : sums)
+        sum.fill (0.0f);
+
+    std::fill (frames.begin(), frames.end(), 0);
+    index = 0;
+}
+
+void SpectrumHistory::add (const dsp::GridSpectrum& frame) noexcept
+{
+    if (sums.empty())
+        return;
+
+    if (frames[static_cast<size_t> (index)] >= framesPerSlot)
+    {
+        // This second is full: on to the next, which replaces the oldest.
+        index = (index + 1) % static_cast<int> (sums.size());
+        sums[static_cast<size_t> (index)].fill (0.0f);
+        frames[static_cast<size_t> (index)] = 0;
+    }
+
+    auto& sum = sums[static_cast<size_t> (index)];
+
+    for (int i = 0; i < dsp::gridPoints; ++i)
+        sum[static_cast<size_t> (i)] += frame[static_cast<size_t> (i)];
+
+    ++frames[static_cast<size_t> (index)];
+}
+
+int SpectrumHistory::mean (dsp::GridSpectrum& result, int seconds) const noexcept
+{
+    std::array<double, dsp::gridPoints> total {};
+    int count = 0;
+    const auto size = static_cast<int> (sums.size());
+
+    for (int back = 0; back < std::min (seconds, size); ++back)
+    {
+        const auto slot = static_cast<size_t> ((index - back + size) % size);
+
+        if (frames[slot] == 0)
+            continue;
+
+        count += frames[slot];
+
+        for (int i = 0; i < dsp::gridPoints; ++i)
+            total[static_cast<size_t> (i)] += sums[slot][static_cast<size_t> (i)];
+    }
+
+    for (int i = 0; i < dsp::gridPoints; ++i)
+        result[static_cast<size_t> (i)] = count > 0 ? static_cast<float> (total[static_cast<size_t> (i)] / count) : 0.0f;
+
+    return count;
+}
+
+//==============================================================================
 Analysis::Analysis()
     : juce::Thread ("ProRef analysis")
 {
@@ -27,8 +91,10 @@ void Analysis::prepare (double newSampleRate)
 
         // Room for a second and a half: the thread comes round every few milliseconds.
         const auto capacity = static_cast<int> (newSampleRate * 1.5);
+        inputTap.prepare (capacity);
         mineTap.prepare (capacity);
         referenceTap.prepare (capacity);
+        inputTap.reset();
         mineTap.reset();
         referenceTap.reset();
         scratchLeft.assign (8192, 0.0f);
@@ -38,15 +104,12 @@ void Analysis::prepare (double newSampleRate)
         referenceMeter.prepare (newSampleRate);
         mineTrace.prepare (newSampleRate);
         referenceTrace.prepare (newSampleRate);
+        inputFramer.prepare (newSampleRate);
         mineFramer.prepare (newSampleRate);
 
-        framesPerSlot = std::max (1, static_cast<int> (std::lround (newSampleRate / mineFramer.hopLength())));
-
-        for (auto& slot : slotSums)
-            slot.fill (0.0f);
-
-        slotFrames.fill (0);
-        slotIndex = 0;
+        const auto framesPerSecond = static_cast<int> (std::lround (newSampleRate / mineFramer.hopLength()));
+        inputHistory.prepare (captureSeconds, framesPerSecond);
+        mineHistory.prepare (longTermSeconds, framesPerSecond);
         referencePlaying = false;
         lastDrain = juce::Time::getMillisecondCounter();
     }
@@ -102,6 +165,22 @@ void Analysis::drain()
     lastDrain = now;
     auto mineArrived = false;
 
+    // The input: its long-term spectrum is the capture a match is made from, gathered whether
+    // or not anyone is looking.
+    for (;;)
+    {
+        const auto count = inputTap.pop (scratchLeft.data(), scratchRight.data(), chunk);
+
+        if (count == 0)
+            break;
+
+        inputFramer.process (scratchLeft.data(), scratchRight.data(), count, [this] (const dsp::GridSpectrum& frame, bool silent)
+        {
+            if (! silent)
+                inputHistory.add (frame);
+        });
+    }
+
     for (;;)
     {
         const auto count = mineTap.pop (scratchLeft.data(), scratchRight.data(), chunk);
@@ -119,23 +198,8 @@ void Analysis::drain()
         // there the moment the window opens.
         mineFramer.process (scratchLeft.data(), scratchRight.data(), count, [this] (const dsp::GridSpectrum& frame, bool silent)
         {
-            if (silent)
-                return;
-
-            if (slotFrames[static_cast<size_t> (slotIndex)] >= framesPerSlot)
-            {
-                // This second is full: on to the next, which replaces the oldest.
-                slotIndex = (slotIndex + 1) % longTermSeconds;
-                slotSums[static_cast<size_t> (slotIndex)].fill (0.0f);
-                slotFrames[static_cast<size_t> (slotIndex)] = 0;
-            }
-
-            auto& sum = slotSums[static_cast<size_t> (slotIndex)];
-
-            for (int i = 0; i < dsp::gridPoints; ++i)
-                sum[static_cast<size_t> (i)] += frame[static_cast<size_t> (i)];
-
-            ++slotFrames[static_cast<size_t> (slotIndex)];
+            if (! silent)
+                mineHistory.add (frame);
         });
     }
 
@@ -188,26 +252,23 @@ void Analysis::drain()
             spectra.referenceLive = referenceTrace.trace();
             spectra.referencePlaying = referencePlaying;
 
-            std::array<double, dsp::gridPoints> sum {};
-            int frames = 0;
+            const auto secondsOf = [this] (int frames) { return sampleRate > 0.0 ? frames * mineFramer.hopLength() / sampleRate : 0.0; };
+            spectra.mineSeconds = secondsOf (mineHistory.mean (spectra.mineLongTerm, longTermSeconds));
+            spectra.inputSeconds = secondsOf (inputHistory.mean (spectra.inputLongTerm, longTermSeconds));
 
-            for (int s = 0; s < longTermSeconds; ++s)
-            {
-                if (slotFrames[static_cast<size_t> (s)] == 0)
-                    continue;
-
-                frames += slotFrames[static_cast<size_t> (s)];
-
-                for (int i = 0; i < dsp::gridPoints; ++i)
-                    sum[static_cast<size_t> (i)] += slotSums[static_cast<size_t> (s)][static_cast<size_t> (i)];
-            }
-
-            for (int i = 0; i < dsp::gridPoints; ++i)
-                spectra.mineLongTerm[static_cast<size_t> (i)] = frames > 0 ? static_cast<float> (sum[static_cast<size_t> (i)] / frames) : 0.0f;
-
-            spectra.mineSeconds = sampleRate > 0.0 ? frames * mineFramer.hopLength() / sampleRate : 0.0;
+            dsp::GridSpectrum whole {};
+            spectra.captureSeconds = secondsOf (inputHistory.mean (whole, captureSeconds));
         }
     }
+}
+
+Capture Analysis::getCapture() const
+{
+    const juce::ScopedLock sl (stateLock);
+    Capture capture;
+    const auto frames = inputHistory.mean (capture.mean, captureSeconds);
+    capture.seconds = sampleRate > 0.0 ? frames * inputFramer.hopLength() / sampleRate : 0.0;
+    return capture;
 }
 
 MeterSnapshot Analysis::getMeters() const

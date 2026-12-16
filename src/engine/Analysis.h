@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <vector>
 
 namespace proref::engine
 {
@@ -19,20 +20,55 @@ struct MeterSnapshot
     bool referencePlaying = false;
 };
 
-/** What the analyzer shows. */
+/** What the analyzer shows. "Mine" is my signal as it leaves the plug-in, "input" as it arrives. */
 struct SpectrumSnapshot
 {
     dsp::TraceSpectrum mineLive {}, referenceLive {};       // decibels
     bool referencePlaying = false;
     dsp::GridSpectrum mineLongTerm {};                      // power: the mean of my last half minute
     double mineSeconds = 0.0;                               // how much audio that mean is over
+    dsp::GridSpectrum inputLongTerm {};                     // the same of the input
+    double inputSeconds = 0.0;
+    double captureSeconds = 0.0;                            // how much the capture for a match holds
+};
+
+/** What a match is made from: the long-term spectrum of my input over the last minute that was
+    not silence.
+*/
+struct Capture
+{
+    dsp::GridSpectrum mean {};      // power
+    double seconds = 0.0;           // how much audio it is the mean of
+};
+
+/** The long-term spectrum of the last so many seconds: a sum of frames for each second, the
+    oldest second replaced by the newest. Silence is never added, so it holds the last so many
+    seconds in which something sounded.
+*/
+class SpectrumHistory
+{
+public:
+    void prepare (int seconds, int framesPerSecond);
+    void clear() noexcept;
+    void add (const dsp::GridSpectrum& frame) noexcept;
+
+    /** The mean over the newest `seconds` seconds. Returns how many frames that was. */
+    int mean (dsp::GridSpectrum& result, int seconds) const noexcept;
+
+private:
+    std::vector<dsp::GridSpectrum> sums;
+    std::vector<int> frames;
+    int index = 0;
+    int framesPerSlot = 23;
 };
 
 /** Everything that is measured about the audio, on a thread of its own.
 
-    The audio thread only pushes samples into two queues (mine, and the reference as it plays).
-    This thread drains them, runs the loudness meters and the spectra, and publishes what the
-    window draws and what the level match needs. It measures nothing the audio thread waits for.
+    The audio thread only pushes samples into three queues: my signal as it arrives (the input),
+    my signal as it leaves (mine, what A sounds like), and the reference as it plays. This thread
+    drains them, runs the loudness meters and the spectra, and publishes what the window draws,
+    what the level match needs and what a match is made from. It measures nothing the audio
+    thread waits for.
 */
 class Analysis final : private juce::Thread
 {
@@ -45,6 +81,7 @@ public:
 
     //==============================================================================
     // The audio thread.
+    void pushInput (const float* left, const float* right, int numSamples) noexcept { inputTap.push (left, right, numSamples); }
     void pushMine (const float* left, const float* right, int numSamples) noexcept { mineTap.push (left, right, numSamples); }
     void pushReference (const float* left, const float* right, int numSamples) noexcept { referenceTap.push (left, right, numSamples); }
 
@@ -65,31 +102,32 @@ public:
     MeterSnapshot getMeters() const;
     SpectrumSnapshot getSpectra() const;
 
-    /** How much audio the two queues have had to drop. */
-    int getDroppedSamples() const noexcept { return mineTap.getDropped() + referenceTap.getDropped(); }
+    /** My input as a match would take it now. Not from the audio thread. */
+    Capture getCapture() const;
+
+    /** How much audio the queues have had to drop. */
+    int getDroppedSamples() const noexcept { return inputTap.getDropped() + mineTap.getDropped() + referenceTap.getDropped(); }
 
     /** Measures whatever is queued, now, on the calling thread (never the audio thread). The
         thread does this by itself every few milliseconds; the tests do not wait for it.
     */
     void drain();
 
-    /** How long the long-term spectrum looks back, in seconds. */
+    /** How long the long-term spectrum looks back, in seconds, and how long the capture does. */
     static constexpr int longTermSeconds = 30;
+    static constexpr int captureSeconds = 60;
 
 private:
     void run() override;
 
-    AudioTap mineTap, referenceTap;
+    AudioTap inputTap, mineTap, referenceTap;
 
-    juce::CriticalSection stateLock;        // the meters and spectra: this thread, and prepare()
+    mutable juce::CriticalSection stateLock;    // the meters and spectra: this thread, prepare() and getCapture()
     double sampleRate = 0.0;
     dsp::LoudnessMeter mineMeter, referenceMeter;
     dsp::LiveTrace mineTrace, referenceTrace;
-    dsp::LongTermFramer mineFramer;
-    std::array<dsp::GridSpectrum, longTermSeconds> slotSums {};     // a second of frames each
-    std::array<int, longTermSeconds> slotFrames {};
-    int slotIndex = 0;
-    int framesPerSlot = 23;
+    dsp::LongTermFramer inputFramer, mineFramer;
+    SpectrumHistory inputHistory, mineHistory;
     std::vector<float> scratchLeft, scratchRight;
     juce::uint32 lastReferenceAudio = 0, lastDrain = 0;
     bool referencePlaying = false;

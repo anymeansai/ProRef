@@ -47,6 +47,15 @@ namespace
             parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
     }
 
+    /** These tests are about the referencing, sample for sample: they run in the low-latency
+        mode, where the plug-in is not late at all. What the latency of the Mastering mode does is
+        the EQ match's tests' business (ToneTests.cpp).
+    */
+    void makeUndelayed (Processor& p)
+    {
+        setParameter (p, params::id::latencyMode, 1.0f);
+    }
+
     /** Runs the input through in blocks of one size, measuring what is queued after every block so
         that the level match does not depend on how busy this machine is.
     */
@@ -97,6 +106,7 @@ namespace
         {
             file = temp.file ("reference.wav");
             CHECK (files::write (file, reference, rate));
+            makeUndelayed (processor);
             processor.setPlayConfigDetails (2, 2, sampleRate, blockSize);
             processor.prepareToPlay (sampleRate, blockSize);
             processor.getReferences().load (0, file);
@@ -412,6 +422,7 @@ PROREF_TEST (withNoReferenceBIsMyMix)
 {
     // Nothing loaded: asking for B changes nothing, bit for bit.
     Processor p;
+    makeUndelayed (p);
     p.setPlayConfigDetails (2, 2, rate, 512);
     p.prepareToPlay (rate, 512);
     setParameter (p, params::id::listenB, 1.0f);

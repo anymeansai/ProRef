@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -318,10 +319,22 @@ void Convolver::process (float* left, float* right, float* dryLeft, float* dryRi
             for (int i = 0; i < count; ++i)
                 channel.ring[static_cast<size_t> ((writePosition + i) & ringMask)] = samples[i];
 
-            auto* recent = channel.recent.data();
-            std::copy (samples, samples + count, recent + Layout::head - 1);
-            std::copy (samples, samples + count, channel.small.window.data() + Layout::smallBlock + fillSmall);
-            std::copy (samples, samples + count, channel.large.window.data() + Layout::largeBlock + fillLarge);
+            // The FIRs are given silence for anything that is not a number: one such sample
+            // would otherwise be in everything they put out for as long as they are. (The
+            // delayed, unprocessed signal keeps it, as it keeps everything.)
+            auto* recent = channel.recent.data() + Layout::head - 1;
+            auto* smallWindow = channel.small.window.data() + Layout::smallBlock + fillSmall;
+            auto* largeWindow = channel.large.window.data() + Layout::largeBlock + fillLarge;
+
+            for (int i = 0; i < count; ++i)
+            {
+                const auto clean = std::isfinite (samples[i]) ? samples[i] : 0.0f;
+                recent[i] = clean;
+                smallWindow[i] = clean;
+                largeWindow[i] = clean;
+            }
+
+            recent = channel.recent.data();
 
             for (size_t k = 0; k < (fading ? 2u : 1u); ++k)
             {

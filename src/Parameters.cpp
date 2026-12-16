@@ -1,10 +1,17 @@
 #include "Parameters.h"
 
+#include "dsp/MatchCurve.h"
+
+#include <cmath>
+
 namespace proref::params
 {
 
 juce::StringArray monitorChoices()  { return { "Stereo", "Left", "Right", "Mid", "Side" }; }
 juce::StringArray playModeChoices() { return { "Latch", "Cue", "Sync", "Free" }; }
+
+juce::StringArray smoothChoices()   { return { "1/12 oct", "1/6 oct", "1/3 oct", "1/2 oct", "1 oct" }; }
+juce::StringArray latencyChoices()  { return { "Mastering", "Low latency" }; }
 
 juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 {
@@ -25,6 +32,30 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { id::monitor, 1 }, "Monitor", monitorChoices(), 0));
     layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { id::playMode, 1 }, "Reference play mode", playModeChoices(), 0));
+
+    // The EQ match.
+    layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id::toneAmount, 1 }, "Tone amount",
+                                                             juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), range::toneAmountDefault,
+                                                             juce::AudioParameterFloatAttributes().withLabel ("%")
+                                                                 .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)); })));
+
+    layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { id::toneSmooth, 1 }, "Tone smoothing", smoothChoices(), dsp::defaultSmoothIndex));
+    layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id::toneOn, 1 }, "Tone", true));
+
+    // The action region's ends move evenly in octaves, as the analyzer is drawn.
+    const auto frequencyRange = [] { return juce::NormalisableRange<float> (
+        range::regionMin, range::regionMax,
+        [] (float start, float end, float proportion) { return start * std::pow (end / start, proportion); },
+        [] (float start, float end, float value) { return std::log (juce::jlimit (start, end, value) / start) / std::log (end / start); },
+        [] (float start, float end, float value) { return juce::jlimit (start, end, value); }); };
+
+    const auto hertz = juce::AudioParameterFloatAttributes().withLabel ("Hz")
+                           .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)); });
+
+    layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id::toneLow, 1 }, "Tone from", frequencyRange(), range::regionMin, hertz));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id::toneHigh, 1 }, "Tone to", frequencyRange(), range::regionMax, hertz));
+
+    layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { id::latencyMode, 1 }, "Latency mode", latencyChoices(), 0));
 
     return layout;
 }

@@ -3,7 +3,9 @@
 #include "Parameters.h"
 #include "ui/Editor.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace proref
 {
@@ -11,6 +13,30 @@ namespace
 {
     const juce::Identifier stateType { "ProRefState" };
     constexpr const char* stateVersionAttribute = "stateVersion";
+
+    // The match, as it is saved: the two spectra it was made from.
+    const juce::Identifier matchType { "Match" };
+    constexpr const char* matchMine = "mine";
+    constexpr const char* matchReference = "reference";
+    constexpr const char* matchSeconds = "seconds";
+    constexpr const char* matchName = "name";
+
+    juce::String spectrumToText (const dsp::GridSpectrum& spectrum)
+    {
+        return juce::MemoryBlock (spectrum.data(), sizeof (float) * spectrum.size()).toBase64Encoding();
+    }
+
+    /** False unless the text is a whole spectrum of finite, non-negative powers. */
+    bool spectrumFromText (const juce::String& text, dsp::GridSpectrum& spectrum)
+    {
+        juce::MemoryBlock block;
+
+        if (! block.fromBase64Encoding (text) || block.getSize() != sizeof (float) * spectrum.size())
+            return false;
+
+        std::memcpy (spectrum.data(), block.getData(), block.getSize());
+        return std::all_of (spectrum.begin(), spectrum.end(), [] (float v) { return std::isfinite (v) && v >= 0.0f; });
+    }
 }
 
 Processor::Processor()
@@ -25,7 +51,8 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       activation (std::move (activationToUse)),
       updateChecker (std::move (updateCheckerToUse)),
-      state (*this, nullptr, stateType, params::createLayout())
+      state (*this, nullptr, stateType, params::createLayout()),
+      tone ([this] { return readToneSettings(); })
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (state.getParameter (params::id::bypass));
     jassert (bypassParam != nullptr);
@@ -36,9 +63,77 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
     monitorMode = state.getRawParameterValue (params::id::monitor);
     playMode = state.getRawParameterValue (params::id::playMode);
     jassert (listenB != nullptr && levelMatch != nullptr && referenceTrim != nullptr && monitorMode != nullptr && playMode != nullptr);
+
+    toneAmount = state.getRawParameterValue (params::id::toneAmount);
+    toneSmooth = state.getRawParameterValue (params::id::toneSmooth);
+    toneOn = state.getRawParameterValue (params::id::toneOn);
+    toneLow = state.getRawParameterValue (params::id::toneLow);
+    toneHigh = state.getRawParameterValue (params::id::toneHigh);
+    latencyMode = state.getRawParameterValue (params::id::latencyMode);
+    jassert (toneAmount != nullptr && toneSmooth != nullptr && toneOn != nullptr && toneLow != nullptr && toneHigh != nullptr && latencyMode != nullptr);
+
+    // The host is told of a new latency from the message thread, whichever thread saw the change.
+    tone.onLatencyModeChange = [this] { triggerAsyncUpdate(); };
 }
 
-Processor::~Processor() = default;
+Processor::~Processor()
+{
+    // The module's thread is the one that asks for the latency to be reported again.
+    tone.shutdown();
+    cancelPendingUpdate();
+}
+
+engine::ToneSettings Processor::readToneSettings() const noexcept
+{
+    engine::ToneSettings settings;
+    settings.amount = toneAmount->load (std::memory_order_relaxed) * 0.01f;
+    settings.smooth = juce::roundToInt (toneSmooth->load (std::memory_order_relaxed));
+    settings.lowHz = toneLow->load (std::memory_order_relaxed);
+    settings.highHz = toneHigh->load (std::memory_order_relaxed);
+    settings.on = toneOn->load (std::memory_order_relaxed) > 0.5f;
+    settings.lowLatency = juce::roundToInt (latencyMode->load (std::memory_order_relaxed)) == 1;
+    return settings;
+}
+
+void Processor::updateLatency()
+{
+    if (preparedRate > 0.0)
+        setLatencySamples (engine::ToneMatch::latencyFor (preparedRate, readToneSettings().lowLatency));
+}
+
+void Processor::handleAsyncUpdate()
+{
+    updateLatency();
+}
+
+Processor::MatchOutcome Processor::matchNow()
+{
+    const auto slot = references.getSlot (references.getActive());
+
+    if (! slot.profile.valid)
+        return MatchOutcome::needsReference;
+
+    const auto capture = analysis.getCapture();
+
+    if (capture.seconds < minimumCaptureSeconds)
+        return MatchOutcome::needsAudio;
+
+    engine::MatchData data;
+    data.valid = true;
+    data.mine = capture.mean;
+    data.reference = slot.profile.mean;
+    data.mineSeconds = capture.seconds;
+    data.referenceName = slot.name;
+    tone.setMatch (data);
+    tone.update();
+    return MatchOutcome::matched;
+}
+
+void Processor::clearMatch()
+{
+    tone.clearMatch();
+    tone.update();
+}
 
 bool Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
@@ -49,9 +144,10 @@ bool Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
 
 void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    // Nothing is delayed yet. From the first module with latency on, the figure depends only on
-    // the latency mode, never on what is bypassed (docs/BUILD_PLAN.md, 1.7).
-    setLatencySamples (0);
+    // How late the plug-in is depends only on the latency mode, never on what is bypassed or
+    // matched (docs/BUILD_PLAN.md, 1.7).
+    preparedRate = sampleRate;
+    updateLatency();
 
     chunkSize = juce::jlimit (64, 8192, samplesPerBlock);
     referenceBuffer.setSize (2, chunkSize, false, true, false);
@@ -59,12 +155,16 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     player.prepare (sampleRate);
     monitor.prepare (sampleRate);
     analysis.prepare (sampleRate);
+    tone.prepare (sampleRate, samplesPerBlock);
     references.setSessionRate (sampleRate);     // reads the active reference again if the rate is new
 }
 
 void Processor::releaseResources() {}
 
-void Processor::reset() {}
+void Processor::reset()
+{
+    tone.reset();
+}
 
 void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noexcept
 {
@@ -74,20 +174,39 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
     for (auto channel = getTotalNumInputChannels(); channel < getTotalNumOutputChannels(); ++channel)
         buffer.clear (channel, 0, buffer.getNumSamples());
 
-    // Locked, the input is the output, bit for bit, and nothing else happens.
     const auto numSamples = buffer.getNumSamples();
 
-    if (isLocked() || numSamples == 0 || buffer.getNumChannels() < 2 || referenceBuffer.getNumSamples() == 0)
+    if (numSamples == 0 || buffer.getNumChannels() < 2 || referenceBuffer.getNumSamples() == 0)
         return;
 
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getWritePointer (1);
 
-    // A, my signal, is measured whichever side is heard.
+    // Locked, the output is the input, bit for bit and as late as the plug-in always is, and
+    // nothing else happens.
+    if (isLocked())
+    {
+        tone.processLocked (left, right, numSamples);
+        return;
+    }
+
+    const auto bypassed = forceBypass || bypassParam->get();
+
+    // My signal as it arrives is what a match is made from.
+    analysis.pushInput (left, right, numSamples);
+
+    // In a bounce nothing may lag behind: the EQ for the controls as they are is made now.
+    if (isNonRealtime())
+        tone.update();
+
+    // The chain. Bypassed, it puts out my signal as it came, equally late.
+    tone.process (left, right, numSamples, bypassed);
+
+    // A, my signal as it leaves, is measured whichever side is heard.
     analysis.pushMine (left, right, numSamples);
 
-    // B is for listening: a bypassed plug-in, or one the host is bouncing, puts out A as it came.
-    const auto listening = ! forceBypass && ! bypassParam->get() && ! isNonRealtime();
+    // B is for listening: a bypassed plug-in, or one the host is bouncing, puts out A alone.
+    const auto listening = ! bypassed && ! isNonRealtime();
     const auto referenceReady = player.beginBlock();
     const auto wantB = listening && referenceReady && listenB->load (std::memory_order_relaxed) > 0.5f;
     const auto mode = listening ? static_cast<engine::MonitorMode> (juce::roundToInt (monitorMode->load (std::memory_order_relaxed)))
@@ -120,7 +239,10 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
             {
                 transport.known = true;
                 transport.playing = info->getIsPlaying();
-                transport.timeInSamples = *time;
+
+                // What leaves the plug-in now entered it a latency ago: the reference follows
+                // the song as it is heard, not as it arrives.
+                transport.timeInSamples = *time - getLatencySamples();
             }
         }
     }
@@ -170,6 +292,16 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
         if (auto referencesXml = references.toState().createXml())
             xml->addChildElement (referencesXml.release());
 
+        // The match: the two spectra the EQ is made from.
+        if (const auto match = tone.getMatch(); match.valid)
+        {
+            auto* matchXml = xml->createNewChildElement (matchType);
+            matchXml->setAttribute (matchMine, spectrumToText (match.mine));
+            matchXml->setAttribute (matchReference, spectrumToText (match.reference));
+            matchXml->setAttribute (matchSeconds, match.mineSeconds);
+            matchXml->setAttribute (matchName, match.referenceName);
+        }
+
         copyXmlToBinary (*xml, destData);
     }
 }
@@ -205,8 +337,31 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
             xml->removeChildElement (referencesXml, true);
         }
 
+        // The match is the EQ module's. A state without one, or with a damaged one, has none.
+        engine::MatchData match;
+
+        if (auto* matchXml = xml->getChildByName (matchType))
+        {
+            match.valid = spectrumFromText (matchXml->getStringAttribute (matchMine), match.mine)
+                       && spectrumFromText (matchXml->getStringAttribute (matchReference), match.reference);
+            const auto seconds = matchXml->getDoubleAttribute (matchSeconds);
+            match.mineSeconds = std::isfinite (seconds) ? juce::jlimit (0.0, 3600.0, seconds) : 0.0;
+            match.referenceName = matchXml->getStringAttribute (matchName).substring (0, 200);
+            xml->removeChildElement (matchXml, true);
+        }
+
         references.fromState (referencesTree);
         state.replaceState (juce::ValueTree::fromXml (*xml));
+
+        // The EQ for what was restored is made before this returns, and the host is told if the
+        // latency mode came out different.
+        tone.setMatch (match.valid ? match : engine::MatchData {});
+        tone.update();
+
+        if (juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread())
+            updateLatency();
+        else
+            triggerAsyncUpdate();
     }
 }
 
