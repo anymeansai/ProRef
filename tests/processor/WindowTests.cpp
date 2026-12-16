@@ -597,17 +597,26 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
         CHECK (w.processor.getLatencySamples() == 4095);
         CHECK (w.panel()->getLatencyReadout() == "85 ms");
 
+        // The host is told once the new filter is made, on another thread: within moments, not at once.
+        const auto latencyBecomes = [&w] (int samples)
+        {
+            for (int tries = 0; tries < 300 && w.processor.getLatencySamples() != samples; ++tries)
+                pump (10);
+
+            return w.processor.getLatencySamples() == samples;
+        };
+
         latency->getSegment (1)->triggerClick();
-        pump (60);
+        pump (30);
         w.panel()->refreshNow();
         CHECK_NEAR (w.value (params::id::latencyMode), 1.0, 0.01);
-        CHECK (w.processor.getLatencySamples() == 0);
+        CHECK (latencyBecomes (0));
         CHECK (w.panel()->getLatencyReadout() == "0 ms");
 
         w.set (params::id::latencyMode, 0.0f);
-        pump (60);
         w.panel()->refreshNow();
         CHECK (latency->getSelected() == 0);
+        CHECK (latencyBecomes (4095));
         CHECK (w.panel()->getLatencyReadout() == "85 ms");
     }
 }
