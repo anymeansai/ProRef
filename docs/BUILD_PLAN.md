@@ -39,7 +39,7 @@ Why the Phixer files stayed closed: the brief says clean-room. A port of a recon
 
 - C++17, CMake 3.22, JUCE `8.0.18-security` by FetchContent, with the guard that the bundled VST3 SDK is 3.8.0 or later.
 - Formats: VST3 on macOS and Windows, AU on macOS. Universal macOS binary, deployment target 10.15.
-- `COMPANY_NAME "AnyMeans"`, `BUNDLE_ID com.anymeans.proref`, manufacturer code `Anym`, plug-in code `PrRf`.
+- `COMPANY_NAME "AnyMeans Audio"`, `BUNDLE_ID com.anymeans.proref`, manufacturer code `Anym`, plug-in code `PrRf`.
 - Version set once in `project(ProRef VERSION x.y.z)`.
 - Stereo in, stereo out only. No mono layout: every matching feature needs two channels.
 - Sample rates 44.1 to 192 kHz. Any block size from 1 to 8192, changing at any time.

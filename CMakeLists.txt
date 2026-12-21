@@ -121,7 +121,7 @@ endif()
 
 juce_add_plugin(ProRef
     VERSION                     ${PROJECT_VERSION}
-    COMPANY_NAME                "AnyMeans"
+    COMPANY_NAME                "AnyMeans Audio"
     BUNDLE_ID                   "com.anymeans.proref"
     PLUGIN_MANUFACTURER_CODE    Anym
     PLUGIN_CODE                 PrRf
