@@ -134,6 +134,9 @@ namespace
             file = temp.file ("reference.wav");
             CHECK (files::write (file, reference, sampleRate));
 
+            // These tests are the EQ's: the dynamics that come after it in the chain are
+            // switched off, whatever a press of MATCH makes of them.
+            setParameter (processor, params::id::dynamicsOn, 0.0f);
             setParameter (processor, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
             processor.setPlayConfigDetails (2, 2, sampleRate, blockSize);
             processor.prepareToPlay (sampleRate, blockSize);

@@ -2,6 +2,7 @@
 
 #include "engine/Analysis.h"
 #include "engine/BandEngine.h"
+#include "engine/DynamicsMatch.h"
 #include "engine/Monitor.h"
 #include "engine/ToneMatch.h"
 #include "licensing/Activation.h"
@@ -19,9 +20,10 @@ namespace proref
 /** The plug-in. Stereo in, stereo out.
 
     A is my signal through the plug-in's chain, B is a reference track brought to my loudness;
-    both are measured all the time. The chain as it stands is the EQ match: until MATCH has been
-    pressed it does nothing, and A is my signal bit for bit, late by the plug-in's latency. Each
-    further module of the build plan (docs/BUILD_PLAN.md) is added here in its own milestone.
+    both are measured all the time. The chain as it stands is the EQ match and, after it, the
+    dynamics match on four bands: until MATCH has been pressed it does nothing, and A is my
+    signal bit for bit, late by the plug-in's latency. Each further module of the build plan
+    (docs/BUILD_PLAN.md) is added here in its own milestone.
 
     The latency depends on the latency mode alone: never on bypass, power buttons, Amounts or
     whether there is a match.
@@ -81,7 +83,7 @@ public:
     juce::AudioProcessorValueTreeState& getState() noexcept { return state; }
 
     /** The version written into every saved state, and the newest one this build reads. */
-    static constexpr int stateVersion = 1;
+    static constexpr int stateVersion = 2;
 
     /** The activation this plug-in waits for, or nullptr if it needs none. */
     const std::shared_ptr<licensing::Activation>& getActivation() const noexcept { return activation; }
@@ -111,6 +113,9 @@ public:
     /** The four bands after the EQ, and what is done to each. */
     engine::BandEngine& getBands() noexcept { return bands; }
 
+    /** The dynamics match: what says how each band is to move. */
+    engine::DynamicsMatch& getDynamics() noexcept { return dynamics; }
+
     enum class MatchOutcome
     {
         matched,
@@ -119,11 +124,14 @@ public:
     };
 
     /** MATCH: takes my input as captured over the last minute and the active reference's region,
-        and makes the EQ from them. Not from the audio thread.
+        and makes the EQ from them. The dynamics are matched from the same two, on a thread of
+        their own: they follow a moment later, and getDynamics() says how that went. (They need
+        more of my mix than the EQ does, ten seconds; with less, the EQ alone is matched.) Not
+        from the audio thread.
     */
     MatchOutcome matchNow();
 
-    /** Forgets the match: the chain does nothing again. */
+    /** Forgets the match, the EQ's and the dynamics': the chain does nothing again. */
     void clearMatch();
 
     /** How much of my mix has to have played before a match can be made, in seconds. */
@@ -156,6 +164,8 @@ private:
     std::atomic<float>* toneLow = nullptr;
     std::atomic<float>* toneHigh = nullptr;
     std::atomic<float>* latencyMode = nullptr;
+    std::atomic<float>* dynamicsAmount = nullptr;
+    std::atomic<float>* dynamicsOn = nullptr;
 
     reference::ReferencePlayer player;                  // before the library, which feeds it
     reference::ReferenceLibrary references { player };
@@ -163,6 +173,7 @@ private:
     engine::Monitor monitor;
     engine::ToneMatch tone;
     engine::BandEngine bands;                           // after the EQ in the chain
+    engine::DynamicsMatch dynamics;                     // after everything it reads from and gives to
     double preparedRate = 0.0;
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time

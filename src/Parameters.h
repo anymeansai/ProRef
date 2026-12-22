@@ -26,6 +26,10 @@ namespace id
     inline constexpr const char* toneLow = "toneLow";           // the action region, Hz
     inline constexpr const char* toneHigh = "toneHigh";
     inline constexpr const char* latencyMode = "latencyMode";   // mastering (linear phase), low latency
+
+    // The dynamics match (the Dynamics module).
+    inline constexpr const char* dynamicsAmount = "dynamicsAmount"; // how much of the solved dynamics, percent
+    inline constexpr const char* dynamicsOn = "dynamicsOn";     // the module's power button
 }
 
 namespace range
@@ -38,7 +42,7 @@ namespace range
     /** The Amount of the EQ match: never 100 % until it is turned there. */
     inline constexpr float toneAmountDefault = 50.0f;
 
-    /** The Amount of the dynamics match, in percent. */
+    /** The Amount of the dynamics match, in percent: gentle until it is turned up. */
     inline constexpr float dynamicsAmountDefault = 40.0f;
 
     /** The action region's ends, in Hz, and the closest they come to each other, in octaves. */

@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 
 #include "Parameters.h"
+#include "reference/ReferenceLoader.h"
 #include "ui/Editor.h"
 
 #include <algorithm>
@@ -20,6 +21,15 @@ namespace
     constexpr const char* matchReference = "reference";
     constexpr const char* matchSeconds = "seconds";
     constexpr const char* matchName = "name";
+
+    // The dynamics match, as it is saved: what it was matched to, and what the solver found.
+    const juce::Identifier dynamicsType { "Dynamics" };
+    constexpr const char* dynamicsReference = "reference";
+    constexpr const char* dynamicsHash = "hash";
+    constexpr const char* dynamicsRegionStart = "regionStart";
+    constexpr const char* dynamicsRegionEnd = "regionEnd";
+    constexpr const char* dynamicsSeconds = "seconds";
+    constexpr const char* dynamicsPacked = "data";
 
     juce::String spectrumToText (const dsp::GridSpectrum& spectrum)
     {
@@ -52,7 +62,40 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
       activation (std::move (activationToUse)),
       updateChecker (std::move (updateCheckerToUse)),
       state (*this, nullptr, stateType, params::createLayout()),
-      tone ([this] { return readToneSettings(); })
+      tone ([this] { return readToneSettings(); }),
+      dynamics (bands, analysis.getRawCapture(),
+                [this]
+                {
+                    // The EQ as it is shown first, and then the match it was made from: if a
+                    // new match comes in between the two, the number seen here is still the
+                    // old EQ's, and the dynamics ask again when the new EQ is made.
+                    const auto view = tone.getView();
+
+                    engine::ToneState now;
+                    now.match = tone.getMatch();
+                    now.settings = readToneSettings();
+                    now.applied = view.applied;
+                    now.revision = view.revision;
+                    return now;
+                },
+                [this]
+                {
+                    const auto slot = references.getDynamicsTake();
+
+                    engine::ReferenceTake take;
+                    take.slot = slot.slot;
+                    take.loading = slot.status == reference::ReferenceLibrary::Status::loading;
+                    take.name = slot.name;
+                    take.hash = slot.hash;
+                    take.region = slot.region;
+                    take.audio = slot.audio;
+                    take.dynamics = slot.dynamics;
+                    return take;
+                },
+                [this] (const engine::ReferenceTake& take, const dsp::ReferenceDynamics& measured)
+                {
+                    references.setDynamics (take.slot, take.hash, take.region, measured);
+                })
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (state.getParameter (params::id::bypass));
     jassert (bypassParam != nullptr);
@@ -72,13 +115,19 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
     latencyMode = state.getRawParameterValue (params::id::latencyMode);
     jassert (toneAmount != nullptr && toneSmooth != nullptr && toneOn != nullptr && toneLow != nullptr && toneHigh != nullptr && latencyMode != nullptr);
 
+    dynamicsAmount = state.getRawParameterValue (params::id::dynamicsAmount);
+    dynamicsOn = state.getRawParameterValue (params::id::dynamicsOn);
+    jassert (dynamicsAmount != nullptr && dynamicsOn != nullptr);
+
     // The host is told of a new latency from the message thread, whichever thread saw the change.
     tone.onLatencyModeChange = [this] { triggerAsyncUpdate(); };
 }
 
 Processor::~Processor()
 {
-    // The module's thread is the one that asks for the latency to be reported again.
+    // The dynamics read the EQ and the references from their own thread: that one stops first.
+    // The EQ's thread is the one that asks for the latency to be reported again.
+    dynamics.shutdown();
     tone.shutdown();
     cancelPendingUpdate();
 }
@@ -97,11 +146,9 @@ engine::ToneSettings Processor::readToneSettings() const noexcept
 
 engine::BandControls Processor::readBandControls() const noexcept
 {
-    // Nothing gives the bands a program yet, and there is no control for them yet: until both
-    // exist, the dynamics stand as their controls will when they first appear.
     engine::BandControls controls;
-    controls.dynamicsAmount = params::range::dynamicsAmountDefault * 0.01f;
-    controls.dynamicsOn = true;
+    controls.dynamicsAmount = dynamicsAmount->load (std::memory_order_relaxed) * 0.01f;
+    controls.dynamicsOn = dynamicsOn->load (std::memory_order_relaxed) > 0.5f;
     return controls;
 }
 
@@ -140,6 +187,15 @@ Processor::MatchOutcome Processor::matchNow()
     data.referenceName = slot.name;
     tone.setMatch (data);
     tone.update();
+
+    // The dynamics, from my mix itself as it was captured and through the EQ just made. They
+    // need more of it than the EQ does: with less, the EQ is matched alone, and the dynamics
+    // say what they are waiting for.
+    if (analysis.getRawCapture().getSeconds() >= engine::DynamicsMatch::minimumSeconds)
+        dynamics.startMatch (slot.name, slot.hash, slot.region);
+    else
+        dynamics.cannotMatch (engine::DynamicsView::Note::needsMyMix, slot.hash, slot.region);
+
     return MatchOutcome::matched;
 }
 
@@ -147,6 +203,8 @@ void Processor::clearMatch()
 {
     tone.clearMatch();
     tone.update();
+    dynamics.clearMatch();
+    dynamics.update();
 }
 
 bool Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -171,6 +229,12 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     analysis.prepare (sampleRate);
     tone.prepare (sampleRate, samplesPerBlock);
     bands.prepare (sampleRate, samplesPerBlock);
+
+    // The bands have given up their program: the dynamics make it again, for the EQ as it is,
+    // before the first block.
+    dynamics.prepare (sampleRate);
+    dynamics.update();
+
     references.setSessionRate (sampleRate);     // reads the active reference again if the rate is new
 }
 
@@ -212,9 +276,13 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
     // My signal as it arrives is what a match is made from.
     analysis.pushInput (left, right, numSamples);
 
-    // In a bounce nothing may lag behind: the EQ for the controls as they are is made now.
+    // In a bounce nothing may lag behind: the EQ for the controls as they are is made now, and
+    // so are the dynamics for that EQ (and a match that MATCH has only just asked for).
     if (isNonRealtime())
+    {
         tone.update();
+        dynamics.update();
+    }
 
     // The chain. Bypassed, it puts out my signal as it came, equally late. The bands follow
     // the latency mode the EQ is really in, which changes on a sample of its own choosing and
@@ -322,6 +390,18 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
             matchXml->setAttribute (matchName, match.referenceName);
         }
 
+        // The dynamics match: what the solver found, as the audio thread plays it.
+        if (const auto solved = dynamics.getData(); solved.valid)
+        {
+            auto* dynamicsXml = xml->createNewChildElement (dynamicsType);
+            dynamicsXml->setAttribute (dynamicsReference, solved.referenceName);
+            dynamicsXml->setAttribute (dynamicsHash, solved.referenceHash);
+            dynamicsXml->setAttribute (dynamicsRegionStart, solved.region.start);
+            dynamicsXml->setAttribute (dynamicsRegionEnd, solved.region.end);
+            dynamicsXml->setAttribute (dynamicsSeconds, solved.mineSeconds);
+            dynamicsXml->setAttribute (dynamicsPacked, engine::DynamicsMatch::pack (solved));
+        }
+
         copyXmlToBinary (*xml, destData);
     }
 }
@@ -370,13 +450,36 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
             xml->removeChildElement (matchXml, true);
         }
 
+        // The dynamics match is the dynamics module's. A state without one (every session saved
+        // before there were dynamics), or with one that is damaged in any way, has none.
+        engine::DynamicsData solved;
+
+        if (auto* dynamicsXml = xml->getChildByName (dynamicsType))
+        {
+            const auto finite = [dynamicsXml] (const char* name, double highest)
+            {
+                const auto value = dynamicsXml->getDoubleAttribute (name);
+                return std::isfinite (value) ? juce::jlimit (0.0, highest, value) : 0.0;
+            };
+
+            solved = engine::DynamicsMatch::unpack (dynamicsXml->getStringAttribute (dynamicsPacked));
+            solved.referenceName = dynamicsXml->getStringAttribute (dynamicsReference).substring (0, 256);
+            solved.referenceHash = dynamicsXml->getStringAttribute (dynamicsHash).substring (0, 64);
+            solved.region = { finite (dynamicsRegionStart, reference::maximumReferenceSeconds), finite (dynamicsRegionEnd, reference::maximumReferenceSeconds) };
+            solved.mineSeconds = finite (dynamicsSeconds, 3600.0);
+            xml->removeChildElement (dynamicsXml, true);
+        }
+
         references.fromState (referencesTree);
         state.replaceState (juce::ValueTree::fromXml (*xml));
 
         // The EQ for what was restored is made before this returns, and the host is told if the
-        // latency mode came out different.
+        // latency mode came out different. The dynamics' program is made for that EQ, and a
+        // solve that was running is for a session that is no longer the one here.
         tone.setMatch (match.valid ? match : engine::MatchData {});
         tone.update();
+        dynamics.setData (solved);
+        dynamics.update();
 
         if (juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread())
             updateLatency();

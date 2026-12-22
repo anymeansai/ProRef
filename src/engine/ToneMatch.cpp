@@ -5,6 +5,39 @@
 
 namespace proref::engine
 {
+namespace
+{
+    /** makeToneTaps(), and beside it the whole curve of the match, which the window shows. */
+    bool designTone (const MatchData& match, const ToneSettings& settings, dsp::EqPhase phase, dsp::EqDesigner& designer,
+                     std::vector<float>& taps, dsp::GridCurve& responseDb, dsp::MatchCurve& target)
+    {
+        // The whole curve, from the two spectra of the match.
+        dsp::MatchSettings shape;
+        shape.smoothOctaves = dsp::smoothWidths[static_cast<size_t> (juce::jlimit (0, static_cast<int> (dsp::smoothWidths.size()) - 1, settings.smooth))];
+        shape.lowHz = settings.lowHz;
+        shape.highHz = settings.highHz;
+        target = match.valid ? dsp::solveMatch (match.mine, match.reference, shape) : dsp::MatchCurve {};
+
+        // As much of it as the Amount says, if the module is on.
+        const auto wanted = target.valid && settings.on ? dsp::scaledCurve (target.db, juce::jlimit (0.0f, 1.0f, settings.amount))
+                                                        : dsp::GridCurve {};
+        responseDb = {};
+
+        if (dsp::EqDesigner::isFlat (wanted))
+            return false;
+
+        taps.resize (static_cast<size_t> (designer.getLength()));
+        designer.design (wanted, phase, taps.data(), responseDb);
+        return true;
+    }
+}
+
+bool makeToneTaps (const MatchData& match, const ToneSettings& settings, dsp::EqPhase phase, dsp::EqDesigner& designer,
+                   std::vector<float>& taps, dsp::GridCurve& responseDb)
+{
+    dsp::MatchCurve target;
+    return designTone (match, settings, phase, designer, taps, responseDb, target);
+}
 
 ToneMatch::ToneMatch (std::function<ToneSettings()> settingsReader)
     : juce::Thread ("ProRef tone match"), readSettings (std::move (settingsReader))
@@ -131,33 +164,15 @@ void ToneMatch::run()
 
 void ToneMatch::design (const ToneSettings& settings, bool direct)
 {
-    // The whole curve, from the two spectra of the match.
-    dsp::MatchSettings shape;
-    shape.smoothOctaves = dsp::smoothWidths[static_cast<size_t> (juce::jlimit (0, static_cast<int> (dsp::smoothWidths.size()) - 1, settings.smooth))];
-    shape.lowHz = settings.lowHz;
-    shape.highHz = settings.highHz;
-    target = match.valid ? dsp::solveMatch (match.mine, match.reference, shape) : dsp::MatchCurve {};
-
-    // As much of it as the Amount says, if the module is on.
-    const auto wanted = target.valid && settings.on ? dsp::scaledCurve (target.db, juce::jlimit (0.0f, 1.0f, settings.amount))
-                                                    : dsp::GridCurve {};
     const auto phase = settings.lowLatency ? dsp::EqPhase::minimum : dsp::EqPhase::linear;
     const auto latency = designer->getLatency (phase);
-    const auto flat = dsp::EqDesigner::isFlat (wanted);
 
-    Kernel kernel;
     dsp::GridCurve response {};
+    const auto flat = ! designTone (match, settings, phase, *designer, taps, response, target);
 
-    if (flat)
-    {
-        // Nothing to do is a plain delay: the signal comes out as it went in, bit for bit.
-        kernel = dsp::ConvolverKernel::delay (designer->getLength(), latency);
-    }
-    else
-    {
-        designer->design (wanted, phase, taps.data(), response);
-        kernel = builder.build (taps.data(), designer->getLength(), latency);
-    }
+    // Nothing to do is a plain delay: the signal comes out as it went in, bit for bit.
+    auto kernel = flat ? dsp::ConvolverKernel::delay (designer->getLength(), latency)
+                       : builder.build (taps.data(), designer->getLength(), latency);
 
     if (direct)
     {

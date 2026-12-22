@@ -4,13 +4,22 @@
 
 #include "Allocations.h"
 #include "TestFramework.h"
+#include "dsp/Dynamic.h"
 #include "reference/Files.h"
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
+#include "dsp/DynamicsSolve.h"
 #include "dsp/Loudness.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
+#include <functional>
+#include <utility>
+#include <vector>
 
 using namespace proref;
 
@@ -97,6 +106,67 @@ namespace
                 worst = std::max (worst, std::abs (buffer.getSample (c, i) - buffer.getSample (c, i - 1)));
 
         return worst;
+    }
+
+    //==============================================================================
+    /** How the levels of the active reference's region move, measured here from the audio the
+        plug-in holds in memory, with the plug-in's own measure.
+    */
+    dsp::ReferenceDynamics dynamicsOfTheActiveRegion (Processor& p)
+    {
+        const juce::ScopedNoDenormals noDenormals;
+        const auto audio = p.getReferences().getActiveAudio();
+        CHECK (audio != nullptr);
+
+        if (audio == nullptr)
+            return {};
+
+        const auto range = audio->samplesOf (p.getReferences().getSlot (p.getReferences().getActive()).region);
+        signals::Stereo held;
+        held.left.assign (audio->getChannel (0) + range.first, audio->getChannel (0) + range.second);
+        held.right.assign (audio->getChannel (1) + range.first, audio->getChannel (1) + range.second);
+        return dsp::measureReference (dynamic::seriesOf (held, dsp::SeriesWriter::Split::fir, audio->getSampleRate()));
+    }
+
+    /** True if two measurements are the same number for number: 204 a band (201 levels, the
+        contrast, the seconds and whether the band is too short to match to).
+    */
+    bool sameDynamics (const dsp::ReferenceDynamics& a, const dsp::ReferenceDynamics& b)
+    {
+        const auto sameNumber = [] (float x, float y) { return std::isfinite (x) && std::isfinite (y) && ! (x < y) && ! (y < x); };
+        auto same = a.valid == b.valid;
+
+        for (size_t band = 0; band < a.bands.size(); ++band)
+        {
+            same = same && a.bands[band].thin == b.bands[band].thin
+                && sameNumber (a.bands[band].contrast, b.bands[band].contrast)
+                && sameNumber (a.bands[band].seconds, b.bands[band].seconds);
+
+            for (size_t i = 0; i < a.bands[band].quantile.size(); ++i)
+                same = same && sameNumber (a.bands[band].quantile[i], b.bands[band].quantile[i]);
+        }
+
+        return same;
+    }
+
+    /** True once the active reference's dynamics are measured, if that is within the time given.
+        The plug-in measures them on a thread of its own, a third of a second after the region
+        was last changed. This asks until it has, and gives up at the deadline: it waits for
+        what it is told to wait for, never for a time that should be enough.
+    */
+    bool dynamicsAreMeasuredWithin (Processor& p, int milliseconds)
+    {
+        const auto deadline = juce::Time::getMillisecondCounter() + static_cast<juce::uint32> (milliseconds);
+
+        while (! p.getReferences().getDynamicsTake().dynamics.valid)
+        {
+            if (juce::Time::getMillisecondCounter() > deadline)
+                return false;
+
+            juce::Thread::sleep (2);
+        }
+
+        return true;
     }
 
     /** A plug-in at 48 kHz with one reference loaded. */
@@ -381,6 +451,11 @@ PROREF_TEST (referencesAndSettingsSurviveSaveAndReload)
         setParameter (p, params::id::referenceTrim, -2.5f);
         setParameter (p, params::id::monitor, 3.0f);
         setParameter (p, params::id::playMode, 2.0f);
+
+        // How the region's levels move is saved with it. The plug-in measures that a moment
+        // after the region was chosen, on a thread of its own; here it is done now, so that
+        // what is saved does not depend on when that thread has its turn.
+        CHECK (p.getDynamics().measureReference());
         p.getStateInformation (saved);
     }
 
@@ -396,6 +471,7 @@ PROREF_TEST (referencesAndSettingsSurviveSaveAndReload)
     CHECK (slot.file == file);
     CHECK (slot.region == (reference::Region { 1.0, 4.0 }));
     CHECK_NEAR (slot.profile.integrated, -15.0, 0.1);
+    CHECK (slot.dynamics.valid && reference::sameRegion (slot.dynamicsRegion, slot.region));
 
     const auto value = [&p] (const char* id) { return p.getState().getRawParameterValue (id)->load(); };
     CHECK_NEAR (value (params::id::listenB), 1.0, 0.0);
@@ -431,4 +507,231 @@ PROREF_TEST (withNoReferenceBIsMyMix)
     CHECK (identical (run (p, mine), mine));
     CHECK (! p.getMonitor().isReferenceHeard());
     CHECK (! p.isMatchKnown());
+}
+
+PROREF_TEST (referenceDynamicsAreMeasuredOnceTheRegionSettles)
+{
+    // A reference is loaded, and nothing else is done: within five seconds the plug-in has
+    // measured how the levels of its region move, so that MATCH has them at once, and so that
+    // they are saved with the session for the day the file is missing.
+    Session session (dynamic::steppedNoise (16.0, 41));
+    auto& p = session.processor;
+    CHECK (dynamicsAreMeasuredWithin (p, 5000));
+
+    auto take = p.getReferences().getDynamicsTake();
+    CHECK (take.slot == 0 && take.audio != nullptr && take.status == reference::ReferenceLibrary::Status::ready);
+    CHECK (take.hash == p.getReferences().getSlot (0).hash && take.hash.isNotEmpty());
+
+    // They are the region's: what this test measures of the same audio, number for number.
+    const auto whole = dynamicsOfTheActiveRegion (p);
+    CHECK (whole.valid && sameDynamics (take.dynamics, whole));
+
+    for (const auto& band : take.dynamics.bands)
+    {
+        CHECK (! band.thin);
+        CHECK_NEAR (band.seconds, 16.0, 0.1);
+    }
+
+    // Another region: what was measured is for the old one, and is not handed out for the new.
+    p.getReferences().setRegion (0, { 2.0, 14.5 });
+    CHECK (! p.getReferences().getDynamicsTake().dynamics.valid);
+    CHECK (reference::sameRegion (p.getReferences().getDynamicsTake().region, { 2.0, 14.5 }));
+
+    // And within five seconds the new one is measured.
+    CHECK (dynamicsAreMeasuredWithin (p, 5000));
+    take = p.getReferences().getDynamicsTake();
+    const auto chosen = dynamicsOfTheActiveRegion (p);
+    CHECK (sameDynamics (take.dynamics, chosen));
+    CHECK (! sameDynamics (chosen, whole));
+    CHECK (reference::sameRegion (p.getReferences().getSlot (0).dynamicsRegion, { 2.0, 14.5 }));
+
+    for (const auto& band : take.dynamics.bands)
+        CHECK_NEAR (band.seconds, 12.5, 0.1);
+
+    // A slot that is not the active one is not measured, and has nothing to hand out.
+    CHECK (! p.getReferences().getSlot (1).dynamics.valid);
+}
+
+PROREF_TEST (referenceDynamicsAreSavedWithTheSlot)
+{
+    // What was measured goes into the session with its slot and comes back out of it: the same
+    // 204 numbers in each of the four bands, with the file there or gone.
+    files::TempFolder temp;
+    const auto file = temp.file ("kept.wav");
+    CHECK (files::write (file, dynamic::steppedNoise (14.0, 43), rate));
+
+    juce::ValueTree state;
+    dsp::ReferenceDynamics measured;
+    reference::ReferenceLibrary::Slot before;
+
+    {
+        Processor p;
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+        p.getReferences().load (2, file);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        p.getReferences().setRegion (2, { 1.0, 13.0 });
+        CHECK (p.getDynamics().measureReference());
+
+        before = p.getReferences().getSlot (2);
+        measured = before.dynamics;
+        CHECK (measured.valid && sameDynamics (measured, dynamicsOfTheActiveRegion (p)));
+        state = p.getReferences().toState();
+    }
+
+    // As it is packed: 204 numbers a band, 16 bits each, and the same numbers back.
+    const auto packed = reference::ReferenceLibrary::packDynamics (measured);
+    juce::MemoryBlock bytes;
+    CHECK (bytes.fromBase64Encoding (packed) && bytes.getSize() == 4 * 204 * 2);
+    CHECK (sameDynamics (reference::ReferenceLibrary::unpackDynamics (packed), measured));
+    CHECK (reference::ReferenceLibrary::packDynamics (reference::ReferenceLibrary::unpackDynamics (packed)) == packed);
+    CHECK (reference::ReferenceLibrary::packDynamics ({}).isEmpty());
+
+    const auto slotIn = [] (juce::ValueTree& tree) { return tree.getChildWithProperty ("index", 2); };
+    CHECK (slotIn (state).isValid() && slotIn (state).getProperty ("dynamics").toString() == packed);
+
+    // The file is gone from here on: nothing can be measured again, so what a slot has is what
+    // the session gave it.
+    CHECK (file.deleteFile());
+
+    {
+        Processor p;
+        p.getReferences().fromState (state);
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+
+        const auto slot = p.getReferences().getSlot (2);
+        CHECK (slot.status == reference::ReferenceLibrary::Status::offline);
+        CHECK (sameDynamics (slot.dynamics, measured));
+        CHECK (reference::sameRegion (slot.dynamicsRegion, { 1.0, 13.0 }));
+        CHECK (sameDynamics (p.getReferences().getDynamicsTake().dynamics, measured));
+
+        // And saved again, it is the same state.
+        CHECK (p.getReferences().toState().isEquivalentTo (state));
+    }
+
+    // A session whose dynamics are damaged: only they are lost. The slot is there, with its
+    // region and how it measures. Damaged as text, in length, and one number at a time: levels
+    // that fall, a level over +40 dB and one under -80 dB, a contrast over 10 and one under
+    // nothing, seconds under nothing, and a flag that is neither yes nor no.
+    juce::MemoryBlock longer (bytes), shorter (bytes.getData(), bytes.getSize() - 2), flagged (bytes);
+    longer.append ("\0\0", 2);
+    flagged[2 * (1 * 204 + 203)] = 2;
+
+    const auto with = [&measured] (const std::function<void (dsp::ReferenceDynamics&)>& change)
+    {
+        auto changed = measured;
+        change (changed);
+        return reference::ReferenceLibrary::packDynamics (changed);
+    };
+
+    const std::vector<juce::String> damaged {
+        juce::String(), juce::String ("AAAA"), juce::String ("not base64 at all!"), packed.dropLastCharacters (8),
+        longer.toBase64Encoding(), shorter.toBase64Encoding(), flagged.toBase64Encoding(),
+        with ([] (dsp::ReferenceDynamics& d) { std::swap (d.bands[1].quantile[40], d.bands[1].quantile[160]); }),
+        with ([] (dsp::ReferenceDynamics& d) { d.bands[0].quantile[200] = 41.0f; }),
+        with ([] (dsp::ReferenceDynamics& d) { d.bands[3].quantile[0] = -81.0f; }),
+        with ([] (dsp::ReferenceDynamics& d) { d.bands[2].contrast = 10.5f; }),
+        with ([] (dsp::ReferenceDynamics& d) { d.bands[2].contrast = -0.5f; }),
+        with ([] (dsp::ReferenceDynamics& d) { d.bands[1].seconds = -1.0f; }) };
+
+    // (The same changes kept inside what a measurement can give are taken.)
+    CHECK (reference::ReferenceLibrary::unpackDynamics (with ([] (dsp::ReferenceDynamics& d) { d.bands[0].quantile[200] = 40.0f; d.bands[2].contrast = 10.0f;
+                                                                                                d.bands[1].seconds = 0.0f; d.bands[1].thin = true; })).valid);
+
+    for (size_t i = 0; i < damaged.size(); ++i)
+    {
+        CHECK_MSG (! reference::ReferenceLibrary::unpackDynamics (damaged[i]).valid, "damaged dynamics " << i);
+
+        auto broken = state.createCopy();
+        slotIn (broken).setProperty ("dynamics", damaged[i], nullptr);
+
+        Processor p;
+        p.getReferences().fromState (broken);
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+
+        const auto slot = p.getReferences().getSlot (2);
+        CHECK_MSG (! slot.dynamics.valid && ! p.getReferences().getDynamicsTake().dynamics.valid, "damaged dynamics " << i);
+        CHECK (slot.status == reference::ReferenceLibrary::Status::offline);
+        CHECK (slot.name == before.name && slot.hash == before.hash && slot.file == before.file);
+        CHECK (slot.region == before.region);
+        CHECK (slot.profile.valid);
+        CHECK_NEAR (slot.profile.integrated, before.profile.integrated, 1.0e-6);
+        CHECK (p.getReferences().getActive() == 2);
+    }
+
+    // The region they were measured for is part of them: without it, or with another, they are
+    // not this region's.
+    for (const auto* wrong : { "dynamicsStart", "dynamicsEnd" })
+    {
+        auto broken = state.createCopy();
+        slotIn (broken).setProperty (wrong, 5.0, nullptr);
+
+        Processor p;
+        p.getReferences().fromState (broken);
+        CHECK (! p.getReferences().getDynamicsTake().dynamics.valid);
+        CHECK (p.getReferences().getSlot (2).profile.valid);
+    }
+}
+
+PROREF_TEST (aNewFileInASlotForgetsTheOldDynamics)
+{
+    // Another file is loaded into a slot: how the old one's levels move is forgotten there and
+    // then, and the new one's are measured.
+    Session session (dynamic::steppedNoise (12.0, 45));
+    auto& p = session.processor;
+    CHECK (p.getDynamics().measureReference());
+    const auto old = p.getReferences().getSlot (0).dynamics;
+    CHECK (old.valid);
+
+    const auto oldHash = p.getReferences().getSlot (0).hash;
+    const auto other = session.temp.file ("other.wav");
+    CHECK (files::write (other, dynamic::steppedNoise (13.0, 46), rate));
+    p.getReferences().load (0, other);
+    CHECK (! p.getReferences().getSlot (0).dynamics.valid);
+    CHECK (! p.getReferences().getDynamicsTake().dynamics.valid);
+
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+
+    // A measurement of the old file that was still under way when the new one came is turned
+    // away when it arrives: it is kept only by the slot that still holds that very file.
+    CHECK (oldHash.isNotEmpty() && oldHash != p.getReferences().getSlot (0).hash);
+    CHECK (! p.getReferences().setDynamics (0, oldHash, {}, old));
+    CHECK (! p.getReferences().setDynamics (1, oldHash, {}, old));         // an empty slot keeps nothing
+    CHECK (! p.getReferences().setDynamics (-1, oldHash, {}, old));
+    CHECK (! p.getReferences().setDynamics (8, oldHash, {}, old));
+    CHECK (dynamicsAreMeasuredWithin (p, 5000));
+    const auto fresh = p.getReferences().getDynamicsTake().dynamics;
+    CHECK (sameDynamics (fresh, dynamicsOfTheActiveRegion (p)));
+    CHECK (! sameDynamics (fresh, old));
+
+    // The same when the file itself is another one under the old name, found out when a saved
+    // session is opened: the session says how the old audio's levels moved, and the audio read
+    // now is not that audio.
+    const auto state = p.getReferences().toState();
+    CHECK (state.getChildWithProperty ("index", 0).hasProperty ("dynamics"));
+    CHECK (files::write (other, dynamic::steppedNoise (13.0, 47), rate));
+
+    Processor q;
+    makeUndelayed (q);
+    q.getReferences().fromState (state);
+    q.setPlayConfigDetails (2, 2, rate, 512);
+    q.prepareToPlay (rate, 512);
+    CHECK (q.getReferences().waitUntilLoaded (30000));
+    CHECK (q.getReferences().getSlot (0).status == reference::ReferenceLibrary::Status::ready);
+    CHECK (q.getReferences().getSlot (0).hash != p.getReferences().getSlot (0).hash);
+
+    // Measured for the audio that is there, here and now: a match is never made to levels that
+    // belong to other audio.
+    CHECK (q.getDynamics().measureReference());
+    const auto replaced = q.getReferences().getDynamicsTake().dynamics;
+    CHECK (sameDynamics (replaced, dynamicsOfTheActiveRegion (q)));
+    CHECK (! sameDynamics (replaced, fresh));
+
+    // Emptied, the slot has nothing.
+    q.getReferences().clear (0);
+    CHECK (! q.getReferences().getSlot (0).dynamics.valid);
 }

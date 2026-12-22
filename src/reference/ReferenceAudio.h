@@ -5,6 +5,7 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -20,6 +21,14 @@ struct Region
     bool operator== (const Region& other) const noexcept { return juce::exactlyEqual (start, other.start) && juce::exactlyEqual (end, other.end); }
     bool operator!= (const Region& other) const noexcept { return ! (*this == other); }
 };
+
+/** True if two regions are the same stretch to within a thousandth of a second at both ends:
+    what was measured for one then holds for the other.
+*/
+inline bool sameRegion (Region a, Region b) noexcept
+{
+    return std::abs (a.start - b.start) <= 0.001 && std::abs (a.end - b.end) <= 0.001;
+}
 
 /** The shortest region that can be chosen, in seconds. */
 inline constexpr double minimumRegionSeconds = 0.5;

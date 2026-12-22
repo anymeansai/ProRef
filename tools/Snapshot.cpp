@@ -259,8 +259,11 @@ int main (int argc, char* argv[])
         const auto mine = music (rate, 34.0, 21, 0.42, 0.21, false);
         play (processor, mine);
 
-        // MATCH, and my mix once more through the EQ it made.
+        // MATCH, and my mix once more through what it made. (The dynamics are solved on a
+        // thread of their own; here they are finished before the mix plays again, so that the
+        // picture does not depend on when that thread has its turn.)
         ok = processor.matchNow() == proref::Processor::MatchOutcome::matched && ok;
+        processor.getDynamics().update();
         play (processor, mine);
 
         if (auto* listen = processor.getState().getParameter (proref::params::id::listenB))

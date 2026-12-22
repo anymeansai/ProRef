@@ -1,0 +1,2241 @@
+// The dynamics match, as a host drives the plug-in: MATCH makes each band of my mix move in level
+// the way the reference's does and leaves it as loud as it was, in both latency modes; nothing
+// happens before a match, at an Amount of nothing or with the power off; nothing clicks; the
+// plug-in is as late as its latency mode says and no later; and the match is saved with the
+// session, with everything that can go wrong with a reference or a saved state on the way
+// (docs/BUILD_PLAN.md, 2.7, 5.4).
+//
+// Nothing here waits for the module's thread: MATCH is followed by update(), which does the same
+// work on the calling thread (or waits for the thread's identical result).
+
+#include "Allocations.h"
+#include "TestFramework.h"
+#include "dsp/Dynamic.h"
+#include "dsp/Measure.h"
+#include "dsp/Signals.h"
+#include "activation/Support.h"
+#include "processor/PlugIn.h"
+#include "reference/Files.h"
+
+#include "Parameters.h"
+#include "PluginProcessor.h"
+#include "engine/DynamicsMatch.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+using namespace proref;
+using namespace plugin;
+using dsp::BandLayout;
+using engine::DynamicsData;
+using engine::DynamicsMatch;
+using engine::DynamicsView;
+
+namespace
+{
+    constexpr double rate = 48000.0;
+    constexpr int numBands = BandLayout::numBands;
+    constexpr int late = 6142;              // Mastering at 48 kHz: the EQ's 4095 and the band split's 2047
+
+    using Bands = std::array<signals::Stereo, numBands>;
+    using BandLevels = std::array<dynamic::Levels, numBands>;
+
+    double meanSquare (const signals::Stereo& s)
+    {
+        double sum = 0.0;
+
+        for (size_t n = 0; n < s.left.size(); ++n)
+            sum += static_cast<double> (s.left[n]) * static_cast<double> (s.left[n]) + static_cast<double> (s.right[n]) * static_cast<double> (s.right[n]);
+
+        return sum / static_cast<double> (std::max<size_t> (1, s.left.size()));
+    }
+
+    signals::Stereo part (const signals::Stereo& s, int from, int count)
+    {
+        signals::Stereo p;
+        p.left.assign (s.left.begin() + from, s.left.begin() + from + count);
+        p.right.assign (s.right.begin() + from, s.right.begin() + from + count);
+        return p;
+    }
+
+    signals::Stereo joined (const signals::Stereo& a, const signals::Stereo& b)
+    {
+        auto s = a;
+        s.left.insert (s.left.end(), b.left.begin(), b.left.end());
+        s.right.insert (s.right.end(), b.right.begin(), b.right.end());
+        return s;
+    }
+
+    signals::Stereo silence (int count)
+    {
+        signals::Stereo s;
+        s.left.assign (static_cast<size_t> (count), 0.0f);
+        s.right.assign (static_cast<size_t> (count), 0.0f);
+        return s;
+    }
+
+    //==============================================================================
+    /** The plan's test (5.4): 40 s of a mix that moves, and for a reference the same through a
+        known 3:1 compressor that is as fast, band by band, as the plug-in's own gain computer.
+        Made once, with what the tests measure of it.
+    */
+    struct Material
+    {
+        Material()
+            : mine (dynamic::dynamicProgram (40.0, 11)),
+              mineBands (dynamic::maskBands (mine, rate)),
+              reference (dynamic::knownCompressor (mineBands, 3.0)),
+              mineLevels (dynamic::bandLevels (mineBands, rate)),
+              referenceLevels (dynamic::bandLevels (reference, rate))
+        {
+            for (size_t b = 0; b < mineBands.size(); ++b)
+                minePower[b] = meanSquare (mineBands[b]);
+
+            // Only the levels and the powers are needed again: the bands themselves are 60 MB.
+            for (auto& band : mineBands)
+                band = {};
+        }
+
+        signals::Stereo mine;
+        Bands mineBands;
+        signals::Stereo reference;
+        BandLevels mineLevels, referenceLevels;
+        std::array<double, numBands> minePower {};
+    };
+
+    const Material& material()
+    {
+        static const Material made;
+        return made;
+    }
+
+    /** The same reference through a known EQ as well (4 dB more bass, 3.5 dB less at 1.5 kHz, 5 dB
+        more top): for the tests in which the EQ match has something to do before the bands.
+    */
+    struct ToneMaterial
+    {
+        ToneMaterial()
+            : reference (measure::KnownEq (rate).apply (material().reference)),
+              referenceLevels (dynamic::bandLevels (reference, rate))
+        {
+        }
+
+        signals::Stereo reference;
+        BandLevels referenceLevels;
+    };
+
+    const ToneMaterial& toneMaterial()
+    {
+        static const ToneMaterial made;
+        return made;
+    }
+
+    //==============================================================================
+    /** The signal through the plug-in in blocks of one size, with what is queued for the
+        measuring taken after every block: what is captured of my mix then does not depend on how
+        busy this machine is.
+    */
+    signals::Stereo heard (Processor& p, const signals::Stereo& input, int blockSize = 512)
+    {
+        auto buffer = toBuffer (input);
+        juce::MidiBuffer midi;
+
+        for (int start = 0; start < buffer.getNumSamples(); start += blockSize)
+        {
+            juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), 2, start, std::min (blockSize, buffer.getNumSamples() - start));
+            p.processBlock (block, midi);
+            p.getAnalysis().drain();
+        }
+
+        return toStereo (buffer);
+    }
+
+    /** Plays the signal and gives what the plug-in made of it, in step with it: as much later as
+        the plug-in is late, with silence sent in after it to bring out the end.
+    */
+    signals::Stereo heardInStep (Processor& p, const signals::Stereo& input, int blockSize = 512)
+    {
+        const auto latency = p.getLatencySamples();
+        return part (heard (p, joined (input, silence (latency)), blockSize), latency, input.size());
+    }
+
+    /** What the plug-in's two threads would do within a few milliseconds, done now. */
+    void settle (Processor& p)
+    {
+        p.getTone().update();
+        p.getDynamics().update();
+    }
+
+    juce::MemoryBlock saved (Processor& p)
+    {
+        juce::MemoryBlock state;
+        p.getStateInformation (state);
+        return state;
+    }
+
+    std::unique_ptr<juce::XmlElement> xmlOf (const juce::MemoryBlock& state)
+    {
+        return juce::AudioProcessor::getXmlFromBinary (state.getData(), static_cast<int> (state.getSize()));
+    }
+
+    juce::MemoryBlock stateOf (const juce::XmlElement& xml)
+    {
+        juce::MemoryBlock state;
+        juce::AudioProcessor::copyXmlToBinary (xml, state);
+        return state;
+    }
+
+    /** The saved session's part that is the dynamics match, or nullptr. */
+    juce::XmlElement* dynamicsIn (juce::XmlElement& xml)        { return xml.getChildByName ("Dynamics"); }
+
+    /** Takes out of a saved session what its references' levels were measured to do: as a
+        session saved before there were dynamics has them, or one whose file was never read here.
+    */
+    void forgetReferenceDynamics (juce::XmlElement& xml)
+    {
+        if (auto* references = xml.getChildByName ("References"))
+            for (auto* slot : references->getChildWithTagNameIterator ("Slot"))
+                for (const auto* property : { "dynamics", "dynamicsStart", "dynamicsEnd" })
+                    slot->removeAttribute (property);
+    }
+
+    //==============================================================================
+    /** A plug-in at 48 kHz with a reference in its first slot, as a session has it. The EQ match
+        is switched off unless a test says otherwise: these tests are the dynamics'.
+    */
+    struct Session
+    {
+        explicit Session (const signals::Stereo& reference, bool lowLatency = false, bool toneOn = false)
+            : file (temp.file ("reference.wav"))
+        {
+            CHECK (files::write (file, reference, rate));
+            start (lowLatency, toneOn);
+        }
+
+        /** With a reference that is a file already. */
+        Session (const juce::File& referenceFile, bool lowLatency, bool toneOn)
+            : file (referenceFile)
+        {
+            start (lowLatency, toneOn);
+        }
+
+        signals::Stereo play (const signals::Stereo& input, int blockSize = 512)        { return heard (processor, input, blockSize); }
+        signals::Stereo playInStep (const signals::Stereo& input, int blockSize = 512)  { return heardInStep (processor, input, blockSize); }
+
+        /** MATCH, and everything that follows from it, finished before this returns. */
+        void match()
+        {
+            CHECK (processor.matchNow() == Processor::MatchOutcome::matched);
+            settle (processor);
+        }
+
+        /** Another reference, in the second slot, which is then the active one. */
+        juce::File addSecond (const signals::Stereo& reference)
+        {
+            const auto second = temp.file ("second.wav");
+            CHECK (files::write (second, reference, rate));
+            processor.getReferences().load (1, second);
+            CHECK (processor.getReferences().waitUntilLoaded (30000));
+            return second;
+        }
+
+        files::TempFolder temp;
+        juce::File file;
+        Processor processor;
+
+    private:
+        void start (bool lowLatency, bool toneOn)
+        {
+            setParameter (processor, params::id::toneOn, toneOn ? 1.0f : 0.0f);
+            setParameter (processor, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+            processor.setPlayConfigDetails (2, 2, rate, 512);
+            processor.prepareToPlay (rate, 512);
+            processor.getReferences().load (0, file);
+            CHECK (processor.getReferences().waitUntilLoaded (30000));
+        }
+    };
+
+    /** A session that has been matched with the plan's material (Mastering, the dynamics at an
+        Amount of 100 %), as it is saved: for the tests that need a plug-in with a match in it,
+        not the making of one. Its reference's file stays where it is for as long as the tests run.
+    */
+    struct Matched
+    {
+        Matched (const signals::Stereo& reference, bool toneOn)
+            : file (temp.file ("reference.wav"))
+        {
+            CHECK (files::write (file, reference, rate));
+
+            Session session (file, false, toneOn);
+            setParameter (session.processor, params::id::dynamicsAmount, 100.0f);
+            session.play (material().mine);
+            session.match();
+            data = session.processor.getDynamics().getData();
+            state = saved (session.processor);
+            CHECK (data.valid);
+        }
+
+        files::TempFolder temp;
+        juce::File file;
+        juce::MemoryBlock state;
+        DynamicsData data;
+    };
+
+    /** With the EQ match switched off, and with it on at its opening Amount of 50 %. */
+    const Matched& matched()
+    {
+        static const Matched made (material().reference, false);
+        return made;
+    }
+
+    const Matched& toneMatched()
+    {
+        static const Matched made (toneMaterial().reference, true);
+        return made;
+    }
+
+    /** A plug-in with a saved session in it, restored before prepareToPlay as hosts do, and ready to play. */
+    std::unique_ptr<Processor> restored (const juce::MemoryBlock& state, bool lowLatency = false)
+    {
+        auto p = std::make_unique<Processor>();
+        p->setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+        setParameter (*p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+        p->setPlayConfigDetails (2, 2, rate, 512);
+        p->prepareToPlay (rate, 512);
+        CHECK (p->getReferences().waitUntilLoaded (30000));
+        return p;
+    }
+
+    /** Plays on, a block at a time, until the solver has read my mix as MATCH held it still and
+        has let go of it: from then on the capture grows again, and the solving itself is under
+        way on the module's thread. False if that has not come about within twenty seconds.
+        (Nothing here waits a set time for that thread: it asks until the thread has got there.)
+    */
+    bool playUntilTheSolverHasReadMyMix (Processor& p, const signals::Stereo& source)
+    {
+        const auto held = p.getAnalysis().getRawCapture().getSeconds();
+        const auto deadline = juce::Time::getMillisecondCounter() + 20000u;
+
+        for (int start = 0; juce::Time::getMillisecondCounter() < deadline; start = (start + 512) % (source.size() - 512))
+        {
+            heard (p, part (source, start, 512));
+
+            if (p.getAnalysis().getRawCapture().getSeconds() > held)
+                return true;
+        }
+
+        return false;
+    }
+
+    /** The end of my mix, played before a measurement: the gain computers then stand where they
+        stand in a mix that has been playing, as they do when MATCH is pressed.
+    */
+    void warm (Processor& p)
+    {
+        const auto& mine = material().mine;
+        heard (p, part (mine, mine.size() - 5 * 48000, 5 * 48000));
+    }
+
+    //==============================================================================
+    /** How far each band of a signal is from a reference's spread of levels, in dB, against how
+        far another signal's bands are; and how much louder each band is than that signal's.
+    */
+    struct Heard
+    {
+        /** Against my mix as it is. */
+        Heard (const signals::Stereo& output, const Material& m)
+            : Heard (output, m.referenceLevels, m.mineLevels, m.minePower)
+        {
+        }
+
+        /** Against another signal (my mix through the EQ alone, say). */
+        Heard (const signals::Stereo& output, const BandLevels& referenceLevels, const signals::Stereo& other)
+            : Heard (output, referenceLevels, dynamic::bandLevels (other, rate), powersOf (other))
+        {
+        }
+
+        Heard (const signals::Stereo& output, const BandLevels& referenceLevels, const BandLevels& otherLevels, const std::array<double, numBands>& otherPower)
+        {
+            const auto bands = dynamic::maskBands (output, rate);
+
+            for (size_t b = 0; b < bands.size(); ++b)
+            {
+                distance[b] = dynamic::distance (dynamic::levelsOf (bands[b], rate), referenceLevels[b]);
+                before[b] = dynamic::distance (otherLevels[b], referenceLevels[b]);
+                louderDb[b] = 10.0 * std::log10 (meanSquare (bands[b]) / otherPower[b]);
+            }
+        }
+
+        static std::array<double, numBands> powersOf (const signals::Stereo& signal)
+        {
+            const auto bands = dynamic::maskBands (signal, rate);
+            std::array<double, numBands> powers {};
+
+            for (size_t b = 0; b < bands.size(); ++b)
+                powers[b] = meanSquare (bands[b]);
+
+            return powers;
+        }
+
+        /** By how much of the way to the reference the band has come, 0 to 1. */
+        double fall (size_t band) const     { return 1.0 - distance[band] / before[band]; }
+
+        double loudest() const
+        {
+            double worst = 0.0;
+
+            for (const auto db : louderDb)
+                worst = std::max (worst, std::abs (db));
+
+            return worst;
+        }
+
+        std::array<double, numBands> distance {}, before {}, louderDb {};
+    };
+
+    /** The capture as it lies in the plug-in now: what a press of MATCH would be solved from. */
+    signals::Stereo capturedBy (Processor& p)
+    {
+        auto& capture = p.getAnalysis().getRawCapture();
+        const auto hold = capture.freeze();
+        auto s = silence (static_cast<int> (hold.count));
+
+        for (std::int64_t offset = 0; offset < hold.count;)
+        {
+            const auto count = static_cast<int> (std::min<std::int64_t> (engine::CaptureBuffer::maxRead, hold.count - offset));
+            CHECK (capture.read (hold, offset, s.left.data() + offset, s.right.data() + offset, count));
+            offset += count;
+        }
+
+        capture.release (hold);
+        return s;
+    }
+
+    /** True if two programs are the same to the bit. */
+    bool sameProgram (const dsp::BandProgram& a, const dsp::BandProgram& b)
+    {
+        return std::memcmp (a.curve.data(), b.curve.data(), sizeof (float) * a.curve.size()) == 0
+            && std::memcmp (a.makeUp.data(), b.makeUp.data(), sizeof (a.makeUp)) == 0
+            && std::memcmp (&a.exponent, &b.exponent, sizeof (float)) == 0
+            && std::memcmp (a.anchorDb.data(), b.anchorDb.data(), sizeof (float) * a.anchorDb.size()) == 0;
+    }
+
+    /** True if two numbers are the same number. (A zero has a sign that is not kept in a saved
+        match, and is not heard: both zeros are zero.)
+    */
+    bool sameNumber (float a, float b)
+    {
+        return std::isfinite (a) && std::isfinite (b) && ! (a < b) && ! (b < a);
+    }
+
+    /** True if two programs are the same in every number: the solver's own against the one kept. */
+    bool sameNumbers (const dsp::BandProgram& a, const dsp::BandProgram& b)
+    {
+        auto same = sameNumber (a.exponent, b.exponent);
+
+        for (size_t i = 0; i < a.curve.size(); ++i)
+            same = same && sameNumber (a.curve[i], b.curve[i]);
+
+        for (size_t m = 0; m < a.makeUp.size(); ++m)
+        {
+            same = same && sameNumber (a.anchorDb[m], b.anchorDb[m]);
+
+            for (size_t k = 0; k < a.makeUp[m].size(); ++k)
+                same = same && sameNumber (a.makeUp[m][k], b.makeUp[m][k]);
+        }
+
+        return same;
+    }
+
+    /** True if two matches are the same in everything that is saved of them. */
+    bool sameData (const DynamicsData& a, const DynamicsData& b)
+    {
+        auto same = a.valid == b.valid && a.eqShift == b.eqShift;
+
+        for (size_t i = 0; i < a.bands.size(); ++i)
+            same = same && sameProgram (a.bands[i].program, b.bands[i].program) && a.bands[i].thin == b.bands[i].thin
+                && std::memcmp (&a.bands[i].distanceBefore, &b.bands[i].distanceBefore, sizeof (float)) == 0
+                && std::memcmp (&a.bands[i].distanceAfter, &b.bands[i].distanceAfter, sizeof (float)) == 0
+                && std::memcmp (&a.bands[i].seconds, &b.bands[i].seconds, sizeof (float)) == 0;
+
+        return same;
+    }
+
+    using Note = DynamicsView::Note;
+}
+
+//==============================================================================
+PROREF_TEST (dynamicsMatchMakesMyLevelsMoveLikeTheReference)
+{
+    // Plan 5.4 (a), on the plug-in itself: the reference is a file in a slot, my mix is played
+    // through the plug-in and captured by it, MATCH is pressed, and what is measured is what
+    // then leaves the plug-in.
+    const auto& m = material();
+    Session session (m.reference);
+    auto& p = session.processor;
+    setParameter (p, params::id::dynamicsAmount, 100.0f);
+
+    session.play (m.mine);
+    session.match();
+
+    const auto view = p.getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == Note::none);
+    CHECK (view.referenceName == "reference");
+
+    // What the solver itself makes of the same audio, number for number: my mix as the plug-in
+    // captured it and the reference as the plug-in holds it in memory. What plays is what was
+    // solved, with nothing lost or added on the way through the module.
+    {
+        const juce::ScopedNoDenormals noDenormals;
+        const auto captured = capturedBy (p);
+        CHECK (captured.size() == m.mine.size() / 960 * 960);
+
+        const auto audio = p.getReferences().getActiveAudio();
+        CHECK (audio != nullptr);
+
+        if (audio != nullptr)
+        {
+            const auto range = audio->samplesOf (p.getReferences().getSlot (0).region);
+            signals::Stereo held;
+            held.left.assign (audio->getChannel (0) + range.first, audio->getChannel (0) + range.second);
+            held.right.assign (audio->getChannel (1) + range.first, audio->getChannel (1) + range.second);
+
+            const auto expected = dsp::solveDynamics (dynamic::seriesOf (captured, dsp::SeriesWriter::Split::fir),
+                                                      dynamic::seriesOf (captured, dsp::SeriesWriter::Split::tree),
+                                                      dsp::measureReference (dynamic::seriesOf (held, dsp::SeriesWriter::Split::fir)), nullptr);
+            const auto data = p.getDynamics().getData();
+            CHECK (expected.valid && data.valid);
+
+            for (size_t b = 0; b < data.bands.size(); ++b)
+            {
+                CHECK_MSG (sameNumbers (data.bands[b].program, expected.bands[b].program), "band " << b + 1 << ": the program that plays is not the one the solver gives");
+                CHECK (! data.bands[b].thin);
+                CHECK_NEAR (data.bands[b].distanceBefore, expected.bands[b].distanceBefore, 0.0);
+                CHECK_NEAR (data.bands[b].distanceAfter, expected.bands[b].distanceAfter, 0.0);
+                CHECK (data.eqShift[b][0] == 0 && data.eqShift[b][1] == 0);
+            }
+        }
+    }
+
+    const Heard out (session.playInStep (m.mine), m);
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        CHECK_MSG (out.fall (b) >= 0.80, "band " << b + 1 << ": the distance falls from " << out.before[b] << " to " << out.distance[b] << " dB, "
+                                             << 100.0 * out.fall (b) << " % (limit 80)");
+        std::printf ("    band %d: distance %.2f -> %.2f dB (%.1f %%), loudness %+.3f dB\n", static_cast<int> (b) + 1, out.before[b], out.distance[b],
+                     100.0 * out.fall (b), out.louderDb[b]);
+    }
+}
+
+PROREF_TEST (dynamicsMatchKeepsEachBandsLoudness)
+{
+    // Plan 5.4 (b): matched or not, each band is as loud as it was, at any Amount. 45 % lies
+    // between two of the Amounts that the make-up was worked out for.
+    const auto& m = material();
+    const auto p = restored (matched().state);
+    warm (*p);
+
+    for (const auto amount : { 100.0f, 40.0f, 45.0f, 5.0f })
+    {
+        setParameter (*p, params::id::dynamicsAmount, amount);
+        const Heard out (heardInStep (*p, m.mine), m);
+
+        for (size_t b = 0; b < numBands; ++b)
+            CHECK_MSG (std::abs (out.louderDb[b]) <= 0.2, "Amount " << amount << " %, band " << b + 1 << " comes out " << out.louderDb[b] << " dB louder (limit 0.2)");
+
+        std::printf ("    Amount %3.0f %%: the bands come out %+.3f %+.3f %+.3f %+.3f dB louder (limit 0.2); the distance falls %.1f to %.1f %%\n",
+                     static_cast<double> (amount), out.louderDb[0], out.louderDb[1], out.louderDb[2], out.louderDb[3],
+                     100.0 * std::min ({ out.fall (0), out.fall (1), out.fall (2), out.fall (3) }),
+                     100.0 * std::max ({ out.fall (0), out.fall (1), out.fall (2), out.fall (3) }));
+    }
+}
+
+PROREF_TEST (lowLatencyDynamicsDoTheSameJob)
+{
+    // The same in Low latency, where the bands are the tree's: MATCH pressed in that mode, and
+    // the output not late at all.
+    const auto& m = material();
+    Session session (m.reference, true);
+    auto& p = session.processor;
+    CHECK (p.getLatencySamples() == 0);
+    setParameter (p, params::id::dynamicsAmount, 100.0f);
+
+    session.play (m.mine);
+    session.match();
+    CHECK (p.getDynamics().getView().matched);
+
+    // The match is the same one that Mastering makes of this audio: it does not depend on the mode.
+    CHECK (sameData (p.getDynamics().getData(), matched().data));
+
+    for (const auto amount : { 100.0f, 40.0f })
+    {
+        setParameter (p, params::id::dynamicsAmount, amount);
+        const Heard out (session.playInStep (m.mine), m);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            if (amount > 99.0f)
+                CHECK_MSG (out.fall (b) >= 0.80, "band " << b + 1 << ": the distance falls from " << out.before[b] << " to " << out.distance[b] << " dB, "
+                                                     << 100.0 * out.fall (b) << " % (limit 80)");
+
+            CHECK_MSG (std::abs (out.louderDb[b]) <= 0.2, "Amount " << amount << " %, band " << b + 1 << " comes out " << out.louderDb[b] << " dB louder (limit 0.2)");
+        }
+
+        std::printf ("    Amount %3.0f %%: the distance falls %.1f %.1f %.1f %.1f %%; the bands come out %+.3f %+.3f %+.3f %+.3f dB louder\n",
+                     static_cast<double> (amount), 100.0 * out.fall (0), 100.0 * out.fall (1), 100.0 * out.fall (2), 100.0 * out.fall (3),
+                     out.louderDb[0], out.louderDb[1], out.louderDb[2], out.louderDb[3]);
+    }
+}
+
+PROREF_TEST (dynamicsAmountDefaultsToFortyAndNothingHappensBeforeAMatch)
+{
+    // The controls as a session opens: an Amount of 40 %, and the power on.
+    {
+        Processor fresh;
+        auto* amount = fresh.getState().getParameter (params::id::dynamicsAmount);
+        auto* power = fresh.getState().getParameter (params::id::dynamicsOn);
+        CHECK (amount != nullptr && power != nullptr);
+
+        if (amount != nullptr && power != nullptr)
+        {
+            CHECK_NEAR (fresh.getState().getRawParameterValue (params::id::dynamicsAmount)->load(), 40.0, 0.0);
+            CHECK_NEAR (amount->convertFrom0to1 (amount->getDefaultValue()), 40.0, 1.0e-4);
+            CHECK (amount->getText (amount->getValue(), 16) == "40");
+            CHECK (amount->getLabel() == "%");
+            CHECK (amount->getName (64) == "Dynamics amount");
+            CHECK_NEAR (fresh.getState().getRawParameterValue (params::id::dynamicsOn)->load(), 1.0, 0.0);
+            CHECK (power->getName (64) == "Dynamics");
+        }
+    }
+
+    // With a reference loaded and measured, my mix playing, every control where it opens, and
+    // MATCH not pressed: what leaves is what came in, bit for bit, as late as the mode says.
+    const auto& m = material();
+    const auto input = joined (part (m.mine, 0, 3 * 48000), awkwardNoise (48000, 5, false));
+
+    for (const auto lowLatency : { false, true })
+    {
+        Session session (m.reference, lowLatency);
+        auto& p = session.processor;
+        CHECK (p.getDynamics().measureReference());
+        CHECK (p.getLatencySamples() == (lowLatency ? 0 : late));
+
+        const auto out = session.play (input);
+        CHECK_MSG (sameBits (out, lowLatency ? input : delayedBy (input, late)), (lowLatency ? "Low latency" : "Mastering"));
+
+        const auto view = p.getDynamics().getView();
+        CHECK (! view.matched && ! view.solving && view.note == Note::none && view.noteSerial == 0);
+        CHECK (! p.getDynamics().getData().valid);
+
+        for (const auto gain : p.getBands().getGainsDb())
+            CHECK_NEAR (gain, 0.0, 0.0);
+    }
+}
+
+PROREF_TEST (dynamicsAmountOfNothingAndPowerOffAreExactlyMyMix)
+{
+    struct Off { float amount; float power; const char* name; };
+    const std::array<Off, 2> ways { Off { 0.0f, 1.0f, "an Amount of nothing" }, Off { 100.0f, 0.0f, "the power off" } };
+
+    // Mastering: my mix, bit for bit, from the first sample (the zeros that are minus zero and
+    // the numbers too small to be normal among it).
+    {
+        const auto p = restored (matched().state);
+        const auto input = awkwardNoise (96000, 7, false);
+
+        for (const auto& way : ways)
+        {
+            setParameter (*p, params::id::dynamicsAmount, way.amount);
+            setParameter (*p, params::id::dynamicsOn, way.power);
+            p->prepareToPlay (rate, 512);
+            CHECK (p->getDynamics().getView().matched);
+            CHECK_MSG (sameBits (heard (*p, input), delayedBy (input, late)), "Mastering, " << way.name);
+        }
+
+        // And the match does something as soon as both are up again.
+        setParameter (*p, params::id::dynamicsAmount, 100.0f);
+        setParameter (*p, params::id::dynamicsOn, 1.0f);
+        p->prepareToPlay (rate, 512);
+        CHECK (! sameBits (heard (*p, input), delayedBy (input, late)));
+    }
+
+    // Low latency: the bands of the tree add up to my mix with its phase turned, so it is not
+    // my mix bit for bit. It is my mix in level: twenty sines from 30 Hz to 16 kHz, each as
+    // loud as it went in.
+    {
+        const auto p = restored (matched().state, true);
+        std::array<int, 20> hz {};
+        auto input = silence (4 * 48000);
+
+        for (size_t k = 0; k < hz.size(); ++k)
+        {
+            // Whole hertz: a second then holds whole periods of every one of them.
+            hz[k] = static_cast<int> (std::lround (30.0 * std::pow (16000.0 / 30.0, static_cast<double> (k) / static_cast<double> (hz.size() - 1))));
+            const auto sine = signals::sine (rate, hz[k], -32.0, 4.0, 0.37 * static_cast<double> (k));
+
+            for (size_t n = 0; n < input.left.size(); ++n)
+            {
+                input.left[n] += sine.left[n];
+                input.right[n] += sine.right[n];
+            }
+        }
+
+        for (const auto& way : ways)
+        {
+            setParameter (*p, params::id::dynamicsAmount, way.amount);
+            setParameter (*p, params::id::dynamicsOn, way.power);
+            p->prepareToPlay (rate, 512);
+            const auto out = heard (*p, input);
+            double worst = 0.0;
+
+            for (const auto frequency : hz)
+            {
+                const auto change = partialAt (out.left, frequency, 3 * 48000, 48000).peakDb() - partialAt (input.left, frequency, 3 * 48000, 48000).peakDb();
+                worst = std::max (worst, std::abs (change));
+                CHECK_MSG (std::abs (change) <= 0.05, "Low latency, " << way.name << ": " << frequency << " Hz comes out " << change << " dB louder (limit 0.05)");
+            }
+
+            std::printf ("    Low latency, %s: twenty sines from 30 Hz to 16 kHz come out within %.4f dB of what went in (limit 0.05)\n", way.name, worst);
+        }
+    }
+}
+
+PROREF_TEST (lowLatencyPowerKeyDoesNotHollowTheBass)
+{
+    // With a real match in Low latency: the power key takes the gains to nothing and leaves the
+    // bands playing, so that near a crossover the sound is never crossed with itself turned in
+    // phase. On the way from one level to the other, no 5 ms are more than 1 dB under the lower.
+    constexpr int window = 240, every = 9600;
+
+    const auto p = restored (matched().state, true);
+    setParameter (*p, params::id::dynamicsAmount, 100.0f);
+
+    for (const auto hz : { 100.0, 790.0 })
+    {
+        setParameter (*p, params::id::dynamicsOn, 1.0f);
+        p->prepareToPlay (rate, 512);
+
+        const auto input = signals::sine (rate, hz, -12.0, 6.0);
+        auto out = heard (*p, part (input, 0, 4 * 48000));
+        double deepest = 0.0, furthestApart = 0.0;
+        auto on = true;
+
+        for (int press = 0; press < 10; ++press)
+        {
+            on = ! on;
+            setParameter (*p, params::id::dynamicsOn, on ? 1.0f : 0.0f);
+            const auto from = out.size();
+            out = joined (out, heard (*p, part (input, from, every)));
+
+            // The level just before the press and at the end of the 200 ms after it, and the
+            // quietest 5 ms anywhere between the two.
+            const auto before = rmsDb (out.left, from - window, window);
+            const auto after = rmsDb (out.left, from + every - window, window);
+            furthestApart = std::max (furthestApart, std::abs (after - before));
+
+            for (int start = from - window; start + window <= from + every; start += 24)
+                deepest = std::max (deepest, std::min (before, after) - rmsDb (out.left, start, window));
+        }
+
+        CHECK_MSG (deepest <= 1.0, hz << " Hz: the level falls " << deepest << " dB under the lower of the two when the key is pressed (limit 1)");
+
+        // The key is doing something: the match turns a steady note that loud well down.
+        CHECK_MSG (furthestApart > 1.0, hz << " Hz: on and off are " << furthestApart << " dB apart");
+        std::printf ("    %3.0f Hz, power key ten times: the deepest 5 ms is %.3f dB under the lower level (limit 1); on and off are %.1f dB apart\n",
+                     hz, deepest, furthestApart);
+    }
+}
+
+PROREF_TEST (dynamicsAmountScalesTheWholeSolution)
+{
+    // The Amount is how much of the match: at 0 nothing, at 100 all of it, and at 40 each
+    // band's gain moves 0.4 times as far as it does at 100.
+    const auto& m = material();
+    const auto p = restored (matched().state);
+    std::array<std::array<double, numBands>, 3> distance {}, range {};
+    const std::array<float, 3> amounts { 0.0f, 40.0f, 100.0f };
+
+    for (size_t a = 0; a < amounts.size(); ++a)
+    {
+        setParameter (*p, params::id::dynamicsAmount, amounts[a]);
+        p->prepareToPlay (rate, 512);
+        warm (*p);
+
+        // My mix, with the gains read as the window reads them, once a block.
+        auto buffer = toBuffer (joined (m.mine, silence (late)));
+        juce::MidiBuffer midi;
+        std::array<float, numBands> lowest {}, highest {};
+        lowest.fill (100.0f);
+        highest.fill (-100.0f);
+
+        for (int start = 0; start < buffer.getNumSamples(); start += 512)
+        {
+            juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), 2, start, std::min (512, buffer.getNumSamples() - start));
+            p->processBlock (block, midi);
+            p->getAnalysis().drain();
+            const auto gains = p->getBands().getGainsDb();
+
+            for (size_t b = 0; b < gains.size(); ++b)
+            {
+                lowest[b] = std::min (lowest[b], gains[b]);
+                highest[b] = std::max (highest[b], gains[b]);
+            }
+        }
+
+        const Heard out (part (toStereo (buffer), late, m.mine.size()), m);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            distance[a][b] = out.distance[b];
+            range[a][b] = static_cast<double> (highest[b]) - static_cast<double> (lowest[b]);
+        }
+    }
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        CHECK_MSG (distance[0][b] > distance[1][b] && distance[1][b] > distance[2][b],
+                   "band " << b + 1 << ": the distance is " << distance[0][b] << ", " << distance[1][b] << ", " << distance[2][b] << " dB at 0, 40, 100 %");
+        CHECK_NEAR (range[0][b], 0.0, 0.0);
+
+        const auto share = range[1][b] / range[2][b];
+        CHECK_MSG (share >= 0.4 * 0.85 && share <= 0.4 * 1.15, "band " << b + 1 << ": the gain moves over " << range[1][b] << " dB at 40 % and " << range[2][b]
+                                                                   << " dB at 100 %, " << share << " of it (0.4 within 15 % is 0.34 to 0.46)");
+        std::printf ("    band %d: the distance falls %.1f, %.1f, %.1f %% at 0, 40, 100 %%; the gain moves over %.2f dB at 40 %% and %.2f dB at 100 %% (%.3f of it)\n",
+                     static_cast<int> (b) + 1, 100.0 * (1.0 - distance[0][b] / distance[0][b]), 100.0 * (1.0 - distance[1][b] / distance[0][b]),
+                     100.0 * (1.0 - distance[2][b] / distance[0][b]), range[1][b], range[2][b], share);
+    }
+}
+
+PROREF_TEST (matchingMyMixToItselfLeavesTheDynamicsAlone)
+{
+    // The reference is my mix itself (as a 24-bit file holds it, and my mix is that file's
+    // audio exactly). There is nothing to match: the bands are left as they are, and what
+    // leaves the plug-in is what came in.
+    auto mine = part (material().mine, 0, 30 * 48000);
+
+    for (auto* channel : { &mine.left, &mine.right })
+        for (auto& sample : *channel)
+            sample = static_cast<float> (std::round (static_cast<double> (sample) * 8388608.0) / 8388608.0);
+
+    Session session (mine);
+    auto& p = session.processor;
+    setParameter (p, params::id::dynamicsAmount, 100.0f);
+    session.play (mine);
+    session.match();
+
+    const auto view = p.getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == Note::none);
+
+    for (size_t b = 0; b < view.bands.size(); ++b)
+    {
+        const auto program = p.getDynamics().getData().bands[b].program;
+        float largestCurve = 0.0f, largestMakeUp = 0.0f;
+
+        for (const auto value : program.curve)
+            largestCurve = std::max (largestCurve, std::abs (value));
+
+        for (const auto& table : program.makeUp)
+            for (const auto value : table)
+                largestMakeUp = std::max (largestMakeUp, std::abs (value));
+
+        CHECK_MSG (largestCurve <= 0.0f && largestMakeUp <= 0.0f && std::abs (program.exponent - 1.0f) <= 0.0f,
+                   "band " << b + 1 << ": curve up to " << largestCurve << " dB, make-up up to " << largestMakeUp << " dB, exponent " << program.exponent);
+        std::printf ("    band %d: %.2f dB from the reference before and %.2f after; curve up to %g dB, make-up up to %g dB, exponent %g\n", static_cast<int> (b) + 1,
+                     static_cast<double> (view.bands[b].distanceBefore), static_cast<double> (view.bands[b].distanceAfter),
+                     static_cast<double> (largestCurve), static_cast<double> (largestMakeUp), static_cast<double> (program.exponent));
+    }
+
+    // From the first sample of a fresh start, with the match in place and at all of its Amount.
+    p.prepareToPlay (rate, 512);
+    CHECK (p.getDynamics().getView().matched);
+
+    const auto input = part (mine, 0, 10 * 48000);
+    const auto out = session.play (input);
+    const auto difference = largestDifference (out, late, input, 0, input.size() - late);
+    CHECK_MSG (difference <= 0.0, "the output is " << difference << " from my mix");
+    CHECK (sameBits (out, delayedBy (input, late)));
+}
+
+PROREF_TEST (dynamicsSoundTheSameInAnyBlockSize)
+{
+    const auto input = part (material().mine, 6 * 48000, 2 * 48000);
+
+    for (const auto lowLatency : { false, true })
+    {
+        const auto p = restored (matched().state, lowLatency);
+        setParameter (*p, params::id::dynamicsAmount, 100.0f);
+        p->prepareToPlay (rate, 512);
+        const auto expected = throughPlugIn (*p, input, 512);
+
+        // The match is heard in it.
+        CHECK_GREATER (largestDifference (expected, 48000, delayedBy (input, p->getLatencySamples()), 48000, 48000), 0.01);
+
+        for (const auto blockSize : { 1, 32, 64, 511, 4096 })
+        {
+            p->prepareToPlay (rate, blockSize);
+            CHECK_MSG (sameBits (throughPlugIn (*p, input, blockSize), expected), (lowLatency ? "Low latency" : "Mastering") << ", blocks of " << blockSize);
+        }
+    }
+}
+
+PROREF_TEST (noDynamicsControlEverClicks)
+{
+    // Sines at 100 Hz and 1 kHz through a matched plug-in while everything about the dynamics
+    // is changed, over and over: nowhere does the output step further than a sine of that
+    // level can. The measure and the limit are the EQ's own test's.
+    const auto& m = material();
+
+    for (const auto frequency : { 100.0, 1000.0 })
+    {
+        const auto p = restored (matched().state);
+        p->prepareToPlay (rate, 256);
+
+        // Twelve seconds of my mix first, for the presses of MATCH further on, and half a second
+        // of nothing, so that the note comes in on its own.
+        heard (*p, joined (part (m.mine, 0, 12 * 48000), silence (24000)), 256);
+        const auto first = p->getDynamics().getData();
+
+        auto buffer = toBuffer (signals::sine (rate, frequency, -6.0, 8.0));
+        juce::MidiBuffer midi;
+        const std::array<float, 5> amounts { 0.0f, 100.0f, 40.0f, 5.0f, 75.0f };
+        auto lowLatency = false;
+        int step = 0;
+
+        for (int start = 0; start < buffer.getNumSamples(); start += 256, ++step)
+        {
+            // The Amount in jumps, the power key, the latency mode (also while it is on its way
+            // across), a new match twice, and CLEAR MATCH between them.
+            if (step % 53 == 10)    setParameter (*p, params::id::dynamicsAmount, amounts[static_cast<size_t> (step / 53) % amounts.size()]);
+            if (step % 97 == 40)    setParameter (*p, params::id::dynamicsOn, 0.0f);
+            if (step % 97 == 70)    setParameter (*p, params::id::dynamicsOn, 1.0f);
+
+            if (step % 263 == 200 || step % 263 == 215 || step % 263 == 221)
+            {
+                lowLatency = ! lowLatency;
+                setParameter (*p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+                p->getTone().update();
+                p->updateLatency();
+            }
+
+            if (step == 400 || step == 1000)
+            {
+                CHECK (p->matchNow() == Processor::MatchOutcome::matched);
+                settle (*p);
+                const auto view = p->getDynamics().getView();
+                CHECK (view.matched && view.note == Note::none);
+
+                // It is a new match: my mix is not what it was the first time.
+                CHECK (! sameData (p->getDynamics().getData(), first));
+            }
+
+            if (step == 700)
+            {
+                p->clearMatch();
+                CHECK (! p->getDynamics().getView().matched);
+            }
+
+            juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), 2, start, std::min (256, buffer.getNumSamples() - start));
+            p->processBlock (block, midi);
+            p->getAnalysis().drain();
+        }
+
+        const auto output = toStereo (buffer);
+        CHECK (allFinite (output));
+
+        // The limit of the EQ's test: a sine 12 dB up, which steps by 2 pi f / rate.
+        const auto limit = static_cast<float> (signals::dbToGain (-6.0 + 12.0) * 2.0 * signals::pi * frequency / rate) * 1.05f + 0.002f;
+        const auto largest = largestStep (output, late + 512, output.size());
+        CHECK_MSG (largest <= limit, frequency << " Hz: the largest step is " << largest << ", limit " << limit);
+
+        // What the note itself steps by, as it went in.
+        const auto plain = static_cast<float> (signals::dbToGain (-6.0) * 2.0 * signals::pi * frequency / rate);
+        std::printf ("    %4.0f Hz: the largest step is %.4f (limit %.4f; the note as it went in steps %.4f)\n", frequency,
+                     static_cast<double> (largest), static_cast<double> (limit), static_cast<double> (plain));
+    }
+}
+
+PROREF_TEST (latencyIsTheLatencyModesAloneWithDynamics)
+{
+    // An impulse at six sample rates: it comes out as late as the latency mode says and the
+    // host was told, matched or not, at any Amount, with the power on or off. The match is one
+    // made at 48 kHz: what is kept of a match does not depend on the sample rate.
+    struct Expected { double rate; int latency; };
+    struct Setting { float amount; float power; };
+    const auto& solved = matched().data;
+
+    for (const auto e : { Expected { 44100.0, 6142 }, Expected { 48000.0, 6142 }, Expected { 88200.0, 12286 },
+                          Expected { 96000.0, 12286 }, Expected { 176400.0, 24574 }, Expected { 192000.0, 24574 } })
+    {
+        for (const auto lowLatency : { false, true })
+        {
+            Processor p;
+            setParameter (p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+            p.setPlayConfigDetails (2, 2, e.rate, 512);
+            p.prepareToPlay (e.rate, 512);
+
+            const auto latency = lowLatency ? 0 : e.latency;
+            CHECK_MSG (p.getLatencySamples() == latency, e.rate << " Hz: the host is told " << p.getLatencySamples());
+
+            signals::Stereo impulse;
+            impulse.left.assign (static_cast<size_t> (latency + 4096), 0.0f);
+            impulse.right = impulse.left;
+            impulse.left[100] = 0.5f;
+            impulse.right[100] = -0.25f;
+
+            // Not matched: the impulse is all that comes out.
+            CHECK (sameBits (throughPlugIn (p, impulse), delayedBy (impulse, latency)));
+
+            p.getDynamics().setData (solved);
+            p.getDynamics().update();
+            CHECK (p.getDynamics().getView().matched);
+            CHECK (p.getLatencySamples() == latency);
+
+            for (const auto setting : { Setting { 100.0f, 1.0f }, Setting { 40.0f, 1.0f }, Setting { 0.0f, 1.0f }, Setting { 100.0f, 0.0f } })
+            {
+                setParameter (p, params::id::dynamicsAmount, setting.amount);
+                setParameter (p, params::id::dynamicsOn, setting.power);
+                p.prepareToPlay (e.rate, 512);
+                CHECK (p.getLatencySamples() == latency);
+
+                const auto output = throughPlugIn (p, impulse);
+                CHECK (p.getLatencySamples() == latency);
+                int peak = 0, firstSound = -1;
+
+                for (int i = 0; i < output.size(); ++i)
+                {
+                    const auto n = static_cast<size_t> (i);
+
+                    if (std::abs (output.left[n]) > std::abs (output.left[static_cast<size_t> (peak)]))
+                        peak = i;
+
+                    if (firstSound < 0 && std::abs (output.left[n]) > 0.0f)
+                        firstSound = i;
+                }
+
+                // Where the output is largest (Mastering), or where it begins (Low latency).
+                if (lowLatency)
+                    CHECK_MSG (firstSound == 100, e.rate << " Hz, Low latency, Amount " << setting.amount << ": the impulse comes out at " << firstSound);
+                else
+                    CHECK_MSG (peak == 100 + latency, e.rate << " Hz, Mastering, Amount " << setting.amount << ": the impulse comes out at " << peak
+                                                          << ", not " << 100 + latency);
+
+                // The match is in the sound when its Amount and its power say so, and only then.
+                const auto atWork = setting.amount > 0.0f && setting.power > 0.5f;
+
+                if (! lowLatency)
+                    CHECK_MSG (sameBits (output, delayedBy (impulse, latency)) == ! atWork, e.rate << " Hz, Amount " << setting.amount << ", power " << setting.power);
+            }
+        }
+    }
+}
+
+PROREF_TEST (dynamicsFollowTheLatencyModeWithTheEq)
+{
+    // Four steady notes, one in each band, through a matched plug-in whose latency mode is
+    // changed while they play. Once the mode has changed, each note is as loud as in a plug-in
+    // that was in the new mode all along: the bands went the way the EQ went.
+    signals::Stereo input;
+    const std::array<double, numBands> notes { 60.0, 400.0, 2000.0, 8000.0 };
+
+    for (const auto hz : notes)
+    {
+        const auto note = signals::sine (rate, hz, -18.0, 9.0);
+
+        if (input.left.empty())
+        {
+            input = note;
+            continue;
+        }
+
+        for (size_t n = 0; n < input.left.size(); ++n)
+        {
+            input.left[n] += note.left[n];
+            input.right[n] += note.right[n];
+        }
+    }
+
+    for (const auto toLowLatency : { true, false })
+    {
+        const auto fresh = restored (matched().state, toLowLatency);
+        const auto wanted = heard (*fresh, input);
+
+        const auto p = restored (matched().state, ! toLowLatency);
+        CHECK (p->getLatencySamples() == (toLowLatency ? late : 0));
+        auto output = heard (*p, part (input, 0, 3 * 48000));
+
+        setParameter (*p, params::id::latencyMode, toLowLatency ? 1.0f : 0.0f);
+        p->getTone().update();
+        p->updateLatency();
+        CHECK (p->getLatencySamples() == (toLowLatency ? 0 : late));
+
+        output = joined (output, heard (*p, part (input, 3 * 48000, 6 * 48000)));
+        CHECK (p->getTone().runsLowLatency() == toLowLatency);
+        CHECK (p->getLatencySamples() == (toLowLatency ? 0 : late));
+
+        // From 5 s after the switch, in stretches of 100 ms.
+        double worst = 0.0, furthestFromTheInput = 0.0;
+
+        for (int start = 8 * 48000; start + 4800 <= input.size(); start += 4800)
+        {
+            for (const auto hz : notes)
+            {
+                const auto level = partialAt (output.left, hz, start, 4800).peakDb();
+                worst = std::max (worst, std::abs (level - partialAt (wanted.left, hz, start, 4800).peakDb()));
+                furthestFromTheInput = std::max (furthestFromTheInput, std::abs (level - partialAt (input.left, hz, start, 4800).peakDb()));
+            }
+        }
+
+        CHECK_MSG (worst <= 0.02, "to " << (toLowLatency ? "Low latency" : "Mastering") << ": a note is " << worst << " dB from a fresh run's");
+
+        // And the match is at work on them.
+        CHECK_GREATER (furthestFromTheInput, 0.5);
+        std::printf ("    to %s: 5 s after the switch the notes are within %.5f dB of a fresh run's (limit 0.02); the match moves a note by up to %.2f dB\n",
+                     toLowLatency ? "Low latency" : "Mastering", worst, furthestFromTheInput);
+    }
+}
+
+PROREF_TEST (dynamicsMatchIsSavedWithTheSession)
+{
+    // A session matched with the EQ in, its Amount then turned to 70 %: saved, and loaded into
+    // another plug-in before it is prepared, as hosts do. It sounds the same to the bit, and
+    // saves the same to the byte.
+    const auto p = restored (toneMatched().state);
+    setParameter (*p, params::id::toneAmount, 70.0f);
+    settle (*p);
+    const auto state = saved (*p);
+
+    const auto input = part (material().mine, 10 * 48000, 4 * 48000);
+    p->prepareToPlay (rate, 512);
+    const auto expected = throughPlugIn (*p, input);
+
+    const auto q = restored (state);
+    const auto kept = p->getDynamics().getData(), loaded = q->getDynamics().getData();
+    CHECK (loaded.valid && sameData (loaded, kept));
+    CHECK (loaded.referenceName == kept.referenceName && loaded.referenceName == q->getReferences().getSlot (0).name && loaded.referenceName.isNotEmpty());
+    CHECK (loaded.referenceHash == kept.referenceHash && loaded.referenceHash.isNotEmpty());
+    CHECK (reference::sameRegion (loaded.region, kept.region));
+    CHECK_NEAR (loaded.mineSeconds, kept.mineSeconds, 1.0e-6);
+    CHECK_NEAR (kept.mineSeconds, 40.0, 0.5);
+
+    const auto view = q->getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == Note::none && view.referenceName == kept.referenceName);
+    CHECK (q->getTone().getView().matched);
+
+    CHECK (sameBits (throughPlugIn (*q, input), expected));
+    CHECK (saved (*q) == state);
+
+    // Both halves of the match are in that sound: it is not my mix, and not the EQ alone.
+    CHECK (! sameBits (expected, delayedBy (input, late)));
+    setParameter (*q, params::id::dynamicsOn, 0.0f);
+    q->prepareToPlay (rate, 512);
+    CHECK (! sameBits (throughPlugIn (*q, input), expected));
+}
+
+PROREF_TEST (packedDynamicsAreWhatPlays)
+{
+    // A match solved with the EQ in: what is kept of it, packed and unpacked, is the same match
+    // in every field, and the same sound.
+    const auto& solved = toneMatched().data;
+    CHECK (solved.valid);
+
+    auto shifted = false;
+
+    for (const auto& band : solved.eqShift)
+        shifted = shifted || band[0] != 0 || band[1] != 0;
+
+    CHECK (shifted);            // the EQ moved the bands' levels, and how far is kept
+
+    const auto text = DynamicsMatch::pack (solved);
+    juce::MemoryBlock bytes;
+    CHECK (bytes.fromBase64Encoding (text));
+    CHECK (bytes.getSize() == 1208);
+
+    const auto back = DynamicsMatch::unpack (text);
+    CHECK (back.valid && sameData (back, solved));
+    CHECK (DynamicsMatch::pack (back) == text);
+
+    // No match packs to nothing, and nothing is no match.
+    CHECK (DynamicsMatch::pack ({}).isEmpty());
+    CHECK (! DynamicsMatch::unpack ({}).valid);
+
+    // Every whole number that can be saved comes back as the very number the solver rounded to:
+    // a hundredth, a thousandth or a tenth of it, worked out in either precision.
+    int different = 0;
+
+    for (int k = -32768; k <= 32767; ++k)
+    {
+        for (const auto perUnit : { 10.0, 100.0, 1000.0 })
+        {
+            const auto solvedAs = static_cast<float> (static_cast<double> (k) / perUnit);
+            const auto unpackedAs = static_cast<float> (k) / static_cast<float> (perUnit);
+            different += std::memcmp (&solvedAs, &unpackedAs, sizeof (float)) == 0 ? 0 : 1;
+        }
+    }
+
+    CHECK_MSG (different == 0, different << " of the numbers that can be saved come back different");
+
+    // What plays: the session as it was restored, and the same with its match through the pack again.
+    const auto p = restored (toneMatched().state);
+    const auto input = part (material().mine, 20 * 48000, 3 * 48000);
+    const auto expected = throughPlugIn (*p, input);
+
+    const auto kept = p->getDynamics().getData();
+    CHECK (sameData (kept, solved));
+    auto through = DynamicsMatch::unpack (DynamicsMatch::pack (kept));
+    through.referenceName = kept.referenceName;
+    through.referenceHash = kept.referenceHash;
+    through.region = kept.region;
+    through.mineSeconds = kept.mineSeconds;
+
+    p->getDynamics().clearMatch();
+    p->getDynamics().update();
+    p->prepareToPlay (rate, 512);
+    CHECK (! sameBits (throughPlugIn (*p, input), expected));
+
+    p->getDynamics().setData (through);
+    p->getDynamics().update();
+    p->prepareToPlay (rate, 512);
+    CHECK (sameBits (throughPlugIn (*p, input), expected));
+}
+
+PROREF_TEST (damagedDynamicsInAStateIsNoDynamicsMatch)
+{
+    // Packs of the right size whose numbers no solve gives. Each has one thing wrong, in a
+    // match that is in order otherwise: what goes to the audio thread from a saved session is
+    // checked number by number, and one number out of place means no dynamics match at all.
+    auto sound = toneMatched().data;
+    sound.bands[0].program.curve.fill (0.0f);
+    const auto inOrder = DynamicsMatch::pack (sound);
+    CHECK (DynamicsMatch::unpack (inOrder).valid);
+
+    // A pack with some of its numbers replaced. In each band: 121 points of the curve, 11 and 11
+    // of the make-up, the exponent, 2 anchors, 2 shifts of the EQ, 2 distances, the thin flag.
+    struct Change { int band; int index; int value; };
+    constexpr int perBand = 151, curve = 0, makeUpFir = 121, makeUpTree = 132, exponent = 143, anchor = 144, shift = 146, distance = 148, thin = 150;
+
+    const auto changed = [&inOrder] (const std::vector<Change>& changes)
+    {
+        juce::MemoryBlock bytes;
+        CHECK (bytes.fromBase64Encoding (inOrder) && bytes.getSize() == 1208);
+
+        // (Each number is 16 bits, the low byte first.)
+        for (const auto& change : changes)
+        {
+            const auto at = static_cast<size_t> (2 * (change.band * perBand + change.index));
+            const auto whole = static_cast<std::uint16_t> (static_cast<std::int16_t> (change.value));
+            bytes[at] = static_cast<char> (static_cast<std::uint8_t> (whole & 0xffu));
+            bytes[at + 1] = static_cast<char> (static_cast<std::uint8_t> (whole >> 8));
+        }
+
+        return bytes.toBase64Encoding();
+    };
+
+    /** A stretch of a band's curve, from one point on: so many points, the first at `start`
+        hundredths of a decibel and each `step` more than the one before.
+    */
+    const auto rampOf = [&changed] (int band, int from, int count, int start, int step)
+    {
+        std::vector<Change> changes;
+
+        for (int i = 0; i < count; ++i)
+            changes.push_back ({ band, curve + from + i, start + step * i });
+
+        return changed (changes);
+    };
+
+    // (The helper itself changes nothing it is not told to, and a change inside what a solve
+    // can give is taken.)
+    CHECK (changed ({}) == inOrder);
+    CHECK (DynamicsMatch::unpack (changed ({ { 0, makeUpFir + 10, 150 }, { 1, exponent, 1250 }, { 2, anchor, -4000 }, { 3, shift, -300 }, { 0, distance, 0 } })).valid);
+    CHECK (DynamicsMatch::unpack (rampOf (0, 80, 41, 0, 20)).valid);        // a curve rising by 0.2 dB a point to +8 dB: a slope of 1.4
+
+    // The pack with one number more, and with one fewer.
+    juce::MemoryBlock longer, shorter;
+    CHECK (longer.fromBase64Encoding (inOrder) && shorter.fromBase64Encoding (inOrder));
+    longer.append ("\0\0", 2);
+    shorter.setSize (shorter.getSize() - 2);
+
+    struct Damage { const char* what; juce::String pack; };
+
+    const std::vector<Damage> damaged {
+        { "nothing at all", juce::String() },
+        { "not base64", juce::String ("not base64 at all!") },
+        { "three bytes", juce::String ("AAAA") },
+        { "one number too many", longer.toBase64Encoding() },
+        { "one number too few", shorter.toBase64Encoding() },
+        { "a slope of 3 (1 dB more over a step of 0.5 dB)", rampOf (0, 61, 60, 100, 0) },
+        { "the noise floor lifted by 3 dB", rampOf (0, 0, 8, 300, -40) },
+        { "a slope of 0.1", changed ({ { 0, curve + 100, -45 }, { 0, curve + 101, -5 } }) },
+        { "a curve over +9 dB", rampOf (0, 80, 41, 0, 25) },
+        { "a curve under -12 dB", rampOf (0, 60, 61, 0, -40) },
+        { "a make-up of 12.5 dB", changed ({ { 0, makeUpFir + 10, 1250 } }) },
+        { "a make-up of -12.5 dB in the tree's table", changed ({ { 1, makeUpTree + 4, -1250 } }) },
+        { "a make-up at an Amount of nothing", changed ({ { 2, makeUpFir, 50 } }) },
+        { "a make-up at an Amount of nothing in the tree's table", changed ({ { 2, makeUpTree, -1 } }) },
+        { "an exponent of 2.5", changed ({ { 1, exponent, 2500 } }) },
+        { "an exponent of 0.4", changed ({ { 3, exponent, 400 } }) },
+        { "an exponent of 1.5 in the lowest band, where 1.4 is the most", changed ({ { 0, exponent, 1500 } }) },
+        { "an anchor of +25 dBFS", changed ({ { 1, anchor, 2500 } }) },
+        { "an anchor of -130 dBFS for the tree", changed ({ { 1, anchor + 1, -13000 } }) },
+        { "an EQ shift of 25 dB", changed ({ { 2, shift, 2500 } }) },
+        { "an EQ shift of -25 dB for the tree", changed ({ { 2, shift + 1, -2500 } }) },
+        { "a distance of 61 dB", changed ({ { 3, distance, 6100 } }) },
+        { "a distance under nothing", changed ({ { 3, distance + 1, -1 } }) },
+        { "a thin flag of 2", changed ({ { 1, thin, 2 } }) },
+        { "a thin band that is not left alone", changed ({ { 1, thin, 1 } }) },
+    };
+
+    for (const auto& damage : damaged)
+    {
+        CHECK_MSG (! DynamicsMatch::unpack (damage.pack).valid, damage.what);
+
+        // (Those that are a whole pack are one: it is their numbers that are turned away.)
+        if (damage.pack.length() > 100)
+        {
+            juce::MemoryBlock bytes;
+            CHECK_MSG (bytes.fromBase64Encoding (damage.pack) && bytes.getSize() >= 1206 && bytes.getSize() <= 1210, damage.what);
+        }
+
+        // In a session: no dynamics match, and the EQ match as it was.
+        const auto xml = xmlOf (toneMatched().state);
+        CHECK (xml != nullptr && dynamicsIn (*xml) != nullptr);
+
+        if (xml == nullptr || dynamicsIn (*xml) == nullptr)
+            continue;
+
+        dynamicsIn (*xml)->setAttribute ("data", damage.pack);
+
+        Processor p;
+        const auto state = stateOf (*xml);
+        p.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+
+        const auto view = p.getDynamics().getView();
+        CHECK_MSG (! view.matched && ! view.solving && view.note == Note::none, damage.what);
+        CHECK_MSG (! p.getDynamics().getData().valid, damage.what);
+        CHECK_MSG (p.getTone().getMatch().valid, damage.what);
+
+        // And it is not saved again.
+        const auto again = xmlOf (saved (p));
+        CHECK_MSG (again != nullptr && dynamicsIn (*again) == nullptr && again->getChildByName ("Match") != nullptr, damage.what);
+    }
+
+    // With every band too short to match there is no match to speak of either.
+    {
+        auto none = sound;
+
+        for (auto& band : none.bands)
+        {
+            band.thin = true;
+            band.program.curve.fill (0.0f);
+            band.program.exponent = 1.0f;
+
+            for (auto& table : band.program.makeUp)
+                table.fill (0.0f);
+        }
+
+        juce::MemoryBlock bytes;
+        CHECK (bytes.fromBase64Encoding (DynamicsMatch::pack (none)) && bytes.getSize() == 1208);
+        CHECK (! DynamicsMatch::unpack (DynamicsMatch::pack (none)).valid);
+
+        // One band of it matched, and it is one.
+        none.bands[2] = sound.bands[2];
+        CHECK (DynamicsMatch::unpack (DynamicsMatch::pack (none)).valid);
+    }
+
+    // The session whose pack is in order has both, prepared and playing.
+    const auto p = restored (toneMatched().state);
+    CHECK (p->getDynamics().getView().matched && p->getTone().getView().matched);
+    CHECK (! sameBits (throughPlugIn (*p, part (material().mine, 0, 48000)), delayedBy (part (material().mine, 0, 48000), late)));
+}
+
+PROREF_TEST (oldSessionsLoadWithoutADynamicsMatch)
+{
+    // A session as the version before saved it: an EQ match, and nothing of the dynamics at
+    // all. No dynamics match in the state, no levels kept with its reference, neither parameter.
+    const auto xml = xmlOf (toneMatched().state);
+    CHECK (xml != nullptr);
+
+    if (xml == nullptr)
+        return;
+
+    CHECK (xml->getIntAttribute ("stateVersion") == 2 && Processor::stateVersion == 2);
+    xml->setAttribute ("stateVersion", 1);
+    CHECK (dynamicsIn (*xml) != nullptr);
+    xml->removeChildElement (dynamicsIn (*xml), true);
+    forgetReferenceDynamics (*xml);
+
+    for (const auto* id : { params::id::dynamicsAmount, params::id::dynamicsOn })
+    {
+        auto* parameter = xml->getChildByAttribute ("id", id);
+        CHECK (parameter != nullptr);
+        xml->removeChildElement (parameter, true);
+    }
+
+    CHECK (! xml->toString().containsIgnoreCase ("dynamics"));
+
+    // Loaded into a plug-in whose dynamics controls are somewhere else: they go to where a new
+    // session has them.
+    Processor p;
+    setParameter (p, params::id::dynamicsAmount, 77.0f);
+    setParameter (p, params::id::dynamicsOn, 0.0f);
+    const auto old = stateOf (*xml);
+    p.setStateInformation (old.getData(), static_cast<int> (old.getSize()));
+    p.setPlayConfigDetails (2, 2, rate, 512);
+    p.prepareToPlay (rate, 512);
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+
+    CHECK_NEAR (p.getState().getRawParameterValue (params::id::dynamicsAmount)->load(), 40.0, 0.0);
+    CHECK_NEAR (p.getState().getRawParameterValue (params::id::dynamicsOn)->load(), 1.0, 0.0);
+    CHECK_NEAR (p.getState().getRawParameterValue (params::id::toneAmount)->load(), 50.0, 0.0);
+    CHECK (p.getReferences().getSlot (0).status == reference::ReferenceLibrary::Status::ready);
+
+    const auto view = p.getDynamics().getView();
+    CHECK (! view.matched && ! view.solving && view.note == Note::none);
+    CHECK (! p.getDynamics().getData().valid);
+    CHECK (p.getTone().getView().matched);
+
+    // The sound is the EQ's alone: that of the session as it is saved today with its dynamics
+    // switched off, which in Mastering leaves the bands as they are, to the bit.
+    const auto input = part (material().mine, 15 * 48000, 3 * 48000);
+    const auto output = throughPlugIn (p, input);
+
+    const auto today = restored (toneMatched().state);
+    setParameter (*today, params::id::dynamicsOn, 0.0f);
+    today->prepareToPlay (rate, 512);
+    CHECK (sameBits (output, throughPlugIn (*today, input)));
+    CHECK (! sameBits (output, delayedBy (input, late)));
+
+    // Its reference is measured for its dynamics as any reference is, and the session saves as
+    // today's do.
+    CHECK (p.getDynamics().measureReference());
+    const auto now = xmlOf (saved (p));
+    CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 2 && dynamicsIn (*now) == nullptr);
+}
+
+PROREF_TEST (missingReferenceFileStillMatches)
+{
+    // A session is matched and saved, and then its reference's file is moved away. The session
+    // sounds as it did, and MATCH still works: how the reference's levels move was saved with it.
+    const auto& m = material();
+    const auto mine = part (m.mine, 0, 15 * 48000);
+    const auto later = part (m.mine, 25 * 48000, 12 * 48000);
+    const auto input = part (m.mine, 20 * 48000, 3 * 48000);
+
+    Session session (m.reference);
+    setParameter (session.processor, params::id::dynamicsAmount, 100.0f);
+    session.play (mine);
+    session.match();
+    const auto state = saved (session.processor);
+    const auto first = session.processor.getDynamics().getData();
+
+    session.processor.prepareToPlay (rate, 512);
+    const auto expected = throughPlugIn (session.processor, input);
+    CHECK (! sameBits (expected, delayedBy (input, late)));
+
+    // What MATCH makes of twelve seconds of another part of my mix while the file is there.
+    session.processor.prepareToPlay (rate, 512);
+    session.play (later);
+    session.match();
+    const auto withTheFile = session.processor.getDynamics().getData();
+    CHECK (withTheFile.valid && ! sameData (withTheFile, first));
+
+    CHECK (session.file.moveFileTo (session.temp.file ("moved away.wav")));
+
+    const auto p = restored (state);
+    CHECK (p->getReferences().getSlot (0).status == reference::ReferenceLibrary::Status::offline);
+    CHECK (p->getReferences().getActiveAudio() == nullptr);
+    CHECK (p->getDynamics().getView().matched);
+    CHECK (sameData (p->getDynamics().getData(), first));
+    CHECK (sameBits (throughPlugIn (*p, input), expected));
+
+    // The same twelve seconds, and MATCH, with the file gone.
+    p->prepareToPlay (rate, 512);
+    heard (*p, later);
+    CHECK (p->matchNow() == Processor::MatchOutcome::matched);
+    settle (*p);
+
+    const auto view = p->getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == Note::none && view.noteSerial == 0);
+
+    // It is the very match that the file gives: what was saved of the reference is all that a
+    // match is made from.
+    const auto second = p->getDynamics().getData();
+    CHECK (second.valid && sameData (second, withTheFile));
+    CHECK_NEAR (second.mineSeconds, 12.0, 0.05);
+    CHECK (second.referenceHash == first.referenceHash);
+    CHECK (p->getReferences().getSlot (0).status == reference::ReferenceLibrary::Status::offline);
+}
+
+PROREF_TEST (aGoneFileNeverMeasuredShowsTheNote)
+{
+    // The same, but the saved session does not say how the reference's levels move (a session
+    // from another computer, where the file was never read to the end of a measurement). With
+    // the file gone there is nothing to match the dynamics to: the note says so at once, and
+    // the match that was there, to this same reference and region, stays.
+    const auto& m = material();
+
+    Session session (m.reference);
+    setParameter (session.processor, params::id::dynamicsAmount, 100.0f);
+    session.play (part (m.mine, 0, 15 * 48000));
+    session.match();
+    const auto first = session.processor.getDynamics().getData();
+
+    const auto xml = xmlOf (saved (session.processor));
+    CHECK (xml != nullptr);
+
+    if (xml == nullptr)
+        return;
+
+    CHECK (xml->toString().contains ("dynamicsStart"));
+    forgetReferenceDynamics (*xml);
+    CHECK (! xml->toString().contains ("dynamicsStart"));
+    CHECK (session.file.moveFileTo (session.temp.file ("moved away.wav")));
+
+    const auto p = restored (stateOf (*xml));
+    CHECK (p->getReferences().getSlot (0).status == reference::ReferenceLibrary::Status::offline);
+    CHECK (p->getDynamics().getView().matched);
+    CHECK (! p->getReferences().getDynamicsTake().dynamics.valid);
+
+    heard (*p, part (m.mine, 25 * 48000, 12 * 48000));
+    CHECK (p->matchNow() == Processor::MatchOutcome::matched);
+    CHECK (p->getDynamics().getView().solving);
+
+    const auto before = juce::Time::getMillisecondCounterHiRes();
+    settle (*p);
+    const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+
+    const auto view = p->getDynamics().getView();
+    CHECK (view.note == Note::needsReferenceAudio && view.noteSerial == 1 && ! view.solving);
+    CHECK_MSG (took < 1000.0, "the note took " << took << " ms");
+    std::printf ("    the note is there %.1f ms after MATCH (limit 1000)\n", took);
+
+    // The match to this reference and region is still the one that plays.
+    CHECK (view.matched);
+    CHECK (sameData (p->getDynamics().getData(), first));
+    CHECK (p->getTone().getView().matched);
+}
+
+PROREF_TEST (dynamicsOfAnotherReferenceAreNotKept)
+{
+    // Matched to one reference; then MATCH to another, whose file is gone and whose levels were
+    // never measured. The dynamics of the first are not left playing under the name of the
+    // second: there is no dynamics match, and the note says why.
+    const auto& m = material();
+
+    Session session (m.reference);
+    auto& first = session.processor;
+    const auto other = session.addSecond (dynamic::steppedNoise (15.0, 31));
+    first.getReferences().setActive (0);
+    CHECK (first.getReferences().waitUntilLoaded (30000));
+
+    session.play (part (m.mine, 0, 15 * 48000));
+    session.match();
+    CHECK (first.getDynamics().getView().matched);
+    CHECK (first.getDynamics().getData().referenceHash == first.getReferences().getSlot (0).hash);
+
+    const auto xml = xmlOf (saved (first));
+    CHECK (xml != nullptr);
+
+    if (xml == nullptr)
+        return;
+
+    // (The second slot was never the active one for long enough to be measured; were it, this
+    // takes that out as well.)
+    forgetReferenceDynamics (*xml);
+    CHECK (other.moveFileTo (session.temp.file ("moved away.wav")));
+
+    const auto p = restored (stateOf (*xml));
+    CHECK (p->getReferences().getSlot (1).status == reference::ReferenceLibrary::Status::offline);
+    CHECK (p->getReferences().getSlot (1).profile.valid);
+    CHECK (p->getDynamics().getView().matched);
+
+    p->getReferences().setActive (1);
+    CHECK (p->getReferences().waitUntilLoaded (30000));
+    heard (*p, part (m.mine, 25 * 48000, 12 * 48000));
+    CHECK (p->matchNow() == Processor::MatchOutcome::matched);
+    settle (*p);
+
+    const auto view = p->getDynamics().getView();
+    CHECK (! view.matched && ! view.solving);
+    CHECK (view.note == Note::needsReferenceAudio && view.noteSerial == 1);
+    CHECK (! p->getDynamics().getData().valid);
+    CHECK (p->getTone().getView().matched);
+
+    // Nothing of the first match is in the sound any more.
+    setParameter (*p, params::id::toneOn, 0.0f);
+    settle (*p);
+    p->prepareToPlay (rate, 512);
+    const auto input = part (m.mine, 20 * 48000, 2 * 48000);
+    CHECK (sameBits (throughPlugIn (*p, input), delayedBy (input, late)));
+}
+
+PROREF_TEST (tooLittleOfMyMixKeepsOnlyThisReferencesDynamics)
+{
+    // MATCH with four seconds of my mix: enough for the EQ, not for the dynamics. Pressed for
+    // the reference the dynamics are matched to already, they stay; pressed for another, they go.
+    const auto& m = material();
+
+    Session session (m.reference);
+    auto& p = session.processor;
+    session.addSecond (dynamic::steppedNoise (15.0, 31));
+    p.getReferences().setActive (0);
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+
+    session.play (part (m.mine, 0, 15 * 48000));
+    session.match();
+    const auto first = p.getDynamics().getData();
+    CHECK (first.valid);
+
+    p.prepareToPlay (rate, 512);
+    session.play (part (m.mine, 20 * 48000, 4 * 48000));
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+
+    // (Nothing was started: there is nothing to wait for, and nothing changes when the threads
+    // have had their turn.)
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const auto view = p.getDynamics().getView();
+        CHECK (view.matched && ! view.solving);
+        CHECK (view.note == Note::needsMyMix && view.noteSerial == 1);
+        CHECK (sameData (p.getDynamics().getData(), first));
+        settle (p);
+    }
+
+    p.getReferences().setActive (1);
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const auto view = p.getDynamics().getView();
+        CHECK (! view.matched && ! view.solving);
+        CHECK (view.note == Note::needsMyMix && view.noteSerial == 2);
+        CHECK (! p.getDynamics().getData().valid);
+        settle (p);
+    }
+
+    CHECK (p.getTone().getView().matched);
+}
+
+PROREF_TEST (restoringASessionStopsARunningSolve)
+{
+    // MATCH is pressed, and before the solver is done the host restores an earlier state of the
+    // session. What plays is that state's match: the solve that was running is for a session
+    // that is no longer here, and its answer is not taken.
+    const auto& m = material();
+
+    Session session (m.reference);
+    auto& p = session.processor;
+    session.play (part (m.mine, 0, 15 * 48000));
+    session.match();
+    const auto earlier = saved (p);
+    const auto first = p.getDynamics().getData();
+
+    // More of my mix has played since: left alone, a new MATCH gives another answer.
+    session.play (part (m.mine, 15 * 48000, 20 * 48000));
+    session.match();
+    const auto second = p.getDynamics().getData();
+    CHECK (second.valid && ! sameData (second, first));
+
+    // Restored at once, while the press is still waiting for the solver's thread; and restored
+    // when that thread has read my mix and is in the middle of solving.
+    for (const auto underWay : { false, true, true })
+    {
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (p.getDynamics().getView().solving);
+
+        if (underWay)
+            CHECK (playUntilTheSolverHasReadMyMix (p, m.mine));
+
+        const auto stillSolving = p.getDynamics().getView().solving;
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        p.setStateInformation (earlier.getData(), static_cast<int> (earlier.getSize()));
+        const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+        p.getDynamics().update();
+
+        const auto view = p.getDynamics().getView();
+        CHECK (view.matched && ! view.solving && view.note == Note::none);
+        CHECK (sameData (p.getDynamics().getData(), first));
+
+        // And it stays that state's when the threads have had another turn.
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        settle (p);
+        CHECK (sameData (p.getDynamics().getData(), first));
+
+        std::printf ("    restored %s: the session's own match is back %.1f ms later\n",
+                     ! underWay ? "before the solver's thread took the press up" : (stillSolving ? "with the solve under way" : "as the solve ended"), took);
+    }
+}
+
+PROREF_TEST (preparingWhileTheSolverGivesIsSafe)
+{
+    // The host prepares the plug-in again and again while the dynamics' own thread is solving,
+    // or has a program on its way to the audio thread. 200 times: MATCH, prepare, a block.
+    // Every twentieth time ten seconds of my mix have played first, so that MATCH starts a real
+    // solve for the prepare to stop; the other times a match is put in the thread's hands just
+    // before, for it to make a program of and give while the prepare runs.
+    const auto& m = material();
+    const auto mine = part (m.mine, 0, 10 * 48000 + 9600);
+
+    Session session (m.reference);
+    auto& p = session.processor;
+    session.play (mine);
+    session.match();
+    const auto first = p.getDynamics().getData();
+    CHECK (first.valid);
+
+    auto block = toBuffer (part (m.mine, 30 * 48000, 512));
+    const auto fresh = block;
+    juce::MidiBuffer midi;
+    int started = 0;
+
+    for (int pass = 0; pass < 200; ++pass)
+    {
+        if (pass % 20 == 0)
+            session.play (mine);
+        else
+            p.getDynamics().setData (pass % 2 == 0 ? first : matched().data);
+
+        if (p.matchNow() == Processor::MatchOutcome::matched && p.getDynamics().getView().solving)
+            ++started;
+
+        p.prepareToPlay (rate, pass % 3 == 0 ? 512 : 64);
+        block = fresh;
+        p.processBlock (block, midi);
+        CHECK (allFinite (toStereo (block)));
+    }
+
+    CHECK_MSG (started == 10, started << " solves were started");
+
+    // At the end, from a fresh start as the first time: the same of my mix, MATCH, and the same
+    // match comes of it and plays. Nothing of the 200 times is left anywhere.
+    p.prepareToPlay (rate, 512);
+    session.play (mine);
+    session.match();
+    const auto view = p.getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == Note::none);
+    CHECK (sameData (p.getDynamics().getData(), first));
+
+    setParameter (p, params::id::dynamicsAmount, 100.0f);
+    const auto input = part (m.mine, 20 * 48000, 2 * 48000);
+    const auto output = session.play (input);
+    CHECK (allFinite (output));
+    CHECK_GREATER (largestDifference (output, 48000, delayedBy (input, late), 48000, 48000), 0.01);
+}
+
+PROREF_TEST (dynamicsNeverAllocateOnTheAudioThread)
+{
+    // The audio thread asks for no memory and gives none back, whatever arrives from the
+    // dynamics' thread: a first program, another in its place, the other latency mode, no
+    // program at all. (What it has finished with goes back to be freed elsewhere.)
+    Processor p;
+    p.setPlayConfigDetails (2, 2, rate, 512);
+    p.prepareToPlay (rate, 512);
+    setParameter (p, params::id::dynamicsAmount, 100.0f);
+
+    const auto input = part (material().mine, 5 * 48000, 512 * 40);
+    juce::AudioBuffer<float> block (2, 512);
+    juce::MidiBuffer midi;
+    int position = 0;
+
+    const auto quiet = [&] (const char* when)
+    {
+        int asked = 0, givenBack = 0;
+
+        for (int n = 0; n < 40; ++n)
+        {
+            block.copyFrom (0, 0, input.left.data() + position, 512);
+            block.copyFrom (1, 0, input.right.data() + position, 512);
+            position = (position + 512) % input.size();
+
+            {
+                const test::AllocationCount memory;
+                p.processBlock (block, midi);
+                asked += memory.count();
+                givenBack += memory.frees();
+            }
+
+            // (The measuring is another thread's work.)
+            p.getAnalysis().drain();
+        }
+
+        CHECK_MSG (asked == 0 && givenBack == 0, when << ": " << asked << " allocations and " << givenBack << " frees on the audio thread");
+    };
+
+    const auto give = [&p] (const DynamicsData& data)
+    {
+        p.getDynamics().setData (data);
+        p.getDynamics().update();
+    };
+
+    quiet ("no match yet");
+    give (matched().data);
+    quiet ("a match arrives");
+    give (toneMatched().data);
+    quiet ("another takes its place");
+
+    setParameter (p, params::id::latencyMode, 1.0f);
+    p.getTone().update();
+    p.updateLatency();
+    quiet ("to Low latency");
+    give (matched().data);
+    quiet ("a match arrives in Low latency");
+
+    setParameter (p, params::id::latencyMode, 0.0f);
+    p.getTone().update();
+    p.updateLatency();
+    quiet ("back to Mastering");
+
+    setParameter (p, params::id::dynamicsOn, 0.0f);
+    quiet ("power off");
+    setParameter (p, params::id::dynamicsOn, 1.0f);
+    setParameter (p, params::id::dynamicsAmount, 35.0f);
+    quiet ("power on, another Amount");
+
+    p.clearMatch();
+    quiet ("CLEAR MATCH");
+    give (matched().data);
+    quiet ("and a match again");
+    CHECK (p.getDynamics().getView().matched);
+}
+
+PROREF_TEST (dynamicsRecoverFromSamplesThatAreNotNumbers)
+{
+    // A burst of samples that are not numbers while a match plays: nothing that is not a
+    // number comes out, and three seconds later the output is what it would have been.
+    const auto clean = part (material().mine, 8 * 48000, 8 * 48000);
+    auto dirty = clean;
+
+    for (size_t n = 96000; n < 96100; ++n)
+    {
+        dirty.left[n] = n % 3 == 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        dirty.right[n] = n % 2 == 0 ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+    }
+
+    for (const auto lowLatency : { false, true })
+    {
+        const auto p = restored (matched().state, lowLatency);
+        const auto wanted = throughPlugIn (*p, clean);
+        p->prepareToPlay (rate, 512);
+        const auto output = throughPlugIn (*p, dirty);
+
+        CHECK (allFinite (output));
+        CHECK (! sameBits (wanted, delayedBy (clean, p->getLatencySamples())));
+
+        // Three seconds after the burst has left the plug-in, to the end.
+        const auto from = 96100 + p->getLatencySamples() + 3 * 48000, count = clean.size() - from;
+        double difference = 0.0, signal = 0.0;
+
+        for (int i = 0; i < count; ++i)
+        {
+            const auto n = static_cast<size_t> (from + i);
+            const auto d = static_cast<double> (output.left[n]) - static_cast<double> (wanted.left[n]);
+            difference += d * d;
+            signal += static_cast<double> (wanted.left[n]) * static_cast<double> (wanted.left[n]);
+        }
+
+        const auto relative = 10.0 * std::log10 (std::max (1.0e-30, difference) / std::max (1.0e-30, signal));
+        CHECK_MSG (relative <= -60.0, (lowLatency ? "Low latency" : "Mastering") << ": 3 s after the burst the output is " << relative << " dB from the clean run's");
+        std::printf ("    %s: 3 s after a burst that is not numbers the output is %.1f dB from the clean run's (limit -60)\n",
+                     lowLatency ? "Low latency" : "Mastering  ", relative);
+    }
+}
+
+PROREF_TEST (silenceInIsSilenceOutWithDynamics)
+{
+    // Music, then five seconds of nothing, with a match that turns quiet passages up.
+    const auto music = 3 * 48000;
+    const auto input = joined (part (material().mine, 12 * 48000, music), silence (5 * 48000));
+
+    for (const auto lowLatency : { false, true })
+    {
+        const auto p = restored (matched().state, lowLatency);
+        const auto output = throughPlugIn (*p, input);
+
+        // Mastering: exactly nothing once the latency and the split's filters' length have
+        // passed. Low latency: as good as nothing after two seconds (the tree's filters die away).
+        const auto from = lowLatency ? music + 2 * 48000 : music + late + 3072;
+        float largest = 0.0f;
+
+        for (int i = from; i < input.size(); ++i)
+            largest = std::max ({ largest, std::abs (output.left[static_cast<size_t> (i)]), std::abs (output.right[static_cast<size_t> (i)]) });
+
+        if (lowLatency)
+            CHECK_MSG (largest < 1.0e-10f, "Low latency: " << largest << " is still coming out two seconds into the silence");
+        else
+            CHECK_MSG (largest <= 0.0f, "Mastering: " << largest << " is still coming out");
+
+        std::printf ("    %s: the largest sample from %d samples into the silence on is %g\n", lowLatency ? "Low latency" : "Mastering  ",
+                     from - music, static_cast<double> (largest));
+
+        // And there was sound before it, with the match at work on it.
+        CHECK_GREATER (rmsDb (output.left, music - 24000, 24000), -60.0);
+        CHECK (allFinite (output));
+    }
+}
+
+PROREF_TEST (aBounceUsesTheDynamicsAsTheyAre)
+{
+    // Offline nothing may lag: MATCH is pressed and the render starts, and the dynamics are in
+    // its first block, solved before a sample of it is made. Done twice from the same start, it
+    // is the same sound twice: nothing in it depends on how fast another thread was.
+    const auto& m = material();
+    const auto mine = part (m.mine, 0, 11 * 48000);
+    const auto input = part (m.mine, 11 * 48000, 2 * 48000);
+    std::array<signals::Stereo, 2> bounces;
+
+    for (auto& bounce : bounces)
+    {
+        Session session (m.reference);
+        auto& p = session.processor;
+        setParameter (p, params::id::dynamicsAmount, 100.0f);
+        session.play (mine);
+
+        p.setNonRealtime (true);
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        bounce = throughPlugIn (p, input);
+        p.setNonRealtime (false);
+
+        const auto view = p.getDynamics().getView();
+        CHECK (view.matched && ! view.solving);
+    }
+
+    // What leaves the plug-in with no match: my mix as it was played, 6142 samples late.
+    const auto dry = delayedBy (joined (mine, input), late);
+    const auto difference = largestDifference (bounces[0], 0, dry, mine.size(), 4800);
+    CHECK_MSG (difference > 1.0e-4, "in its first 100 ms the bounce is " << difference << " from my mix");
+    CHECK (sameBits (bounces[0], bounces[1]));
+    std::printf ("    in its first 100 ms the bounce is up to %.4f from my mix; the second bounce is the first, bit for bit\n", static_cast<double> (difference));
+}
+
+PROREF_TEST (lockedPlugInWithDynamicsIsAsLateAsAnUnlockedOne)
+{
+    // A session with a dynamics match, opened on a computer that is not activated: the plug-in
+    // is its input, bit for bit, and as late as the session's latency mode makes the activated
+    // one. Nothing of the match plays.
+    const auto input = joined (part (material().mine, 7 * 48000, 2 * 48000), awkwardNoise (24000, 9, false));
+
+    for (const auto lowLatency : { false, true })
+    {
+        const activationtest::ScratchFolder scratch;
+        const auto transport = std::make_shared<activationtest::FakeTransport>();
+        const auto activation = std::make_shared<licensing::Activation> (activationtest::testOptions (transport, scratch.file()));
+
+        Processor p (activation);
+        CHECK (p.isLocked());
+        p.setStateInformation (matched().state.getData(), static_cast<int> (matched().state.getSize()));
+        setParameter (p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        CHECK (p.getDynamics().getView().matched);
+
+        const auto unlocked = restored (matched().state, lowLatency);
+        const auto latency = lowLatency ? 0 : late;
+        CHECK (p.getLatencySamples() == latency && unlocked->getLatencySamples() == latency);
+
+        if (lowLatency)
+        {
+            // (Low latency turns the phase of what it passes when it is activated; locked, it
+            // does not touch it.)
+            CHECK (sameBits (throughPlugIn (p, input), input));
+        }
+        else
+        {
+            CHECK (sameBits (throughPlugIn (p, input), delayedBy (input, late)));
+            p.prepareToPlay (rate, 64);
+            CHECK (sameBits (throughPlugIn (p, input, 64), delayedBy (input, late)));
+            p.prepareToPlay (rate, 512);
+            CHECK (sameBits (throughPlugIn (p, input, 512, true), delayedBy (input, late)));
+        }
+
+        for (const auto gain : p.getBands().getGainsDb())
+            CHECK_NEAR (gain, 0.0, 0.0);
+
+        // The activated one plays the match.
+        CHECK (! sameBits (throughPlugIn (*unlocked, input), delayedBy (input, latency)));
+    }
+}
+
+PROREF_TEST (matchReturnsBeforeTheDynamicsAreSolved)
+{
+    // MATCH does not make the window wait for the solver: the EQ is matched when it returns,
+    // and the dynamics are on their way.
+    const auto& m = material();
+    Session session (m.reference);
+    auto& p = session.processor;
+    session.play (m.mine);
+
+    auto before = juce::Time::getMillisecondCounterHiRes();
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+    const auto pressed = juce::Time::getMillisecondCounterHiRes() - before;
+
+    auto view = p.getDynamics().getView();
+    CHECK (p.getTone().getView().matched);
+    CHECK (view.solving && ! view.matched && view.note == Note::none);
+    CHECK (! p.getDynamics().getData().valid);
+
+    before = juce::Time::getMillisecondCounterHiRes();
+    p.getDynamics().update();
+    const auto solved = juce::Time::getMillisecondCounterHiRes() - before;
+
+    view = p.getDynamics().getView();
+    CHECK (! view.solving && view.matched && view.note == Note::none);
+    CHECK (p.getDynamics().getData().valid);
+    CHECK (sameData (p.getDynamics().getData(), matched().data));
+    std::printf ("    MATCH returned after %.1f ms; the dynamics of 40 s of my mix were solved %.0f ms later\n", pressed, solved);
+}
+
+PROREF_TEST (aNewMatchOrAClearStopsAnOlderSolve)
+{
+    // MATCH to one region of the reference and, before its dynamics are solved, MATCH to
+    // another: there is one answer, the second press's. And MATCH, then CLEAR MATCH: there is
+    // none. Each both ways: with the first press still waiting for the solver's thread, and with
+    // that thread in the middle of solving it.
+    const auto& m = material();
+    const reference::Region whole {}, chosen { 5.0, 35.0 };
+
+    Session session (m.reference);
+    auto& p = session.processor;
+    session.play (part (m.mine, 0, 20 * 48000));
+
+    for (const auto underWay : { false, true, true })
+    {
+        p.getReferences().setRegion (0, whole);
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (p.getDynamics().getView().solving);
+
+        if (underWay)
+            CHECK (playUntilTheSolverHasReadMyMix (p, m.mine));
+
+        const auto stillSolving = p.getDynamics().getView().solving;
+        p.getReferences().setRegion (0, chosen);
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+        settle (p);
+
+        const auto view = p.getDynamics().getView();
+        CHECK (view.matched && ! view.solving && view.note == Note::none);
+
+        const auto data = p.getDynamics().getData();
+        CHECK (data.valid && reference::sameRegion (data.region, chosen));
+
+        // Nothing of the first press turns up later.
+        settle (p);
+        CHECK (sameData (p.getDynamics().getData(), data));
+
+        // And it is what a press for that region gives when nothing was in its way, from my mix
+        // as it is captured now (nothing has played since).
+        p.clearMatch();
+        session.match();
+        CHECK (reference::sameRegion (p.getDynamics().getData().region, chosen));
+        CHECK (sameData (p.getDynamics().getData(), data));
+
+        // The whole region gives another answer: the two presses are told apart.
+        p.getReferences().setRegion (0, whole);
+        session.match();
+        CHECK (! sameData (p.getDynamics().getData(), data));
+
+        std::printf ("    MATCH again %s: returned after %.1f ms\n",
+                     ! underWay ? "before the solver's thread took the first press up" : (stillSolving ? "with the first solve under way" : "as the first solve ended"), took);
+    }
+
+    for (const auto underWay : { false, true, true })
+    {
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (p.getDynamics().getView().solving);
+
+        if (underWay)
+            CHECK (playUntilTheSolverHasReadMyMix (p, m.mine));
+
+        // (CLEAR MATCH comes back when the solver has let go of what it was at: how long the
+        // window waits for that is shown.)
+        const auto stillSolving = p.getDynamics().getView().solving;
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        p.clearMatch();
+        const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            const auto view = p.getDynamics().getView();
+            CHECK (! view.matched && ! view.solving && view.note == Note::none);
+            CHECK (! p.getDynamics().getData().valid);
+            CHECK (! p.getTone().getView().matched);
+            settle (p);
+        }
+
+        std::printf ("    CLEAR MATCH %s: returned after %.1f ms\n",
+                     ! underWay ? "before the solver's thread took the press up" : (stillSolving ? "with the solve under way" : "as the solve ended"), took);
+    }
+}
+
+PROREF_TEST (dynamicsFollowAToneChangeWithoutANewMatch)
+{
+    // Matched with the EQ at half its Amount; then, while the plug-in runs, the EQ is turned all
+    // the way up, and MATCH is not pressed again. The EQ moves each band's level, and the
+    // dynamics move their curves with it. Two guard rails, on my mix: each band stays as loud as
+    // the EQ alone makes it, and still comes most of the way to how the reference's levels move.
+    const auto& m = material();
+    const auto p = restored (toneMatched().state);
+    CHECK_NEAR (p->getState().getRawParameterValue (params::id::toneAmount)->load(), 50.0, 0.0);
+
+    for (const auto toneAmount : { 50.0f, 100.0f })
+    {
+        // The knob is turned, and the two threads have their turn, as they do within a few
+        // milliseconds. Nothing is prepared again: the plug-in goes on playing.
+        setParameter (*p, params::id::toneAmount, toneAmount);
+        setParameter (*p, params::id::dynamicsOn, 1.0f);
+        settle (*p);
+        warm (*p);
+        const auto output = heardInStep (*p, m.mine);
+
+        // The EQ alone: in Mastering the power key leaves the bands exactly as they are.
+        setParameter (*p, params::id::dynamicsOn, 0.0f);
+        warm (*p);
+        const auto eqAlone = heardInStep (*p, m.mine);
+
+        const Heard out (output, toneMaterial().referenceLevels, eqAlone);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            CHECK_MSG (std::abs (out.louderDb[b]) <= 0.5, "Tone " << toneAmount << " %, band " << b + 1 << " comes out " << out.louderDb[b]
+                                                              << " dB louder than the EQ alone makes it (limit 0.5)");
+            CHECK_MSG (out.fall (b) >= 0.70, "Tone " << toneAmount << " %, band " << b + 1 << ": the distance falls from " << out.before[b] << " to "
+                                                 << out.distance[b] << " dB, " << 100.0 * out.fall (b) << " % (limit 70)");
+        }
+
+        std::printf ("    Tone %3.0f %% (%s): the distance falls %.1f %.1f %.1f %.1f %%; the bands come out %+.3f %+.3f %+.3f %+.3f dB louder than the EQ alone makes them\n",
+                     static_cast<double> (toneAmount), toneAmount < 75.0f ? "as matched" : "turned up after MATCH",
+                     100.0 * out.fall (0), 100.0 * out.fall (1), 100.0 * out.fall (2), 100.0 * out.fall (3),
+                     out.louderDb[0], out.louderDb[1], out.louderDb[2], out.louderDb[3]);
+    }
+
+    // What the EQ did to the bands between the two: without the dynamics' following it, each
+    // band would be read that far from where it stands.
+    const auto half = toneMatched().data.eqShift;
+    std::printf ("    (at the match the EQ, at 50 %%, moved the bands by %+.2f %+.2f %+.2f %+.2f dB)\n",
+                 0.01 * half[0][0], 0.01 * half[1][0], 0.01 * half[2][0], 0.01 * half[3][0]);
+}
+
+PROREF_TEST (tenSecondsOfMyMixThroughTheEqAreEnoughForTheDynamics)
+{
+    // The dynamics ask for ten seconds of my mix, and ten seconds are enough: exactly ten, with
+    // the EQ in and all the way up, at both families of sample rates. (The solver hears my mix
+    // through the EQ, whose filter is 85 ms late. Were that not made up for, ten seconds would
+    // come out of it as 9.915 s and every band would be too short to match: see below.) One
+    // block of the capture less, and MATCH says that the dynamics need more of my mix.
+    for (const auto sampleRate : { 48000.0, 44100.0 })
+    {
+        const auto perBlock = static_cast<int> (sampleRate / 50.0);         // the capture keeps blocks of 20 ms
+        const auto tenSeconds = 500 * perBlock;
+
+        const files::TempFolder temp;
+        const auto file = temp.file ("reference.wav");
+        CHECK (files::write (file, toneMaterial().reference, sampleRate));
+
+        Processor p;
+        setParameter (p, params::id::toneAmount, 100.0f);
+        setParameter (p, params::id::dynamicsAmount, 100.0f);
+        p.setPlayConfigDetails (2, 2, sampleRate, 512);
+        p.prepareToPlay (sampleRate, 512);
+        p.getReferences().load (0, file);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+
+        // One block short of ten seconds: the EQ is matched, the dynamics are not.
+        heard (p, part (material().mine, 0, tenSeconds - perBlock));
+        CHECK_NEAR (p.getAnalysis().getRawCapture().getSeconds(), 9.98, 1.0e-9);
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (! p.getDynamics().getView().solving);        // said at once: nothing is tried first
+        settle (p);
+
+        auto view = p.getDynamics().getView();
+        CHECK (p.getTone().getView().matched);
+        CHECK_MSG (! view.matched && ! view.solving && view.note == Note::needsMyMix && view.noteSerial == 1, sampleRate << " Hz, 9.98 s");
+
+        // That block more: ten seconds, and every band is matched.
+        heard (p, part (material().mine, tenSeconds - perBlock, perBlock));
+        CHECK_NEAR (p.getAnalysis().getRawCapture().getSeconds(), 10.0, 1.0e-9);
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (p.getDynamics().getView().solving);
+        settle (p);
+
+        view = p.getDynamics().getView();
+        CHECK_MSG (view.matched && ! view.solving && view.note == Note::none && view.noteSerial == 1, sampleRate << " Hz, 10 s");
+
+        const auto data = p.getDynamics().getData();
+        CHECK_NEAR (data.mineSeconds, 10.0, 1.0e-9);
+
+        for (size_t b = 0; b < data.bands.size(); ++b)
+        {
+            CHECK_MSG (! data.bands[b].thin, sampleRate << " Hz: band " << b + 1 << " is too short to match with 10 s captured");
+            CHECK_MSG (data.bands[b].distanceAfter < data.bands[b].distanceBefore, sampleRate << " Hz: band " << b + 1 << " is left as it was");
+        }
+
+        // What the 85 ms would have cost: the same ten seconds with the EQ's lateness left at
+        // their front, as the filter puts them out when nothing makes up for it. Too short, in
+        // every band; as captured, long enough in every band.
+        const auto captured = capturedBy (p);
+        const auto eqLate = 4095;
+        CHECK (captured.size() == tenSeconds);
+
+        const juce::ScopedNoDenormals noDenormals;
+        const auto asCaptured = dsp::measureReference (dynamic::seriesOf (captured, dsp::SeriesWriter::Split::fir, sampleRate));
+        const auto leftLate = dsp::measureReference (dynamic::seriesOf (part (delayedBy (captured, eqLate), 0, tenSeconds), dsp::SeriesWriter::Split::fir, sampleRate));
+
+        for (size_t b = 0; b < asCaptured.bands.size(); ++b)
+        {
+            CHECK_MSG (! asCaptured.bands[b].thin, sampleRate << " Hz: band " << b + 1);
+            CHECK_MSG (leftLate.bands[b].thin, sampleRate << " Hz: band " << b + 1);
+        }
+
+        std::printf ("    %.1f kHz: 9.98 s captured: the note; 10.00 s captured, through the EQ at 100 %%: bands thin %d %d %d %d, distance %.2f->%.2f %.2f->%.2f %.2f->%.2f %.2f->%.2f dB\n",
+                     sampleRate / 1000.0, static_cast<int> (data.bands[0].thin), static_cast<int> (data.bands[1].thin), static_cast<int> (data.bands[2].thin),
+                     static_cast<int> (data.bands[3].thin),
+                     static_cast<double> (data.bands[0].distanceBefore), static_cast<double> (data.bands[0].distanceAfter),
+                     static_cast<double> (data.bands[1].distanceBefore), static_cast<double> (data.bands[1].distanceAfter),
+                     static_cast<double> (data.bands[2].distanceBefore), static_cast<double> (data.bands[2].distanceAfter),
+                     static_cast<double> (data.bands[3].distanceBefore), static_cast<double> (data.bands[3].distanceAfter));
+    }
+}
+
+PROREF_TEST (theDynamicsAreSolvedForTheMomentMatchWasPressed)
+{
+    // What is solved is what was there when MATCH was pressed, however long the solving takes
+    // and whatever is done meanwhile: my mix as it was captured then, through the EQ as it was
+    // set then. Here the EQ is turned up and more of my mix plays before the solver has had
+    // its say: the match is the one that the same press gives when nothing else is touched.
+    const auto& m = material();
+
+    Session session (toneMatched().file, false, true);
+    auto& p = session.processor;
+    setParameter (p, params::id::dynamicsAmount, 100.0f);
+    session.play (m.mine);
+
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+    CHECK (p.getDynamics().getView().solving);
+
+    setParameter (p, params::id::toneAmount, 100.0f);
+    p.getTone().update();
+    session.play (dynamic::steppedNoise (2.0, 77));
+    p.getDynamics().update();
+
+    const auto view = p.getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == Note::none);
+
+    const auto data = p.getDynamics().getData();
+    CHECK (sameData (data, toneMatched().data));
+    CHECK_NEAR (data.mineSeconds, 40.0, 1.0e-9);
+
+    // Pressed again now, it is another match: the EQ is another, and so is my mix.
+    session.match();
+    CHECK (! sameData (p.getDynamics().getData(), toneMatched().data));
+}

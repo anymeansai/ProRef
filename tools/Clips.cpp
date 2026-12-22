@@ -292,6 +292,11 @@ int main (int argc, char* argv[])
 
     through (processor, mine, true);
 
+    // These clips are the EQ match alone, as they were made for: the dynamics that MATCH now
+    // makes as well are switched off, which in the Mastering mode leaves the sound exactly as
+    // the EQ puts it out.
+    set (proref::params::id::dynamicsOn, 0.0f);
+
     if (processor.matchNow() != proref::Processor::MatchOutcome::matched)
     {
         std::printf ("MATCH was not made.\n");

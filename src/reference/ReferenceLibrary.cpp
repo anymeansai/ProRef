@@ -1,6 +1,10 @@
 #include "ReferenceLibrary.h"
 
 #include "ReferenceLoader.h"
+#include "dsp/Packed.h"
+
+#include <cmath>
+#include <limits>
 
 namespace proref::reference
 {
@@ -21,6 +25,19 @@ namespace
     const juce::Identifier truePeakId { "truePeak" };
     const juce::Identifier spectrumId { "spectrum" };
     const juce::Identifier overviewId { "overview" };
+    const juce::Identifier dynamicsId { "dynamics" };
+    const juce::Identifier dynamicsStartId { "dynamicsStart" };
+    const juce::Identifier dynamicsEndId { "dynamicsEnd" };
+
+    // A region's dynamics as they are saved. Per band: its 201 levels in hundredths of a decibel,
+    // the contrast in thousandths, the seconds in tenths and whether it is thin.
+    constexpr int valuesPerBand = dsp::ReferenceDynamics::quantilePoints + 3;
+    constexpr size_t dynamicsBytes = 2 * static_cast<size_t> (dsp::BandLayout::numBands) * static_cast<size_t> (valuesPerBand);
+    constexpr float perDb = 100.0f, perContrast = 1000.0f, perSecond = 10.0f;
+
+    // Where each number can be: what dsp::measureReference() keeps to.
+    constexpr int quantileLow = -8000, quantileHigh = 4000;     // -80 to +40 dB
+    constexpr int contrastHigh = 10000;                         // 0 to 10
 
     constexpr float minusInfinity = -std::numeric_limits<float>::infinity();
 
@@ -94,6 +111,69 @@ namespace
 }
 
 const juce::Identifier ReferenceLibrary::stateType { "References" };
+
+juce::String ReferenceLibrary::packDynamics (const dsp::ReferenceDynamics& dynamics)
+{
+    // What was never measured is nothing: it does not come back as a measurement of zeros.
+    if (! dynamics.valid)
+        return {};
+
+    dsp::PackedWriter writer (dynamicsBytes / 2);
+
+    for (const auto& band : dynamics.bands)
+    {
+        for (const auto level : band.quantile)
+            writer.add (level, perDb);
+
+        writer.add (band.contrast, perContrast);
+        writer.add (band.seconds, perSecond);
+        writer.addWhole (band.thin ? 1 : 0);
+    }
+
+    return juce::MemoryBlock (writer.getBytes().data(), writer.getBytes().size()).toBase64Encoding();
+}
+
+dsp::ReferenceDynamics ReferenceLibrary::unpackDynamics (const juce::String& text)
+{
+    juce::MemoryBlock block;
+
+    if (! block.fromBase64Encoding (text) || block.getSize() != dynamicsBytes)
+        return {};
+
+    dsp::PackedReader reader (block.getData(), block.getSize());
+    dsp::ReferenceDynamics dynamics;
+
+    for (auto& band : dynamics.bands)
+    {
+        // Levels put in order never fall from one to the next (but for the last digit kept).
+        auto before = quantileLow;
+
+        for (auto& level : band.quantile)
+        {
+            const auto whole = reader.next();
+
+            if (whole < quantileLow || whole > quantileHigh || whole < before - 1)
+                return {};
+
+            before = whole;
+            level = static_cast<float> (whole) / perDb;
+        }
+
+        const auto contrast = reader.next();
+        const auto seconds = reader.next();
+        const auto thin = reader.next();
+
+        if (contrast < 0 || contrast > contrastHigh || seconds < 0 || (thin != 0 && thin != 1))
+            return {};
+
+        band.contrast = static_cast<float> (contrast) / perContrast;
+        band.seconds = static_cast<float> (seconds) / perSecond;
+        band.thin = thin == 1;
+    }
+
+    dynamics.valid = true;
+    return dynamics;
+}
 
 ReferenceLibrary::ReferenceLibrary (ReferencePlayer& playerToFeed)
     : juce::Thread ("ProRef reference loader"), player (playerToFeed)
@@ -191,6 +271,53 @@ ReferenceAudio::Ptr ReferenceLibrary::getActiveAudio() const
 {
     const juce::ScopedLock sl (lock);
     return activeAudio;
+}
+
+ReferenceLibrary::DynamicsTake ReferenceLibrary::getDynamicsTake() const
+{
+    const juce::ScopedLock sl (lock);
+    const auto& s = slots[static_cast<size_t> (active)];
+
+    DynamicsTake take;
+    take.slot = active;
+    take.status = s.status;
+    take.name = s.name;
+    take.hash = s.hash;
+    take.region = s.region;
+    take.audio = activeAudio;
+
+    // What was measured of another region says nothing about this one.
+    if (s.dynamics.valid && sameRegion (s.dynamicsRegion, s.region))
+        take.dynamics = s.dynamics;
+
+    return take;
+}
+
+bool ReferenceLibrary::setDynamics (int slot, const juce::String& hash, Region region, const dsp::ReferenceDynamics& dynamics)
+{
+    if (! validSlot (slot))
+        return false;
+
+    // What is kept is what a session saves and loads again, down to the sign of a zero: a match
+    // made now and one made after the session is opened again are made from the very same
+    // numbers. (What is measured keeps to what can be saved, so nothing else changes here.)
+    const auto asSaved = dynamics.valid ? unpackDynamics (packDynamics (dynamics)) : dsp::ReferenceDynamics {};
+    jassert (asSaved.valid == dynamics.valid);
+
+    {
+        const juce::ScopedLock sl (lock);
+        auto& s = slots[static_cast<size_t> (slot)];
+
+        // Measuring takes a moment: the slot may hold another file by now, or none.
+        if (s.status == Status::empty || s.hash != hash)
+            return false;
+
+        s.dynamics = asSaved.valid ? asSaved : dynamics;
+        s.dynamicsRegion = region;
+    }
+
+    sendChangeMessage();
+    return true;
 }
 
 void ReferenceLibrary::setRegion (int slot, Region region)
@@ -348,6 +475,16 @@ void ReferenceLibrary::run()
                 activeAudio = result.audio;
                 s.status = Status::ready;
                 s.message.clear();
+
+                // Another file than the one that was measured (it was changed on the disk, or
+                // the session names one that is not the one it was saved with): how its levels
+                // move is not known yet.
+                if (result.hash != s.hash)
+                {
+                    s.dynamics = {};
+                    s.dynamicsRegion = {};
+                }
+
                 s.hash = result.hash;
                 s.duration = activeAudio->getDuration();
                 s.region = activeAudio->clamp (s.region);
@@ -420,6 +557,15 @@ juce::ValueTree ReferenceLibrary::toState() const
         if (s.overview != nullptr && ! s.overview->isEmpty())
             slot.setProperty (overviewId, packOverview (*s.overview).toBase64Encoding(), nullptr);
 
+        // How the region's levels move, and which region that was: a reference whose file has
+        // gone missing can then still be matched to in its dynamics.
+        if (s.dynamics.valid)
+        {
+            slot.setProperty (dynamicsId, packDynamics (s.dynamics), nullptr);
+            slot.setProperty (dynamicsStartId, s.dynamicsRegion.start, nullptr);
+            slot.setProperty (dynamicsEndId, s.dynamicsRegion.end, nullptr);
+        }
+
         tree.appendChild (slot, nullptr);
     }
 
@@ -478,6 +624,18 @@ void ReferenceLibrary::fromState (const juce::ValueTree& tree)
 
                 if (block.fromBase64Encoding (child.getProperty (overviewId).toString()))
                     s.overview = unpackOverview (block);
+
+                // Anything wrong with the dynamics loses them alone: they are measured again
+                // when the file is next in memory.
+                const auto dynamics = unpackDynamics (child.getProperty (dynamicsId).toString());
+                const Region measured { finite (dynamicsStartId, -1.0), finite (dynamicsEndId, -1.0) };
+
+                if (dynamics.valid && measured.start >= 0.0 && measured.start <= maximumReferenceSeconds
+                    && measured.end >= 0.0 && measured.end <= maximumReferenceSeconds)
+                {
+                    s.dynamics = dynamics;
+                    s.dynamicsRegion = measured;
+                }
 
                 s.status = s.file.existsAsFile() ? Status::ready : Status::offline;
             }

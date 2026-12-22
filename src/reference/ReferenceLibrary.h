@@ -2,6 +2,7 @@
 
 #include "ReferenceAudio.h"
 #include "ReferencePlayer.h"
+#include "dsp/DynamicsSolve.h"
 
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_events/juce_events.h>
@@ -14,7 +15,8 @@ namespace proref::reference
 {
 
 /** The eight reference slots: which file is in each, the region chosen in it, and how that
-    region measures.
+    region measures: its loudness and tone, and how its levels move (which the dynamics match
+    measures and gives back to be kept here).
 
     One slot is active: its audio is in memory, at the session's sample rate, and is what the
     player plays. The others keep their profile and waveform (so they can be looked at, and are
@@ -48,6 +50,19 @@ public:
         Region region;              // end of zero: to the end
         Profile profile;            // of the region
         std::shared_ptr<const Overview> overview;
+        dsp::ReferenceDynamics dynamics;    // how the levels of `dynamicsRegion` move: what the dynamics match needs
+        Region dynamicsRegion;
+    };
+
+    /** The active slot as the dynamics match needs it, in one consistent read. */
+    struct DynamicsTake
+    {
+        int slot = -1;
+        Status status = Status::empty;
+        juce::String name, hash;
+        Region region;
+        ReferenceAudio::Ptr audio;          // nullptr unless it is in memory
+        dsp::ReferenceDynamics dynamics;    // valid only if they were measured for this region
     };
 
     explicit ReferenceLibrary (ReferencePlayer&);
@@ -76,6 +91,22 @@ public:
 
     /** The active reference's audio, or nullptr while there is none in memory. */
     ReferenceAudio::Ptr getActiveAudio() const;
+
+    /** The active slot for the dynamics match. Any thread. */
+    DynamicsTake getDynamicsTake() const;
+
+    /** Keeps what was measured of a region's dynamics with its slot, if the slot still holds the
+        file with that hash (false if it does not). Any thread: the dynamics match measures on a
+        thread of its own.
+    */
+    bool setDynamics (int slot, const juce::String& hash, Region, const dsp::ReferenceDynamics&);
+
+    /** A region's dynamics as they are saved: every number as 16 bits, 204 a band (nothing, for
+        dynamics that are not valid). And back: not valid unless the text holds exactly that,
+        with every number where it can be.
+    */
+    static juce::String packDynamics (const dsp::ReferenceDynamics&);
+    static dsp::ReferenceDynamics unpackDynamics (const juce::String&);
 
     /** The gated loudness (LUFS) and true peak (dBTP) of the active reference's region, for the
         audio thread; minus infinity when there is none.

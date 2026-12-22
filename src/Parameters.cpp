@@ -57,6 +57,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { id::latencyMode, 1 }, "Latency mode", latencyChoices(), 0));
 
+    // The dynamics match.
+    layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id::dynamicsAmount, 1 }, "Dynamics amount",
+                                                             juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), range::dynamicsAmountDefault,
+                                                             juce::AudioParameterFloatAttributes().withLabel ("%")
+                                                                 .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)); })));
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id::dynamicsOn, 1 }, "Dynamics", true));
+
     return layout;
 }
 

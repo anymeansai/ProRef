@@ -47,6 +47,15 @@ struct ToneSettings
     bool operator!= (const ToneSettings& o) const noexcept { return ! (*this == o); }
 };
 
+/** The FIR of a match for the controls as they are: the designer's length of `taps`, and into
+    `responseDb` what it really does at each point of the grid. False if there is nothing for it
+    to do (no match, the module off, an Amount of nothing): `taps` are then left as they are and
+    the response is flat. The EQ itself is made with this, and so is the EQ that the dynamics
+    match hears my mix through while it solves.
+*/
+bool makeToneTaps (const MatchData&, const ToneSettings&, dsp::EqPhase, dsp::EqDesigner&,
+                   std::vector<float>& taps, dsp::GridCurve& responseDb);
+
 /** What the window shows of the EQ match. */
 struct ToneView
 {
