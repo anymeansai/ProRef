@@ -191,12 +191,14 @@ PROREF_TEST (convolverDelayKernelIsAnExactDelayedCopy)
     CHECK (result.wet.left == delayed (input.left, 4095));
     CHECK (result.wet.right == delayed (input.right, 4095));
     CHECK (result.dry.left == result.wet.left);
+    CHECK (convolver.getNewestLatency() == 4095);
 
-    // Without any kernel the output is the input.
+    // Without any kernel the output is the input, and nothing is late.
     Convolver empty;
     empty.prepare (8192, 4095);
     const auto untouched = run (empty, input, 333);
     CHECK (untouched.wet.left == input.left && untouched.dry.right == input.right);
+    CHECK (empty.getNewestLatency() == 0);
 }
 
 PROREF_TEST (convolverFadesFromOneKernelToAnother)
@@ -270,12 +272,22 @@ PROREF_TEST (convolverFadesBetweenLatencies)
     Convolver convolver;
     convolver.prepare (length, 4095);
     convolver.setKernel (late.get());
+    CHECK (convolver.getNewestLatency() == 4095);
 
     const auto result = run (convolver, input, 256, [&] (int done)
     {
         if (done == 6144)
+        {
             convolver.fadeTo (prompt.get(), 1000);
+
+            // What comes after the convolver is told where the latency is going at once, while
+            // the kernel in use is still the late one.
+            CHECK (convolver.isFading() && convolver.getKernel() == late.get());
+            CHECK (convolver.getNewestLatency() == 0);
+        }
     });
+
+    CHECK (! convolver.isFading() && convolver.getNewestLatency() == 0);
 
     const auto viaLate = delayed (input.left, 4095);
 

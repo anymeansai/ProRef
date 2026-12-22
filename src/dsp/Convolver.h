@@ -101,6 +101,16 @@ public:
     bool isFading() const noexcept { return kernels[1] != nullptr; }
     const ConvolverKernel* getKernel() const noexcept { return kernels[0]; }
 
+    /** How late the kernel asked for last is: the one fading in if a fade is running, else the
+        one in use; 0 without a kernel. What follows the convolver reads this to know which way
+        the latency is going as soon as a fade starts, not only once it is over.
+    */
+    int getNewestLatency() const noexcept
+    {
+        const auto* newest = kernels[1] != nullptr ? kernels[1] : kernels[0];
+        return newest != nullptr ? newest->getLatency() : 0;
+    }
+
     /** A kernel that is no longer used, once: for its owner to take back. */
     const ConvolverKernel* takeRetired() noexcept;
 

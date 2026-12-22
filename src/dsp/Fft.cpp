@@ -5,12 +5,21 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <new>
 
 namespace proref::dsp
 {
+namespace
+{
+    // As PFFFT lines up its own memory: more than its fast paths need (16 bytes), a whole cache line.
+    constexpr auto floatsAlignment = static_cast<std::align_val_t> (64);
+}
 
+// From operator new, not from PFFFT's own malloc: the memory is as good, and the tests' count of
+// allocations (tests/Allocations.h) sees it, so that a buffer made on the audio thread cannot
+// slip past a test that says nothing is allocated there.
 AlignedFloats::AlignedFloats (size_t n)
-    : values (static_cast<float*> (pffft_aligned_malloc (sizeof (float) * std::max<size_t> (n, 1)))), count (n)
+    : values (static_cast<float*> (::operator new (sizeof (float) * std::max<size_t> (n, 1), floatsAlignment))), count (n)
 {
     clear();
 }
@@ -18,7 +27,7 @@ AlignedFloats::AlignedFloats (size_t n)
 AlignedFloats::~AlignedFloats()
 {
     if (values != nullptr)
-        pffft_aligned_free (values);
+        ::operator delete (values, floatsAlignment);
 }
 
 AlignedFloats::AlignedFloats (AlignedFloats&& other) noexcept
