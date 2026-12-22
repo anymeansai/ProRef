@@ -1572,6 +1572,101 @@ PROREF_TEST (curveKeepsToTheSlopeLimits)
     }
 }
 
+PROREF_TEST (curveIsOnlySolvedWhereBothSidesHaveLevels)
+{
+    // The curve is read off two spreads of levels, and at the ends of a spread there is little
+    // to read. The plan solves it only between the levels that 20 windows of the shorter side
+    // lie beyond (and never further out than 2 % of my windows), and carries it on level from
+    // there. So with a long stretch of my mix and a reference that is only just long enough,
+    // the curve stops moving sooner than it does with a long reference.
+    //
+    // Noise that falls 20 dB over its first tenth and 10 dB more over the rest: its loudest
+    // levels are spread far apart, so that the two places are many points of the curve from
+    // each other. The references fall a third as far, as through a 3:1 compressor.
+    const auto falling = [] (double seconds, std::uint32_t seed, double fastDb, double slowDb)
+    {
+        auto noise = measure::programNoise (static_cast<int> (seconds * rate), seed);
+        const auto length = static_cast<double> (noise.size());
+
+        for (int n = 0; n < noise.size(); ++n)
+        {
+            const auto x = static_cast<double> (n) / length;
+            const auto gain = static_cast<float> (signals::dbToGain (x < 0.1 ? -fastDb * x / 0.1 : -fastDb - slowDb * (x - 0.1) / 0.9));
+            noise.left[static_cast<size_t> (n)] *= gain;
+            noise.right[static_cast<size_t> (n)] *= gain;
+        }
+
+        return noise;
+    };
+
+    const auto mine = falling (60.0, 5, 20.0, 10.0);
+    const auto mineFir = seriesOf (mine, SeriesWriter::Split::fir);
+    const auto mineTree = seriesOf (mine, SeriesWriter::Split::tree);
+    const auto mineMeasured = measureReference (mineFir);            // my own levels, measured the way the solver measures them
+    const auto cellRate = mineFir.cellRate;
+    const auto hop = static_cast<double> (static_cast<int> (std::lround (0.05 * cellRate)) / 2);     // windows of 50 ms, half a window apart
+
+    // The level that a part u of my windows stays under, from the 201 that a measurement keeps.
+    const auto levelUnder = [&mineMeasured] (size_t band, double u)
+    {
+        const auto& kept = mineMeasured.bands[band].quantile;
+        const auto place = u * static_cast<double> (kept.size() - 1);
+        const auto under = std::min (static_cast<size_t> (place), kept.size() - 2);
+        return static_cast<double> (kept[under]) + (place - static_cast<double> (under)) * (static_cast<double> (kept[under + 1]) - static_cast<double> (kept[under]));
+    };
+
+    const auto pointAt = [] (double levelDb) { return static_cast<int> (std::lround ((levelDb + 40.0) / 0.5)); };
+    std::array<int, numBands> levelFromWithTheShortOne {};
+
+    for (const auto referenceSeconds : { 10.4, 60.0 })
+    {
+        const auto reference = measureReference (seriesOf (falling (referenceSeconds, 6, 20.0 / 3.0, 10.0 / 3.0), SeriesWriter::Split::fir));
+        const auto solution = solveDynamics (mineFir, mineTree, reference, nullptr);
+        const auto shortOne = referenceSeconds < 30.0;
+        CHECK (solution.valid);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            const auto& band = solution.bands[b];
+            const auto& curve = band.program.curve;
+            CHECK (! band.thin);
+
+            // Where the curve is to stop: 20 of the shorter side's windows from my loud end.
+            const auto shorter = std::min (static_cast<double> (mineMeasured.bands[b].seconds), static_cast<double> (reference.bands[b].seconds));
+            const auto windows = std::round (shorter * cellRate / hop);
+            const auto beyond = std::max (0.02, 20.0 / windows);
+            const auto stopsAt = pointAt (levelUnder (b, 1.0 - beyond));
+
+            // Where it does: the first point from which it is level all the way up.
+            auto levelFrom = curvePoints - 1;
+
+            while (levelFrom > 0 && sameBits (curve[static_cast<size_t> (levelFrom - 1)], curve.back()))
+                --levelFrom;
+
+            // (A point either way: my levels are read here off the 201 that are kept.)
+            CHECK_MSG (std::abs (levelFrom - stopsAt) <= 1,
+                       "band " << b + 1 << ", a reference of " << referenceSeconds << " s: the curve is level from " << levelAt (levelFrom) << " dB, and "
+                               << 100.0 * beyond << " % of my windows are louder than " << levelAt (stopsAt) << " dB");
+            CHECK_MSG (shortOne ? beyond > 0.045 && beyond < 0.05 : beyond > 0.02 - 1.0e-12 && beyond < 0.02 + 1.0e-12,
+                       "band " << b + 1 << ", a reference of " << referenceSeconds << " s: 20 of " << windows << " windows are " << 100.0 * beyond << " %");
+
+            // The curve was still moving where it stopped: it is the stop that made it level.
+            CHECK (levelFrom > 0 && std::abs (curve[static_cast<size_t> (levelFrom)] - curve[static_cast<size_t> (levelFrom - 1)]) >= 0.1f);
+
+            if (shortOne)
+                levelFromWithTheShortOne[b] = levelFrom;
+            else
+                CHECK_MSG (levelFrom >= levelFromWithTheShortOne[b] + 6,
+                           "band " << b + 1 << ": level from " << levelAt (levelFromWithTheShortOne[b]) << " dB with a reference of 10.4 s and from "
+                                   << levelAt (levelFrom) << " dB with one of 60 s (the two should lie 3 dB apart or more)");
+
+            std::printf ("    reference of %.1f s, band %d: the curve is level from %+.1f dB against the band's own level, where %.1f %% of my windows are louder (worked out here: %+.1f dB); distance %.2f -> %.2f dB\n",
+                         referenceSeconds, static_cast<int> (b) + 1, levelAt (levelFrom), 100.0 * beyond, levelAt (stopsAt),
+                         static_cast<double> (band.distanceBefore), static_cast<double> (band.distanceAfter));
+        }
+    }
+}
+
 PROREF_TEST (tailsAndTheNoiseFloorAreNotLifted)
 {
     // My mix with a fade-out of 40 dB over its last ten seconds, and for a reference the same
@@ -2246,48 +2341,99 @@ PROREF_TEST (entryAfterSilenceIsBounded)
     // its furthest: exponent 2, Amount 100 %. After the silence the slow follower is low, so
     // the first sound looks like one large sudden move.
     //
-    // The plan asks two things: never above +6.0 dB, and within 1 dB of steady 500 ms after the
-    // entry. The first holds. The second cannot, with the slow follower of 500 ms that the plan
-    // itself gives stage 2: half a second in, that follower has made up 63 % of the way, which
-    // with an exponent of 2 still reads 6 tanh (2.0 / 6) = 1.9 dB, and it is within 1 dB from
-    // 0.8 s. The follower is kept as the plan has it (the exponents the plan's evidence rests
-    // on were found with it), and what is held here is what it does: 1.9 dB at half a second
-    // and 1 dB from 0.85 s on cells that are exactly steady, and with noise 1 dB from one
-    // second on. The half-second figures are printed.
-    std::array<double, numBands> steadyAtHalfSecond {};
+    // Two things are held. The gain is never above +6.0 dB, as the plan has it. And it comes
+    // back as the plan's slow follower of half a second lets it, with the plan's limit of 6 dB
+    // on what stage 2 may add: t seconds in, that follower has made up 1 - exp (-t / 0.5) of
+    // the way, which at an exponent of 2 reads 6 tanh (10 log10 (1 / (1 - exp (-t / 0.5))) / 6):
+    // 5.07 dB at 0.1 s, 3.53 at 0.25 s, 1.92 at 0.5 s and 0.87 at 0.85 s. (The plan's first
+    // "within 1 dB at 500 ms" was a slip in its arithmetic and is withdrawn: with its own
+    // follower the gain is 1.92 dB there, and under 1 dB from about 0.8 s.) The lower bands
+    // stand a little higher, because what their followers hear is smoothed for longer first.
+    //
+    // The figures are held closely from both sides, so that a follower of another length or
+    // another limit fails here: a follower 2 % slower or faster moves the gain at half a second
+    // by 0.045 dB, and a limit of 5.9 or 6.1 dB moves the gain at 0.1 s by 0.05 dB.
+    constexpr double followerSeconds = 0.5, limitDb = 6.0, exact = 0.02;
+    constexpr size_t numMoments = 4;
+    constexpr std::array<double, numMoments> moments { 0.1, 0.25, 0.5, 0.85 };
+
+    // As built, on cells that are exactly steady: a row for each moment, a figure for each band.
+    constexpr std::array<std::array<double, numBands>, numMoments> asBuilt { { { 5.393, 5.186, 5.086, 5.070 },
+                                                                               { 3.850, 3.625, 3.545, 3.533 },
+                                                                               { 2.089, 1.971, 1.930, 1.923 },
+                                                                               { 0.939, 0.891, 0.873, 0.871 } } };
+    constexpr std::array<double, numBands> highestAsBuilt { 5.844, 5.974, 5.979, 5.980 };
+
+    // The same with noise, over what the gain is when the noise has been playing all along.
+    constexpr std::array<double, numBands> halfSecondWithNoise { 2.83, 1.53, 1.96, 1.90 };
+
+    const auto cellRate = DynamicsLayout::cellRate (rate);
+    const auto cellsIn = [cellRate] (double seconds) { return static_cast<int> (std::lround (seconds * cellRate)); };
+    const auto entryCell = cellsIn (2.0);
+
+    std::array<std::array<double, numBands>, numMoments> steadyCells {};
+    std::array<double, numBands> underOneDbFrom {};
 
     for (int b = 0; b < numBands; ++b)
     {
+        const auto band = static_cast<size_t> (b);
         BandProgram program;
         program.exponent = 2.0f;
         program.anchorDb = { -20.0f, -20.0f };
         BandDynamics dynamics;
         dynamics.prepare (rate, b);
         float highest = 0.0f, highestInSilence = 0.0f, highestLater = 0.0f;
+        int lastCellOverOneDb = 0;
 
-        for (int k = 0; k < 3000 + 4500; ++k)
+        for (int k = 0; k < entryCell + cellsIn (3.0); ++k)
         {
             // Cells at the anchor exactly: steady is then a gain of 0 dB.
-            const auto power = k < 3000 ? 0.0f : 0.005f;
+            const auto power = k < entryCell ? 0.0f : 0.005f;
             const auto gain = dynamics.advance (power, power, program, 1.0f, false);
             highest = std::max (highest, gain);
 
-            if (k < 3000)
+            if (k < entryCell)
                 highestInSilence = std::max (highestInSilence, std::abs (gain));
 
-            if (k == 3000 + 750)
-                steadyAtHalfSecond[static_cast<size_t> (b)] = static_cast<double> (gain);
+            for (size_t m = 0; m < numMoments; ++m)
+                if (k == entryCell + cellsIn (moments[m]))
+                    steadyCells[m][band] = static_cast<double> (gain);
 
-            if (k >= 3000 + 1275)
+            if (k >= entryCell && std::abs (gain) > 1.0f)
+                lastCellOverOneDb = k - entryCell;
+
+            if (k >= entryCell + cellsIn (0.85))
                 highestLater = std::max (highestLater, std::abs (gain));
         }
 
+        underOneDbFrom[band] = static_cast<double> (lastCellOverOneDb + 1) / cellRate;
+
         CHECK_MSG (highest <= 6.0f, "band " << b + 1 << ": the gain reaches " << highest << " dB after the silence (limit +6.0)");
-        CHECK_GREATER (highest, 5.0);
+        CHECK_MSG (std::abs (static_cast<double> (highest) - highestAsBuilt[band]) <= exact,
+                   "band " << b + 1 << ": the gain reaches " << highest << " dB after the silence (as built " << highestAsBuilt[band] << ", held within " << exact << ")");
         CHECK_NEAR (highestInSilence, 0.0, 0.0);
-        CHECK_MSG (steadyAtHalfSecond[static_cast<size_t> (b)] >= 1.85 && steadyAtHalfSecond[static_cast<size_t> (b)] <= 2.15,
-                   "band " << b + 1 << ": 500 ms after the entry the gain is " << steadyAtHalfSecond[static_cast<size_t> (b)] << " dB (a follower of 500 ms gives 1.9)");
+
+        for (size_t m = 0; m < numMoments; ++m)
+            CHECK_MSG (std::abs (steadyCells[m][band] - asBuilt[m][band]) <= exact,
+                       "band " << b + 1 << ": " << moments[m] << " s after the entry the gain is " << steadyCells[m][band]
+                               << " dB (as built " << asBuilt[m][band] << ", held within " << exact << ")");
+
         CHECK_MSG (highestLater <= 1.0f, "band " << b + 1 << ": from 0.85 s after the entry the gain is still " << highestLater << " dB (limit 1.0)");
+        CHECK_MSG (underOneDbFrom[band] >= 0.77 && underOneDbFrom[band] <= 0.84,
+                   "band " << b + 1 << ": the gain is under 1 dB from " << underOneDbFrom[band] << " s after the entry (as built 0.79 to 0.82 s)");
+    }
+
+    // The top band's followers hear the cells almost as they are, so it stands where the plan's
+    // arithmetic puts it: worked out here from the plan's two numbers and nothing of the code's.
+    for (size_t m = 0; m < numMoments; ++m)
+    {
+        const auto madeUp = 1.0 - std::exp (-moments[m] / followerSeconds);
+        const auto byThePlan = limitDb * std::tanh (10.0 * std::log10 (1.0 / madeUp) / limitDb);
+        const auto topBand = steadyCells[m][static_cast<size_t> (numBands - 1)];
+
+        CHECK_MSG (std::abs (topBand - byThePlan) <= 0.01,
+                   moments[m] << " s after the entry the top band's gain is " << topBand << " dB, and a follower of " << followerSeconds
+                              << " s with a limit of " << limitDb << " dB gives " << byThePlan);
     }
 
     // The same with noise. With noise the gain never stands still, so "steady" is the same
@@ -2301,8 +2447,10 @@ PROREF_TEST (entryAfterSilenceIsBounded)
 
     const auto afterSilence = seriesOf (paused, SeriesWriter::Split::fir);
     const auto allAlong = seriesOf (playing, SeriesWriter::Split::fir);
-    const auto entry = static_cast<size_t> (2.0 * afterSilence.cellRate);
-    const auto cellsIn = [&afterSilence] (double seconds) { return static_cast<size_t> (seconds * afterSilence.cellRate); };
+    CHECK_NEAR (afterSilence.cellRate, cellRate, 0.0);
+
+    const auto entry = static_cast<size_t> (entryCell);
+    const auto cells = [&cellsIn] (double seconds) { return static_cast<size_t> (cellsIn (seconds)); };
 
     for (int b = 0; b < numBands; ++b)
     {
@@ -2324,7 +2472,8 @@ PROREF_TEST (entryAfterSilenceIsBounded)
         dynamics.prepare (rate, b);
         steady.prepare (rate, b);
         float highest = -100.0f, highestInSilence = 0.0f;
-        double atHalfSecond = 0.0, worstFromOneSecond = 0.0;
+        std::array<double, numMoments> withNoise {};
+        double worstFromOneSecond = 0.0;
 
         for (size_t k = 0; k < up.size(); ++k)
         {
@@ -2334,26 +2483,34 @@ PROREF_TEST (entryAfterSilenceIsBounded)
             highest = std::max (highest, gain);
 
             // (The linear-phase bands begin to sound a little before the sound itself does.)
-            if (k + cellsIn (0.1) < entry)
+            if (k + cells (0.1) < entry)
                 highestInSilence = std::max (highestInSilence, std::abs (gain));
 
-            if (k == entry + cellsIn (0.5))
-                atHalfSecond = excess;
+            for (size_t m = 0; m < numMoments; ++m)
+                if (k == entry + cells (moments[m]))
+                    withNoise[m] = excess;
 
-            if (k >= entry + cellsIn (1.0))
+            if (k >= entry + cells (1.0))
                 worstFromOneSecond = std::max (worstFromOneSecond, std::abs (excess));
         }
 
         CHECK_MSG (highest <= 6.0f, "band " << b + 1 << ": the gain reaches " << highest << " dB after the silence (limit +6.0)");
-        CHECK_GREATER (highest, 5.0);
+        CHECK_MSG (std::abs (static_cast<double> (highest) - highestAsBuilt[band]) <= exact,
+                   "band " << b + 1 << ": with noise the gain reaches " << highest << " dB after the silence (as built " << highestAsBuilt[band] << " on steady cells, held within " << exact << ")");
         CHECK_NEAR (highestInSilence, 0.0, 1.0e-3);
+
+        // Half a second in, where this noise puts it: the gain moves with the noise in the low
+        // bands, so each band has its own figure. And from one second on it is within 1 dB of
+        // steady, but not yet steady: the half second is still being made up.
+        CHECK_MSG (std::abs (withNoise[2] - halfSecondWithNoise[band]) <= 0.1,
+                   "band " << b + 1 << ": 500 ms after the entry the gain is " << withNoise[2] << " dB over steady (as built " << halfSecondWithNoise[band] << ", held within 0.1)");
         CHECK_MSG (worstFromOneSecond <= 1.0, "band " << b + 1 << ": from 1 s after the entry the gain is still up to " << worstFromOneSecond << " dB off steady (limit 1.0)");
+        CHECK_MSG (worstFromOneSecond >= 0.5, "band " << b + 1 << ": from 1 s after the entry the gain is already within " << worstFromOneSecond << " dB of steady (as built 0.60 to 0.76)");
 
-        // Half a second in, under half of what stage 2 may add.
-        CHECK_MSG (atHalfSecond <= 3.0, "band " << b + 1 << ": 500 ms after the entry the gain is " << atHalfSecond << " dB over steady (limit 3.0)");
-
-        std::printf ("    band %d: +%.2f dB at the most. 500 ms after the entry: %.2f dB over steady on steady cells, %.2f dB with noise (the plan asks 1.0; a slow follower of 500 ms gives 1.9). With noise from 1 s on: %.2f dB at the most\n",
-                     b + 1, static_cast<double> (highest), steadyAtHalfSecond[band], atHalfSecond, worstFromOneSecond);
+        std::printf ("    band %d: +%.2f dB at the most. 0.1, 0.25, 0.5 and 0.85 s after the entry: %.2f, %.2f, %.2f, %.2f dB on steady cells (a follower of 500 ms with a limit of 6 dB: 5.07, 3.53, 1.92, 0.87), under 1 dB from %.2f s; "
+                     "%.2f, %.2f, %.2f, %.2f dB over steady with noise, from 1 s on %.2f dB at the most\n",
+                     b + 1, static_cast<double> (highest), steadyCells[0][band], steadyCells[1][band], steadyCells[2][band], steadyCells[3][band], underOneDbFrom[band],
+                     withNoise[0], withNoise[1], withNoise[2], withNoise[3], worstFromOneSecond);
     }
 }
 
