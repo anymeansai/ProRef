@@ -1,0 +1,1077 @@
+#include "DynamicsSolve.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <numeric>
+#include <utility>
+#include <vector>
+
+namespace proref::dsp
+{
+namespace
+{
+    using Layout = DynamicsLayout;
+
+    constexpr int numBands = BandLayout::numBands;
+    constexpr int points = Layout::curvePoints;
+    constexpr int lastPoint = points - 1;
+    constexpr double stepDb = 0.5;                  // DynamicsLayout::curveStepDb
+    constexpr double lowestDb = -40.0;              // DynamicsLayout::curveLowDb
+
+    // How a band's levels are taken: windows of 50 ms, half a window apart.
+    constexpr double windowSeconds = 0.05;
+
+    // A window counts when it is over -70 dBFS, and then when it is no more than 40 dB under
+    // the mean of those that are: pauses, and tails dying away into them, say nothing about
+    // how the music moves.
+    constexpr double absoluteGate = 1.0e-7;
+    constexpr double relativeGate = 1.0e-4;
+
+    // Two spreads of levels are compared from the 5th to the 95th hundredth.
+    constexpr int firstHundredth = 5, lastHundredth = 95;
+
+    // Under this distance, in dB, two bands move alike: there is nothing to solve.
+    constexpr double closeEnoughDb = 0.25;
+
+    // Stage 1's search.
+    constexpr double wantedShare = 0.08;            // of the distance at the start: stop there
+    constexpr int mostEvaluations = 32, mostSteps = 8;
+    constexpr double firstStep = 0.5, smallestStep = 0.0625;
+    constexpr double leastGain = 0.02;              // a step that wins less than this is the last
+    constexpr int windowsForABin = 3, binsForAStep = 4;
+
+    // Stage 2's search.
+    constexpr int mostExponentEvaluations = 8;
+    constexpr double exponentCloseEnough = 0.02;    // of the reference's contrast
+    constexpr double smallestExponentStep = 1.0e-4;
+    constexpr double deadZone = 0.10, deadZoneRamp = 0.10;
+
+    // The make-up: how often one tenth of the Amount is played again with its make-up in place.
+    constexpr int mostMakeUpTries = 8;
+
+    // What is saved, and so what is solved with: hundredths of a decibel and thousandths.
+    constexpr double perDb = 100.0, perExponent = 1000.0;
+    constexpr double makeUpLimitDb = static_cast<double> (Layout::makeUpLimitDb);
+    constexpr double anchorLowDb = static_cast<double> (Layout::anchorMinDb), anchorHighDb = static_cast<double> (Layout::anchorMaxDb);
+    constexpr double distanceLimitDb = 60.0;
+    constexpr double quantileLowDb = -80.0, quantileHighDb = 40.0;
+    constexpr double contrastLimit = 10.0;
+    constexpr double secondsLimit = 3276.7;         // the most a saved reference can say
+
+    constexpr double decibelsPerNeper = 4.342944819032518;      // 10 / ln (10)
+
+    double rounded (double value, double perUnit) noexcept
+    {
+        return std::round (value * perUnit) / perUnit;
+    }
+
+    double decibels (double power) noexcept
+    {
+        return 10.0 * std::log10 (std::max (power, 1.0e-30));
+    }
+
+    double levelAt (int point) noexcept
+    {
+        return lowestDb + stepDb * point;
+    }
+
+    /** The point of a curve that lies nearest to a level. */
+    int pointNearest (double levelDb) noexcept
+    {
+        return std::clamp (static_cast<int> (std::lround ((levelDb - lowestDb) / stepDb)), 0, lastPoint);
+    }
+
+    /** A distance as it is saved: in hundredths of a decibel, and no more than a saved one can say. */
+    double savedDistance (double distanceDb) noexcept
+    {
+        return rounded (std::min (distanceDb, distanceLimitDb), perDb);
+    }
+
+    //==============================================================================
+    /** One band of a series, measured: which of its windows count, and how their levels are spread. */
+    struct Measured
+    {
+        int window = 0, hop = 0;                    // in cells
+        std::vector<int> starts;                    // the first cell of each window that counts
+        std::vector<char> counted;                  // for each cell: is it in a window that counts?
+        std::vector<double> levels;                 // of those windows, in dB against the mean, lowest first
+        double mean = 0.0;                          // their mean power
+        double anchorDb = anchorLowDb;              // the same in dB, as it is saved
+        double seconds = 0.0;
+        bool thin = true;
+    };
+
+    /** The running total of a band's cell powers: the power of cells a to b is total[b] - total[a]. */
+    void runningTotal (const std::vector<float>& up, const std::vector<float>& down, std::vector<double>& total)
+    {
+        const auto cells = std::min (up.size(), down.size());
+        total.resize (cells + 1);
+        total[0] = 0.0;
+
+        // A cell's two sums together are its mean power.
+        for (size_t k = 0; k < cells; ++k)
+            total[k + 1] = total[k] + static_cast<double> (up[k]) + static_cast<double> (down[k]);
+    }
+
+    Measured measure (const std::vector<float>& up, const std::vector<float>& down, double cellRate)
+    {
+        Measured m;
+        m.window = std::max (2, static_cast<int> (std::lround (windowSeconds * cellRate)));
+        m.hop = m.window / 2;
+
+        std::vector<double> total;
+        runningTotal (up, down, total);
+        const auto cells = static_cast<int> (total.size()) - 1;
+        m.counted.assign (static_cast<size_t> (cells), 0);
+
+        std::vector<int> starts;
+        std::vector<double> powers;
+
+        for (int start = 0; start + m.window <= cells; start += m.hop)
+        {
+            const auto power = (total[static_cast<size_t> (start + m.window)] - total[static_cast<size_t> (start)]) / m.window;
+
+            if (power >= absoluteGate)
+            {
+                starts.push_back (start);
+                powers.push_back (power);
+            }
+        }
+
+        if (powers.empty())
+            return m;
+
+        // Against the mean of what passed the first gate, and then the mean once more: of what
+        // passed both.
+        const auto gate = relativeGate * std::accumulate (powers.begin(), powers.end(), 0.0) / static_cast<double> (powers.size());
+        double sum = 0.0;
+
+        for (size_t i = 0; i < powers.size(); ++i)
+        {
+            if (powers[i] >= gate)
+            {
+                m.starts.push_back (starts[i]);
+                m.levels.push_back (powers[i]);
+                sum += powers[i];
+            }
+        }
+
+        if (m.starts.empty())
+            return m;
+
+        m.mean = sum / static_cast<double> (m.starts.size());
+        m.anchorDb = std::clamp (rounded (decibels (m.mean), perDb), anchorLowDb, anchorHighDb);
+
+        for (auto& level : m.levels)
+            level = decibels (level / m.mean);
+
+        std::sort (m.levels.begin(), m.levels.end());
+
+        for (const auto start : m.starts)
+            std::fill_n (m.counted.begin() + start, m.window, char { 1 });
+
+        m.seconds = static_cast<double> (m.starts.size()) * m.hop / cellRate;
+
+        // Enough to go on is as many windows as ten seconds of unbroken sound hold. (Not ten
+        // seconds as counted above: there every window stands for the half of itself that the
+        // next one does not cover, the last one too, so ten seconds of sound come to a little
+        // under ten and would be turned away.)
+        const auto hops = std::floor ((dynamicsMinimumSeconds * cellRate - m.window) / m.hop);
+        m.thin = m.starts.size() < static_cast<size_t> (std::max (0.0, hops)) + 1;
+        return m;
+    }
+
+    /** The level that a part `u` of the windows stays under: a straight line between neighbours. */
+    double quantile (const std::vector<double>& sorted, double u) noexcept
+    {
+        const auto position = std::clamp (u, 0.0, 1.0) * static_cast<double> (sorted.size() - 1);
+        const auto index = std::min (static_cast<size_t> (position), sorted.size() - 1);
+        const auto next = std::min (index + 1, sorted.size() - 1);
+        return sorted[index] + (position - static_cast<double> (index)) * (sorted[next] - sorted[index]);
+    }
+
+    /** The other way round: the part of the windows that stays at or under a level. What
+        quantile() gives for that part is the level again.
+    */
+    double partAtOrUnder (const std::vector<double>& sorted, double level) noexcept
+    {
+        if (level <= sorted.front())
+            return 0.0;
+
+        if (level >= sorted.back())
+            return 1.0;
+
+        // sorted[index] <= level < sorted[index + 1]
+        const auto index = static_cast<size_t> (std::upper_bound (sorted.begin(), sorted.end(), level) - sorted.begin()) - 1;
+        const auto along = (level - sorted[index]) / (sorted[index + 1] - sorted[index]);
+        return (static_cast<double> (index) + along) / static_cast<double> (sorted.size() - 1);
+    }
+
+    /** The same of a reference, from its table. */
+    double quantile (const ReferenceDynamics::Band& reference, double u) noexcept
+    {
+        constexpr int last = ReferenceDynamics::quantilePoints - 1;
+        const auto position = std::clamp (u, 0.0, 1.0) * last;
+        const auto index = std::min (static_cast<int> (position), last - 1);
+        const auto below = static_cast<double> (reference.quantile[static_cast<size_t> (index)]);
+        const auto above = static_cast<double> (reference.quantile[static_cast<size_t> (index + 1)]);
+        return below + (position - index) * (above - below);
+    }
+
+    /** How far a spread of levels is from the reference's, in dB: the root of the mean square
+        of the differences at every hundredth from the 5th to the 95th.
+    */
+    double distance (const std::vector<double>& sorted, const ReferenceDynamics::Band& reference) noexcept
+    {
+        double squares = 0.0;
+
+        for (int h = firstHundredth; h <= lastHundredth; ++h)
+        {
+            const auto u = h / 100.0;
+            const auto difference = quantile (sorted, u) - quantile (reference, u);
+            squares += difference * difference;
+        }
+
+        return std::sqrt (squares / (lastHundredth - firstHundredth + 1));
+    }
+
+    //==============================================================================
+    /** What the gain computer makes of a band, cell by cell: the same whatever curve is tried
+        on it afterwards, so it is listened to once.
+    */
+    struct Heard
+    {
+        std::vector<float> level, contrast;
+    };
+
+    void listenTo (const std::vector<float>& up, const std::vector<float>& down, double anchorDb,
+                   double cellRate, int band, Heard& heard)
+    {
+        const auto cells = std::min (up.size(), down.size());
+        heard.level.resize (cells);
+        heard.contrast.resize (cells);
+
+        BandDynamics dynamics;
+        dynamics.prepareForCells (cellRate, band);
+
+        for (size_t k = 0; k < cells; ++k)
+        {
+            dynamics.listen (up[k], down[k], static_cast<float> (anchorDb));
+            heard.level[k] = dynamics.getLevelDb();
+            heard.contrast[k] = dynamics.getContrastDb();
+        }
+    }
+
+    /** How sudden a band's moves are: how much the fast follower over the slow one varies (the
+        standard deviation of its natural logarithm), over the cells of the windows that count.
+    */
+    double contrastOf (const std::vector<float>& contrastDb, const std::vector<char>& counted) noexcept
+    {
+        double sum = 0.0, squares = 0.0;
+        size_t count = 0;
+
+        for (size_t k = 0; k < std::min (contrastDb.size(), counted.size()); ++k)
+        {
+            if (counted[k] != 0)
+            {
+                const auto c = static_cast<double> (contrastDb[k]);
+                sum += c;
+                squares += c * c;
+                ++count;
+            }
+        }
+
+        if (count == 0)
+            return 0.0;
+
+        const auto mean = sum / static_cast<double> (count);
+        return std::sqrt (std::max (0.0, squares / static_cast<double> (count) - mean * mean)) / decibelsPerNeper;
+    }
+
+    /** What a band's cells are once a program has been played on them. As BandDynamics says:
+        the gain from one cell is reached by a straight line across the next, so a cell is
+        played at the mean of the two gains before it, near enough.
+    */
+    void play (const std::vector<float>& up, const std::vector<float>& down, const Heard& heard,
+               const BandProgram& program, float amount, bool tree,
+               std::vector<float>& upOut, std::vector<float>& downOut)
+    {
+        const auto cells = heard.level.size();
+        upOut.resize (cells);
+        downOut.resize (cells);
+
+        float before = 1.0f, twoBefore = 1.0f;      // the gains from the last cell and the one before it
+
+        for (size_t k = 0; k < cells; ++k)
+        {
+            const auto gain = k < 2 ? 1.0f : 0.5f * (twoBefore + before);
+            upOut[k] = up[k] * gain * gain;
+            downOut[k] = down[k] * gain * gain;
+
+            twoBefore = before;
+            before = gainFromDb (BandDynamics::gainFor (heard.level[k], heard.contrast[k], program, amount, tree));
+        }
+    }
+
+    /** The powers of the windows that count in `of`, read off other sums of the same cells. */
+    void windowPowers (const std::vector<float>& up, const std::vector<float>& down, const Measured& of,
+                       std::vector<double>& total, std::vector<double>& powers)
+    {
+        runningTotal (up, down, total);
+        powers.resize (of.starts.size());
+
+        for (size_t i = 0; i < of.starts.size(); ++i)
+        {
+            const auto start = static_cast<size_t> (of.starts[i]);
+            powers[i] = (total[start + static_cast<size_t> (of.window)] - total[start]) / of.window;
+        }
+    }
+
+    double meanOf (const std::vector<double>& values) noexcept
+    {
+        return values.empty() ? 0.0 : std::accumulate (values.begin(), values.end(), 0.0) / static_cast<double> (values.size());
+    }
+
+    /** A curve smoothed along itself by a bell of that width in points; past its ends it is
+        taken to carry on level.
+    */
+    LevelCurve smoothedAlong (const LevelCurve& values, double sigma, int reach) noexcept
+    {
+        LevelCurve result {};
+
+        for (int i = 0; i < points; ++i)
+        {
+            double sum = 0.0, weights = 0.0;
+
+            for (int k = -reach; k <= reach; ++k)
+            {
+                const auto weight = std::exp (-0.5 * (k / sigma) * (k / sigma));
+                sum += weight * values[static_cast<size_t> (std::clamp (i + k, 0, lastPoint))];
+                weights += weight;
+            }
+
+            result[static_cast<size_t> (i)] = sum / weights;
+        }
+
+        return result;
+    }
+
+    std::array<float, points> savedCurve (const LevelCurve& curve) noexcept
+    {
+        std::array<float, points> saved {};
+
+        for (size_t i = 0; i < saved.size(); ++i)
+            saved[i] = static_cast<float> (rounded (curve[i], perDb));
+
+        return saved;
+    }
+
+    std::array<float, points> unrounded (const LevelCurve& curve) noexcept
+    {
+        std::array<float, points> values {};
+
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = static_cast<float> (curve[i]);
+
+        return values;
+    }
+
+    bool isLevel (const std::array<float, points>& curve) noexcept
+    {
+        return std::all_of (curve.begin(), curve.end(), [] (float value) { return ! (value < 0.0f || value > 0.0f); });
+    }
+
+    //==============================================================================
+    /** Solves one band that has enough to go on, on both sides. */
+    class BandSolver
+    {
+    public:
+        BandSolver (const std::vector<float>& upToUse, const std::vector<float>& downToUse, double cellsPerSecond, int bandToSolve,
+                    const Measured& measured, const ReferenceDynamics::Band& referenceToMatch, const std::function<bool()>& stop)
+            : up (upToUse), down (downToUse), cellRate (cellsPerSecond), band (bandToSolve),
+              mine (measured), reference (referenceToMatch), shouldStop (stop)
+        {
+            listenTo (up, down, mine.anchorDb, cellRate, band, heard);
+
+            // The running total of the level, for its mean over any window.
+            levelTotal.resize (heard.level.size() + 1);
+            levelTotal[0] = 0.0;
+
+            for (size_t k = 0; k < heard.level.size(); ++k)
+                levelTotal[k + 1] = levelTotal[k] + static_cast<double> (heard.level[k]);
+        }
+
+        /** False if it was told to stop. */
+        bool solve (BandSolution& solution)
+        {
+            auto& program = solution.program;
+            program = BandProgram {};
+            program.anchorDb = { static_cast<float> (mine.anchorDb), static_cast<float> (mine.anchorDb) };
+
+            const auto before = distance (mine.levels, reference);
+            auto after = before;
+
+            if (! solveCurve (program, before, after))
+                return false;
+
+            solution.distanceBefore = static_cast<float> (savedDistance (before));
+            solution.distanceAfter = static_cast<float> (savedDistance (after));
+
+            if (! solveExponent (program))
+                return false;
+
+            return solveMakeUp (program, up, down, heard, mine, false);
+        }
+
+        /** The tree's bands: their own anchor, and their own make-up for the curve and exponent
+            that were solved on the linear-phase bands. False if it was told to stop.
+        */
+        bool solveTree (BandProgram& program, const std::vector<float>& treeUp, const std::vector<float>& treeDown)
+        {
+            const auto tree = measure (treeUp, treeDown, cellRate);
+
+            if (tree.thin)
+            {
+                // Nothing to go by: the tree's bands are taken to be the other split's.
+                program.anchorDb[1] = program.anchorDb[0];
+                program.makeUp[1] = program.makeUp[0];
+                return true;
+            }
+
+            program.anchorDb[1] = static_cast<float> (tree.anchorDb);
+
+            Heard treeHeard;
+            listenTo (treeUp, treeDown, tree.anchorDb, cellRate, band, treeHeard);
+            return solveMakeUp (program, treeUp, treeDown, treeHeard, tree, true);
+        }
+
+    private:
+        /** What came out of the band with a program played on it, window by window. */
+        struct Outcome
+        {
+            std::vector<double> levels;             // of each window that counts, in dB against their mean
+            std::vector<double> sorted;
+            double mean = 0.0;
+            double distance = 0.0;
+        };
+
+        bool stopped()
+        {
+            return shouldStop != nullptr && shouldStop();
+        }
+
+        void playAndMeasure (const BandProgram& program, Outcome& outcome)
+        {
+            play (up, down, heard, program, 1.0f, false, upOut, downOut);
+            windowPowers (upOut, downOut, mine, total, outcome.levels);
+            outcome.mean = meanOf (outcome.levels);
+
+            for (auto& level : outcome.levels)
+                level = decibels (level / outcome.mean);
+
+            outcome.sorted = outcome.levels;
+            std::sort (outcome.sorted.begin(), outcome.sorted.end());
+            outcome.distance = distance (outcome.sorted, reference);
+        }
+
+        /** Stage 1 alone with this curve: how the band's levels are spread afterwards. */
+        void evaluate (const std::array<float, points>& curve, Outcome& outcome)
+        {
+            BandProgram program;
+            program.curve = curve;
+            playAndMeasure (program, outcome);
+        }
+
+        /** Where an outcome still misses the reference, as a curve of decibels against level:
+            each window should stand where the reference's window of the same rank stands. False
+            if there is too little to tell.
+        */
+        bool correction (const Outcome& outcome, LevelCurve& error)
+        {
+            const auto count = outcome.levels.size();
+            order.resize (count);
+            std::iota (order.begin(), order.end(), size_t { 0 });
+
+            // By level, and by place where two levels are the same: one order, on every machine.
+            std::sort (order.begin(), order.end(), [&outcome] (size_t a, size_t b)
+            {
+                return outcome.levels[a] < outcome.levels[b] || (! (outcome.levels[b] < outcome.levels[a]) && a < b);
+            });
+
+            std::array<double, points> sums {};
+            std::array<int, points> windows {};
+
+            for (size_t rank = 0; rank < count; ++rank)
+            {
+                const auto window = order[rank];
+                const auto wanted = quantile (reference, (static_cast<double> (rank) + 0.5) / static_cast<double> (count));
+
+                // The window belongs to the part of the curve its level was read from, on the whole.
+                const auto start = static_cast<size_t> (mine.starts[window]);
+                const auto level = (levelTotal[start + static_cast<size_t> (mine.window)] - levelTotal[start]) / mine.window;
+                const auto point = static_cast<size_t> (pointNearest (level));
+
+                sums[point] += wanted - outcome.levels[window];
+                ++windows[point];
+            }
+
+            int first = -1, last = -1, enough = 0;
+
+            for (int i = 0; i < points; ++i)
+            {
+                if (windows[static_cast<size_t> (i)] >= windowsForABin)
+                {
+                    first = first < 0 ? i : first;
+                    last = i;
+                    ++enough;
+                }
+            }
+
+            if (enough < binsForAStep)
+                return false;
+
+            // A straight line between the points that have enough windows, level beyond them.
+            LevelCurve raw {};
+            int previous = first;
+
+            for (int i = first; i <= last; ++i)
+            {
+                const auto index = static_cast<size_t> (i);
+
+                if (windows[index] < windowsForABin)
+                    continue;
+
+                raw[index] = sums[index] / windows[index];
+
+                for (int between = previous + 1; between < i; ++between)
+                {
+                    const auto along = static_cast<double> (between - previous) / (i - previous);
+                    raw[static_cast<size_t> (between)] = raw[static_cast<size_t> (previous)] + along * (raw[index] - raw[static_cast<size_t> (previous)]);
+                }
+
+                previous = i;
+            }
+
+            std::fill (raw.begin(), raw.begin() + first, raw[static_cast<size_t> (first)]);
+            std::fill (raw.begin() + last + 1, raw.end(), raw[static_cast<size_t> (last)]);
+
+            error = smoothedAlong (raw, 2.0, 6);
+            return true;
+        }
+
+        /** Stage 1. The curve read straight off the two spreads of levels would be right for a
+            gain that followed the level at once. The real one has an attack and a release, so
+            the curve is tried on it and corrected by what still misses, a damped step at a
+            time, for as long as that brings the outcome closer.
+        */
+        bool solveCurve (BandProgram& program, double before, double& after)
+        {
+            if (before < closeEnoughDb)
+                return true;                        // they move alike already: the curve stays level
+
+            // Where my levels are: the curve is only solved where there are enough of them.
+            const auto windows = static_cast<double> (mine.starts.size());
+            const auto referenceWindows = std::round (static_cast<double> (reference.seconds) * cellRate / mine.hop);
+            const auto fewer = std::max (1.0, std::min (windows, referenceWindows));
+            const auto edge = std::min (0.45, std::max (0.02, 20.0 / fewer));
+
+            LevelRange range;
+            range.lowDb = quantile (mine.levels, edge);
+            range.centreDb = quantile (mine.levels, 0.5);
+            range.highDb = quantile (mine.levels, 1.0 - edge);
+
+            // A level of mine that a part u of my windows stays under should come out as the
+            // level that the same part of the reference's stays under.
+            LevelCurve straight {};
+
+            for (int i = 0; i < points; ++i)
+                straight[static_cast<size_t> (i)] = quantile (reference, partAtOrUnder (mine.levels, levelAt (i))) - levelAt (i);
+
+            // How high the curve stands as a whole is settled at my middle level, which is to
+            // come out as the reference's middle level. The curve's own value at the point
+            // nearest to my middle level says that only when my levels are spread over many
+            // points. When they all but share one value (a held note) that point lies under all
+            // of them, or over all of them, and what the curve reads there is the reference's
+            // quietest level against it, or its loudest. So the whole curve is moved to where
+            // median meets median: its slopes, which are all that the rest is made from, stay.
+            const auto shift = quantile (reference, 0.5) - range.centreDb - straight[static_cast<size_t> (pointNearest (range.centreDb))];
+
+            for (auto& value : straight)
+                value += shift;
+
+            auto curve = shapedCurve (straight, range, true);
+            Outcome outcome, trial;
+
+            if (stopped())
+                return false;
+
+            evaluate (unrounded (curve), outcome);
+            auto step = firstStep;
+            int evaluations = 1, steps = 0;
+            auto done = false;
+
+            while (! done && evaluations < mostEvaluations && steps < mostSteps
+                   && outcome.distance > std::max (closeEnoughDb, wantedShare * before))
+            {
+                LevelCurve error {};
+
+                if (! correction (outcome, error))
+                    break;
+
+                auto accepted = false;
+
+                while (! accepted && ! done && evaluations < mostEvaluations)
+                {
+                    // Only what is added is smoothed: the curve that has already been accepted
+                    // is not smoothed again, or step by step it would be worn flat.
+                    auto moved = curve;
+
+                    for (size_t i = 0; i < moved.size(); ++i)
+                        moved[i] += step * error[i];
+
+                    const auto tried = shapedCurve (moved, range, false);
+
+                    if (stopped())
+                        return false;
+
+                    evaluate (unrounded (tried), trial);
+                    ++evaluations;
+
+                    if (trial.distance < outcome.distance)
+                    {
+                        const auto gain = (outcome.distance - trial.distance) / outcome.distance;
+                        curve = tried;
+                        std::swap (outcome, trial);
+                        ++steps;
+                        accepted = true;
+                        done = gain < leastGain || outcome.distance < closeEnoughDb;
+                    }
+                    else
+                    {
+                        step *= 0.5;
+                        done = step < smallestStep;
+                    }
+                }
+
+                if (! accepted)
+                    break;
+            }
+
+            // What is kept is the curve as it is saved, and the distance is measured with that.
+            const auto saved = savedCurve (curve);
+
+            if (isLevel (saved))
+                return true;
+
+            if (stopped())
+                return false;
+
+            evaluate (saved, outcome);
+
+            // Doing nothing is always one of the answers: the match is never further off than
+            // my mix was to begin with. And it is the answer unless the curve brings my levels
+            // closer by as much as a saved distance can tell: a curve that wins a thousandth of
+            // a decibel (as any curve can on a band with one level, by what it does to the first
+            // cell or two) has won nothing, and is not worth changing the sound for.
+            if (savedDistance (outcome.distance) < savedDistance (before))
+            {
+                program.curve = saved;
+                after = outcome.distance;
+            }
+
+            return true;
+        }
+
+        /** The contrast of what comes out with both stages played, stage 2 at this exponent. */
+        double contrastWith (BandProgram& program, double exponent)
+        {
+            program.exponent = static_cast<float> (exponent);
+            play (up, down, heard, program, 1.0f, false, upOut, downOut);
+            windowPowers (upOut, downOut, mine, total, powers);
+
+            // The output is listened to as my mix was: against its own level.
+            listenTo (upOut, downOut, decibels (meanOf (powers)), cellRate, band, heardOut);
+            return contrastOf (heardOut.contrast, mine.counted);
+        }
+
+        /** Stage 2. The reference's contrast over mine would be the exponent if stage 2 did
+            exactly what its exponent says; it does not quite (it works after stage 1, and it is
+            limited), so the exponent is found by trying.
+        */
+        bool solveExponent (BandProgram& program)
+        {
+            const auto lowest = static_cast<double> (Layout::exponentMin (band));
+            const auto highest = static_cast<double> (Layout::exponentMax (band));
+            const auto wanted = static_cast<double> (reference.contrast);
+
+            if (stopped())
+                return false;
+
+            const auto contrastNow = contrastWith (program, 1.0);
+            program.exponent = 1.0f;
+
+            if (! (contrastNow > 1.0e-6))
+                return true;                        // nothing moves at all: there is nothing to scale
+
+            // Within a tenth the contrasts are taken to be the same, and from there the exponent
+            // comes in by degrees: a small difference is as likely to be chance as character.
+            const auto ratio = wanted / contrastNow;
+            const auto weight = std::clamp ((std::abs (ratio - 1.0) - deadZone) / deadZoneRamp, 0.0, 1.0);
+            const auto first = std::clamp (ratio, lowest, highest);
+
+            if (! (weight > 0.0) || ! (first < 1.0 || first > 1.0))
+                return true;
+
+            if (stopped())
+                return false;
+
+            // More contrast in the reference never ends in an exponent under 1, nor less in one
+            // over it, however the tries fall out: the search keeps to its side of 1.
+            const auto leastTried = ratio > 1.0 ? 1.0 : lowest;
+            const auto mostTried = ratio > 1.0 ? highest : 1.0;
+
+            auto a0 = 1.0, f0 = contrastNow - wanted;
+            auto a1 = first, f1 = contrastWith (program, first) - wanted;
+            auto best = std::abs (f1) < std::abs (f0) ? a1 : a0;
+            auto bestMiss = std::min (std::abs (f0), std::abs (f1));
+            int evaluations = 2;
+
+            while (evaluations < mostExponentEvaluations && std::abs (f1) > exponentCloseEnough * wanted)
+            {
+                const auto slope = f1 - f0;
+
+                if (! (slope < 0.0 || slope > 0.0))
+                    break;
+
+                const auto next = std::clamp (a1 - f1 * (a1 - a0) / slope, leastTried, mostTried);
+
+                if (std::abs (next - a1) < smallestExponentStep)
+                    break;
+
+                if (stopped())
+                    return false;
+
+                a0 = a1;
+                f0 = f1;
+                a1 = next;
+                f1 = contrastWith (program, next) - wanted;
+                ++evaluations;
+
+                if (std::abs (f1) < bestMiss)
+                {
+                    bestMiss = std::abs (f1);
+                    best = a1;
+                }
+            }
+
+            program.exponent = static_cast<float> (std::clamp (rounded (1.0 + weight * (best - 1.0), perExponent), lowest, highest));
+            return true;
+        }
+
+        /** The make-up for every tenth of the Amount: what brings the band's mean power back to
+            what it was, with the curve and the exponent scaled as that Amount scales them.
+        */
+        bool solveMakeUp (BandProgram& program, const std::vector<float>& bandUp, const std::vector<float>& bandDown,
+                          const Heard& bandHeard, const Measured& measured, bool tree)
+        {
+            auto& table = program.makeUp[tree ? size_t { 1 } : size_t { 0 }];
+            table.fill (0.0f);
+
+            // At unity nothing changes the band, at any Amount.
+            if (isLevel (program.curve) && ! (program.exponent < 1.0f || program.exponent > 1.0f))
+                return true;
+
+            for (int j = 1; j < Layout::amountPoints; ++j)
+            {
+                const auto amount = static_cast<float> (j) / static_cast<float> (Layout::amountPoints - 1);
+                auto& makeUp = table[static_cast<size_t> (j)];
+
+                // Played with the make-up as far as it is known (none, the first time), and what
+                // the band's power still lacks is added to it. Once would do if the two stages
+                // and the make-up simply added up. They do not where the gain as a whole stands
+                // on one of its limits: a make-up measured without itself in place is measured
+                // on a limit that is somewhere else once it is there, and the band's power would
+                // be out by what those cells hold. So it is played again with the make-up it
+                // got, until there is nothing left that the table can say.
+                for (int tries = 0; tries < mostMakeUpTries; ++tries)
+                {
+                    if (stopped())
+                        return false;
+
+                    play (bandUp, bandDown, bandHeard, program, amount, tree, upOut, downOut);
+                    windowPowers (upOut, downOut, measured, total, powers);
+
+                    const auto lacking = decibels (measured.mean) - decibels (meanOf (powers));
+                    const auto next = static_cast<float> (rounded (std::clamp (static_cast<double> (makeUp) + lacking, -makeUpLimitDb, makeUpLimitDb), perDb));
+                    const auto settled = std::abs (next - makeUp) < 0.5f / static_cast<float> (perDb);
+                    makeUp = next;
+
+                    if (settled)
+                        break;
+                }
+            }
+
+            return true;
+        }
+
+        const std::vector<float>& up;
+        const std::vector<float>& down;
+        const double cellRate;
+        const int band;
+        const Measured& mine;
+        const ReferenceDynamics::Band& reference;
+        const std::function<bool()>& shouldStop;
+
+        Heard heard, heardOut;
+        std::vector<double> levelTotal;
+
+        // Kept between evaluations, so that each one does not allocate afresh.
+        std::vector<float> upOut, downOut;
+        std::vector<double> total, powers;
+        std::vector<size_t> order;
+    };
+}
+
+//==============================================================================
+void SeriesWriter::prepare (double sampleRate, double seconds, Split split)
+{
+    kind = split;
+    series.cellRate = Layout::cellRate (sampleRate);
+
+    // Room for what is expected (an hour at the most: beyond that the vectors grow by themselves).
+    const auto cells = static_cast<size_t> (std::clamp (seconds, 0.0, 3600.0) * series.cellRate) + 2;
+
+    for (size_t b = 0; b < meters.size(); ++b)
+    {
+        meters[b].prepare (Layout::cellSamples (sampleRate));
+
+        series.up[b].clear();
+        series.down[b].clear();
+        series.up[b].reserve (cells);
+        series.down[b].reserve (cells);
+
+        for (auto& channel : bands[b])
+            channel.assign (static_cast<size_t> (chunk), 0.0f);
+    }
+
+    if (kind == Split::fir)
+    {
+        fir.prepare (sampleRate);
+        heldBack = BandLayout::latency (sampleRate);
+    }
+    else
+    {
+        tree.prepare (sampleRate);
+        heldBack = 0;
+    }
+
+    toDiscard = heldBack;
+    prepared = true;
+    finished = false;
+}
+
+void SeriesWriter::push (const float* left, const float* right, int numSamples)
+{
+    if (prepared && ! finished)
+        take (left, right, numSamples);
+}
+
+void SeriesWriter::finish()
+{
+    if (! prepared || finished)
+        return;
+
+    // Silence pushes out what the linear-phase split still holds of the audio.
+    const std::vector<float> silence (static_cast<size_t> (std::min (chunk, heldBack)), 0.0f);
+
+    for (int remaining = heldBack; remaining > 0;)
+    {
+        const auto count = std::min (chunk, remaining);
+        take (silence.data(), silence.data(), count);
+        remaining -= count;
+    }
+
+    finished = true;
+}
+
+void SeriesWriter::take (const float* left, const float* right, int numSamples)
+{
+    BandBlock block {};
+
+    for (size_t b = 0; b < bands.size(); ++b)
+        block[b] = { bands[b][0].data(), bands[b][1].data() };
+
+    for (int done = 0; done < numSamples;)
+    {
+        const auto count = std::min (chunk, numSamples - done);
+
+        if (kind == Split::fir)
+            fir.process (left + done, right + done, count, nullptr, nullptr, block);
+        else
+            tree.process (left + done, right + done, count, block);
+
+        // The linear-phase split is late: what it gives first is from before the audio began.
+        const auto skip = std::min (count, toDiscard);
+        toDiscard -= skip;
+
+        for (size_t b = 0; b < bands.size(); ++b)
+        {
+            const auto* l = bands[b][0].data();
+            const auto* r = bands[b][1].data();
+            auto& meter = meters[b];
+
+            for (int i = skip; i < count; ++i)
+            {
+                if (meter.add (l[i] * l[i] + r[i] * r[i]))
+                {
+                    series.up[b].push_back (meter.up);
+                    series.down[b].push_back (meter.down);
+                }
+            }
+        }
+
+        done += count;
+    }
+}
+
+//==============================================================================
+ReferenceDynamics measureReference (const LevelSeries& firSeries)
+{
+    ReferenceDynamics result;
+    result.valid = true;
+
+    for (int b = 0; b < numBands; ++b)
+    {
+        const auto index = static_cast<size_t> (b);
+        const auto& up = firSeries.up[index];
+        const auto& down = firSeries.down[index];
+        const auto measured = measure (up, down, firSeries.cellRate);
+        auto& band = result.bands[index];
+
+        if (measured.levels.empty())
+            continue;                               // nothing sounded in this band: it stays thin, with nothing in it
+
+        for (int j = 0; j < ReferenceDynamics::quantilePoints; ++j)
+        {
+            const auto level = quantile (measured.levels, j / static_cast<double> (ReferenceDynamics::quantilePoints - 1));
+            band.quantile[static_cast<size_t> (j)] = static_cast<float> (std::clamp (rounded (level, perDb), quantileLowDb, quantileHighDb));
+        }
+
+        Heard heard;
+        listenTo (up, down, measured.anchorDb, firSeries.cellRate, b, heard);
+
+        band.contrast = static_cast<float> (std::min (rounded (contrastOf (heard.contrast, measured.counted), perExponent), contrastLimit));
+        band.seconds = static_cast<float> (std::min (rounded (measured.seconds, 10.0), secondsLimit));
+        band.thin = measured.thin;
+    }
+
+    return result;
+}
+
+DynamicsSolution solveDynamics (const LevelSeries& mineFir, const LevelSeries& mineTree,
+                                const ReferenceDynamics& reference,
+                                const std::function<bool()>& shouldStop)
+{
+    DynamicsSolution solution;
+    int thin = 0, thinOnMySide = 0;
+
+    for (int b = 0; b < numBands; ++b)
+    {
+        const auto index = static_cast<size_t> (b);
+        const auto& referenceBand = reference.bands[index];
+        const auto referenceThin = ! reference.valid || referenceBand.thin;
+        const auto mine = measure (mineFir.up[index], mineFir.down[index], mineFir.cellRate);
+
+        auto& band = solution.bands[index];
+        band.program.anchorDb = { static_cast<float> (mine.anchorDb), static_cast<float> (mine.anchorDb) };
+        band.seconds = static_cast<float> (std::min (mine.seconds, reference.valid ? static_cast<double> (referenceBand.seconds) : 0.0));
+
+        // Too little on either side to say how the band moves: it is left exactly as it is.
+        if (mine.thin || referenceThin)
+        {
+            ++thin;
+            thinOnMySide += mine.thin ? 1 : 0;
+            continue;
+        }
+
+        BandSolver solver (mineFir.up[index], mineFir.down[index], mineFir.cellRate, b, mine, referenceBand, shouldStop);
+
+        if (! solver.solve (band) || ! solver.solveTree (band.program, mineTree.up[index], mineTree.down[index]))
+            return {};
+
+        band.thin = false;
+    }
+
+    solution.valid = thin < numBands;
+    solution.mineThin = thin > 0 && thinOnMySide == thin;
+    return solution;
+}
+
+//==============================================================================
+LevelCurve shapedCurve (const LevelCurve& curve, const LevelRange& range, bool smoothSlope)
+{
+    const auto centre = pointNearest (range.centreDb);
+    const auto low = std::min (pointNearest (range.lowDb), centre);
+    const auto high = std::max (pointNearest (range.highDb), centre);
+    const auto at = [&curve] (int point) { return curve[static_cast<size_t> (point)]; };
+
+    // The slope at each point: decibels out for each decibel in, read across its two neighbours.
+    LevelCurve slope {};
+
+    for (int i = 1; i < lastPoint; ++i)
+        slope[static_cast<size_t> (i)] = 1.0 + (at (i + 1) - at (i - 1)) / (2.0 * stepDb);
+
+    slope.front() = 1.0 + (at (1) - at (0)) / stepDb;
+    slope.back() = 1.0 + (at (lastPoint) - at (lastPoint - 1)) / stepDb;
+
+    if (smoothSlope)
+        slope = smoothedAlong (slope, 3.0, 9);
+
+    for (auto& s : slope)
+        s = std::clamp (s, static_cast<double> (Layout::slopeMin), static_cast<double> (Layout::slopeMax));
+
+    // Put together again from the slopes, outwards from the centre, as far as my levels go.
+    LevelCurve shaped {};
+    const auto rise = [&slope] (int a, int b)
+    {
+        return (0.5 * (slope[static_cast<size_t> (a)] + slope[static_cast<size_t> (b)]) - 1.0) * stepDb;
+    };
+
+    // It starts from the curve's own value at the centre, or the nearest to it that a curve may
+    // hold. (A reference that moves far more than mine asks for more than the deepest cut even
+    // at my middle level. Started from there, all of the curve would lie under the limit and
+    // come out level at it, a curve that does nothing; started from the limit, the levels above
+    // the middle still get their slope.)
+    shaped[static_cast<size_t> (centre)] = std::clamp (at (centre), static_cast<double> (Layout::curveMinDb), static_cast<double> (Layout::curveMaxDb));
+
+    for (int i = centre; i < high; ++i)
+        shaped[static_cast<size_t> (i + 1)] = shaped[static_cast<size_t> (i)] + rise (i, i + 1);
+
+    for (int i = centre; i > low; --i)
+        shaped[static_cast<size_t> (i - 1)] = shaped[static_cast<size_t> (i)] - rise (i, i - 1);
+
+    // Above my loudest levels: level.
+    std::fill (shaped.begin() + high + 1, shaped.end(), shaped[static_cast<size_t> (high)]);
+
+    // Under my quietest: level if it is a cut. A boost is taken away again further down, in a
+    // straight line that is never steeper than half a decibel for each decibel.
+    const auto atLow = shaped[static_cast<size_t> (low)];
+    const auto fadeDb = std::max (12.0, 2.0 * atLow);
+
+    for (int i = 0; i < low; ++i)
+        shaped[static_cast<size_t> (i)] = atLow > 0.0 ? atLow * std::max (0.0, 1.0 - (low - i) * stepDb / fadeDb) : atLow;
+
+    for (int i = 0; i < points; ++i)
+    {
+        auto& value = shaped[static_cast<size_t> (i)];
+        value = std::clamp (value, static_cast<double> (Layout::curveMinDb), static_cast<double> (Layout::curveMaxDb));
+
+        // The floor line: nothing 40 dB under the band is lifted, and little just above that.
+        value = std::min (value, 0.5 * stepDb * i);
+    }
+
+    return shaped;
+}
+
+} // namespace proref::dsp
