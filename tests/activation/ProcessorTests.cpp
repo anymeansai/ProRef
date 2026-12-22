@@ -4,9 +4,12 @@
 #include "Support.h"
 
 #include "PluginProcessor.h"
+#include "dsp/BandDynamics.h"
 #include "ui/Editor.h"
 
+#include <cstddef>
 #include <cstring>
+#include <memory>
 
 using namespace activationtest;
 
@@ -155,6 +158,49 @@ PROREF_TEST (activationUnlocksAndDeactivationLocksAgain)
 
     const auto after = noise (2, 9600, 8);
     CHECK (identical (run (p, after, { 480 }), after));
+}
+
+PROREF_TEST (lockedProcessorIsItsInputWhateverTheBandsAreGiven)
+{
+    // The bands after the EQ are given a program, as a session saved on an activated computer
+    // gives them one. Locked, the plug-in is its input all the same, bit for bit and as late
+    // as it always is. Activated, the program plays.
+    LockedProcessor locked;
+    auto& p = locked.processor;
+    CHECK (p.isLocked());
+    CHECK (p.getLatencySamples() == 6142);
+
+    // Every band 6 dB up at an Amount of 100 %, and in proportion below.
+    proref::dsp::DynamicsProgram program;
+    program.valid = true;
+
+    for (auto& band : program.bands)
+        for (auto& table : band.makeUp)
+            for (size_t k = 0; k < table.size(); ++k)
+                table[k] = 0.6f * static_cast<float> (k);
+
+    p.getBands().giveDynamics (std::make_unique<proref::dsp::DynamicsProgram> (program));
+
+    const auto before = noise (2, 24000, 4);
+    CHECK (identical (run (p, before, { 480 }), before));
+    CHECK (identical (run (p, before, { 1, 511, 64 }), before));
+    CHECK (identical (run (p, before, { 256 }, true), before));
+
+    for (const auto gain : p.getBands().getGainsDb())
+        CHECK_NEAR (gain, 0.0, 0.0);
+
+    locked.activate();
+    CHECK (! p.isLocked());
+
+    // The Amount the control will open with is 40 %: 2.4 dB up, once the split has warmed and
+    // the gains have faded in.
+    const auto after = noise (2, 48000, 5);
+    const auto output = run (p, after, { 480 });
+    CHECK (! identical (output, after));
+    CHECK_NEAR (juce::Decibels::gainToDecibels (output.getRMSLevel (0, 24000, 24000) / after.getRMSLevel (0, 24000, 24000)), 2.4, 0.02);
+
+    for (const auto gain : p.getBands().getGainsDb())
+        CHECK_NEAR (gain, 2.4, 1.0e-3);
 }
 
 PROREF_TEST (processorWithoutActivationIsNeverLocked)

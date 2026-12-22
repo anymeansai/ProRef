@@ -38,6 +38,9 @@ namespace range
     /** The Amount of the EQ match: never 100 % until it is turned there. */
     inline constexpr float toneAmountDefault = 50.0f;
 
+    /** The Amount of the dynamics match, in percent. */
+    inline constexpr float dynamicsAmountDefault = 40.0f;
+
     /** The action region's ends, in Hz, and the closest they come to each other, in octaves. */
     inline constexpr float regionMin = 20.0f, regionMax = 20000.0f;
     inline constexpr float regionMinOctaves = 1.0f / 3.0f;

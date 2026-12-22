@@ -256,7 +256,7 @@ PROREF_TEST (amountDefaultsToHalfAndNothingHappensBeforeAMatch)
     // No match yet: whatever the controls say, my mix comes out as it went in, late by the latency.
     const auto input = toBuffer (session.mine);
     const auto latency = p.getLatencySamples();
-    CHECK (latency == 4095);
+    CHECK (latency == 6142);
 
     setParameter (p, params::id::toneAmount, 100.0f);
     setParameter (p, params::id::toneSmooth, 0.0f);
@@ -410,7 +410,7 @@ PROREF_TEST (latencyIsTheLatencyModesAlone)
         Session session (sampleRate);
         auto& p = session.processor;
         const auto scale = sampleRate > 100000.0 ? 4 : (sampleRate > 50000.0 ? 2 : 1);
-        const auto mastering = 4096 * scale - 1;
+        const auto mastering = 6144 * scale - 2;      // the EQ's 4096 * scale - 1 and the band split's 2048 * scale - 1
         CHECK (p.getLatencySamples() == mastering);
 
         // Nothing but the mode moves it: not a match, the Amount, the power button or the bypass.
@@ -626,9 +626,11 @@ PROREF_TEST (aBounceUsesTheControlsAsTheyAre)
 
     p.setNonRealtime (false);
 
-    // Up to the block of the change: my mix. From its first samples on: no longer.
+    // Up to the block of the change: my mix. From its first samples on: no longer. (What the
+    // EQ puts out in that block leaves the plug-in 2047 samples later: the band split after
+    // the EQ passes everything on that much later.)
     const auto untouched = delayed (input, p.getLatencySamples());
-    const auto changeAt = 512 * 40;
+    const auto changeAt = 512 * 40 + 2047;
     juce::AudioBuffer<float> head (buffer.getArrayOfWritePointers(), 2, 0, changeAt), untouchedHead (2, changeAt);
     untouchedHead.copyFrom (0, 0, untouched, 0, 0, changeAt);
     untouchedHead.copyFrom (1, 0, untouched, 1, 0, changeAt);
@@ -664,8 +666,9 @@ PROREF_TEST (eqRecoversFromSamplesThatAreNotNumbers)
         for (int i = 0; i < output.getNumSamples(); ++i)
             CHECK (std::isfinite (output.getSample (c, i)));
 
-    // (The FIR is 8192 samples long, and its blocks hold a sample for up to 2048 more.)
-    CHECK (identicalFrom (output, clean, 5002 + 8192 + 2048));
+    // (The FIR is 8192 samples long, and its blocks hold a sample for up to 2048 more; the band
+    // split after it passes what it is given 2047 samples later.)
+    CHECK (identicalFrom (output, clean, 5002 + 8192 + 2048 + 2047));
 }
 
 PROREF_TEST (lockedPlugInIsAsLateAsAnUnlockedOne)

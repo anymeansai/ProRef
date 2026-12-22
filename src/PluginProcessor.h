@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/Analysis.h"
+#include "engine/BandEngine.h"
 #include "engine/Monitor.h"
 #include "engine/ToneMatch.h"
 #include "licensing/Activation.h"
@@ -107,6 +108,9 @@ public:
     /** The EQ match. */
     engine::ToneMatch& getTone() noexcept { return tone; }
 
+    /** The four bands after the EQ, and what is done to each. */
+    engine::BandEngine& getBands() noexcept { return bands; }
+
     enum class MatchOutcome
     {
         matched,
@@ -133,6 +137,7 @@ public:
 private:
     void render (juce::AudioBuffer<float>&, bool forceBypass) noexcept;
     engine::ToneSettings readToneSettings() const noexcept;
+    engine::BandControls readBandControls() const noexcept;
     void handleAsyncUpdate() override;
 
     const std::shared_ptr<licensing::Activation> activation;   // before the state: there for as long as anything else
@@ -157,6 +162,7 @@ private:
     engine::Analysis analysis;
     engine::Monitor monitor;
     engine::ToneMatch tone;
+    engine::BandEngine bands;                           // after the EQ in the chain
     double preparedRate = 0.0;
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time

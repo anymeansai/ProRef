@@ -120,6 +120,12 @@ public:
     /** The input, as late as the module is, and nothing else: for a plug-in that is locked. */
     void processLocked (float* left, float* right, int numSamples) noexcept;
 
+    /** True when the FIR that plays, or the one being faded to, is Low latency's. What comes
+        after the EQ in the chain follows this, and not the parameter: it changes with the
+        audio, on the sample where the EQ itself starts to change.
+    */
+    bool runsLowLatency() const noexcept;
+
     /** The audio stops and starts again somewhere else. */
     void reset() noexcept;
 

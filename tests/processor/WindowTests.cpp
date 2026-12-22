@@ -594,8 +594,8 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
 
         // Mastering as a session opens: the plug-in is as late as the window says.
         CHECK (latency->getSelected() == 0);
-        CHECK (w.processor.getLatencySamples() == 4095);
-        CHECK (w.panel()->getLatencyReadout() == "85 ms");
+        CHECK (w.processor.getLatencySamples() == 6142);
+        CHECK (w.panel()->getLatencyReadout() == "128 ms");
 
         // The host is told once the new filter is made, on another thread: within moments, not at once.
         const auto latencyBecomes = [&w] (int samples)
@@ -616,8 +616,8 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
         w.set (params::id::latencyMode, 0.0f);
         w.panel()->refreshNow();
         CHECK (latency->getSelected() == 0);
-        CHECK (latencyBecomes (4095));
-        CHECK (w.panel()->getLatencyReadout() == "85 ms");
+        CHECK (latencyBecomes (6142));
+        CHECK (w.panel()->getLatencyReadout() == "128 ms");
     }
 }
 

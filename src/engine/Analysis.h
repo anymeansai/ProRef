@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioTap.h"
+#include "CaptureBuffer.h"
 #include "dsp/Loudness.h"
 #include "dsp/Spectrum.h"
 
@@ -67,8 +68,9 @@ private:
     The audio thread only pushes samples into three queues: my signal as it arrives (the input),
     my signal as it leaves (mine, what A sounds like), and the reference as it plays. This thread
     drains them, runs the loudness meters and the spectra, and publishes what the window draws,
-    what the level match needs and what a match is made from. It measures nothing the audio
-    thread waits for.
+    what the level match needs and what a match is made from: the input's long-term spectrum for
+    the EQ, and the input itself, the last minute of it, for the dynamics. It measures nothing
+    the audio thread waits for.
 */
 class Analysis final : private juce::Thread
 {
@@ -105,6 +107,11 @@ public:
     /** My input as a match would take it now. Not from the audio thread. */
     Capture getCapture() const;
 
+    /** The same minute of my input as audio, which is what the dynamics half of a match is made
+        from. It has its own lock: any thread but the audio thread may freeze and read it.
+    */
+    CaptureBuffer& getRawCapture() noexcept { return raw; }
+
     /** How much audio the queues have had to drop. */
     int getDroppedSamples() const noexcept { return inputTap.getDropped() + mineTap.getDropped() + referenceTap.getDropped(); }
 
@@ -128,6 +135,8 @@ private:
     dsp::LiveTrace mineTrace, referenceTrace;
     dsp::LongTermFramer inputFramer, mineFramer;
     SpectrumHistory inputHistory, mineHistory;
+    CaptureBuffer raw;                          // the input as audio; written with stateLock held, read under its own
+    int inputDropped = 0;                       // what the input queue had dropped when it was last looked at
     std::vector<float> scratchLeft, scratchRight;
     juce::uint32 lastReferenceAudio = 0, lastDrain = 0;
     bool referencePlaying = false;

@@ -110,6 +110,8 @@ void Analysis::prepare (double newSampleRate)
         const auto framesPerSecond = static_cast<int> (std::lround (newSampleRate / mineFramer.hopLength()));
         inputHistory.prepare (captureSeconds, framesPerSecond);
         mineHistory.prepare (longTermSeconds, framesPerSecond);
+        raw.prepare (newSampleRate);
+        inputDropped = 0;
         referencePlaying = false;
         lastDrain = juce::Time::getMillisecondCounter();
     }
@@ -166,7 +168,7 @@ void Analysis::drain()
     auto mineArrived = false;
 
     // The input: its long-term spectrum is the capture a match is made from, gathered whether
-    // or not anyone is looking.
+    // or not anyone is looking, and beside it the input itself, for the dynamics.
     for (;;)
     {
         const auto count = inputTap.pop (scratchLeft.data(), scratchRight.data(), chunk);
@@ -174,11 +176,21 @@ void Analysis::drain()
         if (count == 0)
             break;
 
+        raw.write (scratchLeft.data(), scratchRight.data(), count);
+
         inputFramer.process (scratchLeft.data(), scratchRight.data(), count, [this] (const dsp::GridSpectrum& frame, bool silent)
         {
             if (! silent)
                 inputHistory.add (frame);
         });
+    }
+
+    // If the queue was full at some point (this thread was kept waiting for more than a second),
+    // samples are missing between what has just been written and what comes next.
+    if (const auto dropped = inputTap.getDropped(); dropped != inputDropped)
+    {
+        inputDropped = dropped;
+        raw.splice();
     }
 
     for (;;)

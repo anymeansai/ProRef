@@ -186,10 +186,11 @@ PROREF_TEST (shellIsExactlyAsLateAsItSays)
             mode->setValueNotifyingHost (lowLatency ? 1.0f : 0.0f);
             prepare (p, sampleRate, 512);
 
-            // Mastering: the linear-phase EQ's 4095 samples at 44.1 and 48 kHz, twice and four
-            // times that (and one) at the higher rates. Low latency: none.
+            // Mastering: the linear-phase EQ's 4095 samples and the linear-phase band split's
+            // 2047 at 44.1 and 48 kHz, twice and four times that (and one each) at the higher
+            // rates. Low latency: none.
             const auto scale = sampleRate > 100000.0 ? 4 : (sampleRate > 50000.0 ? 2 : 1);
-            const auto latency = lowLatency ? 0 : 4096 * scale - 1;
+            const auto latency = lowLatency ? 0 : 6144 * scale - 2;
             CHECK (p.getLatencySamples() == latency);
 
             // An impulse comes out exactly that much later, and nothing else comes out.

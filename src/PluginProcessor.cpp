@@ -95,10 +95,24 @@ engine::ToneSettings Processor::readToneSettings() const noexcept
     return settings;
 }
 
+engine::BandControls Processor::readBandControls() const noexcept
+{
+    // Nothing gives the bands a program yet, and there is no control for them yet: until both
+    // exist, the dynamics stand as their controls will when they first appear.
+    engine::BandControls controls;
+    controls.dynamicsAmount = params::range::dynamicsAmountDefault * 0.01f;
+    controls.dynamicsOn = true;
+    return controls;
+}
+
 void Processor::updateLatency()
 {
-    if (preparedRate > 0.0)
-        setLatencySamples (engine::ToneMatch::latencyFor (preparedRate, readToneSettings().lowLatency));
+    if (preparedRate <= 0.0)
+        return;
+
+    // The EQ and the band split after it, each as late as the latency mode makes it.
+    const auto lowLatency = readToneSettings().lowLatency;
+    setLatencySamples (engine::ToneMatch::latencyFor (preparedRate, lowLatency) + engine::BandEngine::latencyFor (preparedRate, lowLatency));
 }
 
 void Processor::handleAsyncUpdate()
@@ -156,6 +170,7 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     monitor.prepare (sampleRate);
     analysis.prepare (sampleRate);
     tone.prepare (sampleRate, samplesPerBlock);
+    bands.prepare (sampleRate, samplesPerBlock);
     references.setSessionRate (sampleRate);     // reads the active reference again if the rate is new
 }
 
@@ -164,6 +179,7 @@ void Processor::releaseResources() {}
 void Processor::reset()
 {
     tone.reset();
+    bands.reset();
 }
 
 void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noexcept
@@ -187,6 +203,7 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
     if (isLocked())
     {
         tone.processLocked (left, right, numSamples);
+        bands.processLocked (left, right, numSamples, tone.runsLowLatency());
         return;
     }
 
@@ -199,8 +216,11 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
     if (isNonRealtime())
         tone.update();
 
-    // The chain. Bypassed, it puts out my signal as it came, equally late.
+    // The chain. Bypassed, it puts out my signal as it came, equally late. The bands follow
+    // the latency mode the EQ is really in, which changes on a sample of its own choosing and
+    // not when the parameter does.
     tone.process (left, right, numSamples, bypassed);
+    bands.process (left, right, numSamples, tone.runsLowLatency(), bypassed, readBandControls());
 
     // A, my signal as it leaves, is measured whichever side is heard.
     analysis.pushMine (left, right, numSamples);

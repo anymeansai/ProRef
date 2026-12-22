@@ -12,7 +12,7 @@ Milestone 2 of 8: referencing and the EQ match.
 - instant A/B at matched loudness, click-free, with a trim on top;
 - loudness (short-term, integrated, range), true peak and peak-to-loudness ratio for both sides;
 - an analyzer with your mix and the reference over each other, and the gap between them shaded;
-- **MATCH**: an EQ made from the last minute of your mix and the reference's region, scaled by one Tone knob (50 % as a session opens), with its curve on the analyzer, a Smooth control, and a handle at each end of the range it works in. Linear phase in Mastering mode (85 ms of latency at 48 kHz, reported to the host), minimum phase with no latency in Low latency mode.
+- **MATCH**: an EQ made from the last minute of your mix and the reference's region, scaled by one Tone knob (50 % as a session opens), with its curve on the analyzer, a Smooth control, and a handle at each end of the range it works in. Linear phase in Mastering mode (128 ms of latency at 48 kHz, reported to the host), minimum phase with no latency in Low latency mode.
 
 With the Tone knob at nothing, or the EQ switched off, your mix passes through bit for bit (as late as the latency mode says). It saves all of that with the session, the match included, checks a licence key against the AnyMeans store, and checks for updates. The other modules of the processing chain are not in the build yet: each arrives in its own milestone, finished, or not at all.
 

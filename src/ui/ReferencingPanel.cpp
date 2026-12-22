@@ -117,7 +117,7 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
       matchEqKey (skinToUse, "MATCH"),
       matchClearKey (skinToUse, "CLEAR MATCH"),
       latencySelector (skinToUse, "Latency mode", upperCase (params::latencyChoices()),
-                       { "Linear phase: the EQ changes the tone and nothing else. The plug-in is 85 ms late, which the host makes up for.",
+                       { "Linear phase: the EQ changes the tone and nothing else. The plug-in is 128 ms late, which the host makes up for.",
                          "Minimum phase: no delay at all, for tracking and mixing. The EQ shifts phase as an analogue EQ would." })
 {
     setTitle ("ProRef");
@@ -628,7 +628,7 @@ void ReferencingPanel::refreshTone()
     {
         const auto lowLatency = juce::roundToInt (processor.getState().getRawParameterValue (params::id::latencyMode)->load()) == 1;
         const auto rate = processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 48000.0;
-        const auto ms = 1000.0 * engine::ToneMatch::latencyFor (rate, lowLatency) / rate;
+        const auto ms = 1000.0 * (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency)) / rate;
         const auto text = juce::String (juce::roundToInt (ms)) + " ms";
 
         if (text != latencyText)

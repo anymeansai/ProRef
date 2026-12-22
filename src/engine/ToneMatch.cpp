@@ -284,6 +284,12 @@ void ToneMatch::processLocked (float* left, float* right, int numSamples) noexce
     handBackRetired();
 }
 
+bool ToneMatch::runsLowLatency() const noexcept
+{
+    // (Without a FIR nothing has been prepared, and the mode is the one a plug-in starts in.)
+    return (convolver.getKernel() != nullptr || convolver.isFading()) && convolver.getNewestLatency() == 0;
+}
+
 void ToneMatch::reset() noexcept
 {
     convolver.reset();

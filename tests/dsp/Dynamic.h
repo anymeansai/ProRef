@@ -797,6 +797,87 @@ inline signals::Stereo knownCompressor (const signals::Stereo& signal, double ra
 }
 
 //==============================================================================
+/** A program played on a signal the way the plug-in's engine is to play it: the split, a
+    gain for each cell from the cell before, reached by a straight line across the cell, and
+    the bands added up. In step with the input (the split's latency is taken off). It shares the
+    split and the gain computer with the engine, and nothing else: the engine is tested against it.
+*/
+inline signals::Stereo played (const signals::Stereo& input, const proref::dsp::DynamicsProgram& program, float amount, bool tree,
+                               double rate = 48000.0)
+{
+    constexpr int chunk = 4096;
+    const auto cell = proref::dsp::DynamicsLayout::cellSamples (rate);
+    const auto latency = tree ? 0 : proref::dsp::BandLayout::latency (rate);
+    const auto length = input.size() + latency;
+
+    auto padded = input;
+    padded.left.resize (static_cast<size_t> (length), 0.0f);
+    padded.right.resize (static_cast<size_t> (length), 0.0f);
+
+    signals::Stereo output;
+    output.left.assign (static_cast<size_t> (length), 0.0f);
+    output.right = output.left;
+
+    proref::dsp::FirBandSplit fir;
+    proref::dsp::TreeBandSplit treeSplit;
+    fir.prepare (rate);
+    treeSplit.prepare (rate);
+
+    std::array<std::array<std::vector<float>, 2>, numBands> buffers;
+    proref::dsp::BandBlock block {};
+    std::array<proref::dsp::CellMeter, numBands> meters;
+    std::array<proref::dsp::BandDynamics, numBands> dynamics;
+    std::array<float, numBands> from {}, goal {};
+    std::array<int, numBands> position {};
+
+    for (size_t b = 0; b < buffers.size(); ++b)
+    {
+        for (auto& channel : buffers[b])
+            channel.assign (static_cast<size_t> (chunk), 0.0f);
+
+        block[b] = { buffers[b][0].data(), buffers[b][1].data() };
+        meters[b].prepare (cell);
+        dynamics[b].prepare (rate, static_cast<int> (b));
+        from[b] = goal[b] = 1.0f;
+    }
+
+    for (int start = 0; start < length; start += chunk)
+    {
+        const auto count = std::min (chunk, length - start);
+
+        if (tree)
+            treeSplit.process (padded.left.data() + start, padded.right.data() + start, count, block);
+        else
+            fir.process (padded.left.data() + start, padded.right.data() + start, count, nullptr, nullptr, block);
+
+        for (size_t b = 0; b < buffers.size(); ++b)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                const auto l = buffers[b][0][static_cast<size_t> (i)];
+                const auto r = buffers[b][1][static_cast<size_t> (i)];
+                const auto gain = from[b] + (goal[b] - from[b]) * static_cast<float> (position[b] + 1) / static_cast<float> (cell);
+
+                output.left[static_cast<size_t> (start + i)] += gain * l;
+                output.right[static_cast<size_t> (start + i)] += gain * r;
+                ++position[b];
+
+                if (meters[b].add (l * l + r * r))
+                {
+                    from[b] = goal[b];
+                    goal[b] = proref::dsp::gainFromDb (dynamics[b].advance (meters[b].up, meters[b].down, program.bands[b], amount, tree));
+                    position[b] = 0;
+                }
+            }
+        }
+    }
+
+    output.left.erase (output.left.begin(), output.left.begin() + latency);
+    output.right.erase (output.right.begin(), output.right.begin() + latency);
+    return output;
+}
+
+//==============================================================================
 /** A signal as the plug-in's gain computers see it, pushed in blocks of one size: how a test
     hands audio to the solver. (This one is the plug-in's own code, and meant to be.)
 */
