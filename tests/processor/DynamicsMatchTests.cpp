@@ -1218,8 +1218,10 @@ PROREF_TEST (damagedDynamicsInAStateIsNoDynamicsMatch)
 
     // A pack with some of its numbers replaced. In each band: 121 points of the curve, 11 and 11
     // of the make-up, the exponent, 2 anchors, 2 shifts of the EQ, 2 distances, the thin flag.
+    // (The places are static: a lambda that names what it captures may use them on every
+    // compiler without capturing them.)
     struct Change { int band; int index; int value; };
-    constexpr int perBand = 151, curve = 0, makeUpFir = 121, makeUpTree = 132, exponent = 143, anchor = 144, shift = 146, distance = 148, thin = 150;
+    static constexpr int perBand = 151, curve = 0, makeUpFir = 121, makeUpTree = 132, exponent = 143, anchor = 144, shift = 146, distance = 148, thin = 150;
 
     const auto changed = [&inOrder] (const std::vector<Change>& changes)
     {
@@ -1273,7 +1275,7 @@ PROREF_TEST (damagedDynamicsInAStateIsNoDynamicsMatch)
         { "one number too few", shorter.toBase64Encoding() },
         { "a slope of 3 (1 dB more over a step of 0.5 dB)", rampOf (0, 61, 60, 100, 0) },
         { "the noise floor lifted by 3 dB", rampOf (0, 0, 8, 300, -40) },
-        { "a slope of 0.1", changed ({ { 0, curve + 100, -45 }, { 0, curve + 101, -5 } }) },
+        { "a slope of 0.1 (0.45 dB less over a step of 0.5 dB)", rampOf (0, 100, 21, -45, 0) },
         { "a curve over +9 dB", rampOf (0, 80, 41, 0, 25) },
         { "a curve under -12 dB", rampOf (0, 60, 61, 0, -40) },
         { "a make-up of 12.5 dB", changed ({ { 0, makeUpFir + 10, 1250 } }) },

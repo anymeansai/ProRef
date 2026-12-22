@@ -576,6 +576,27 @@ PROREF_TEST (referenceDynamicsAreSavedWithTheSlot)
         before = p.getReferences().getSlot (2);
         measured = before.dynamics;
         CHECK (measured.valid && sameDynamics (measured, dynamicsOfTheActiveRegion (p)));
+
+        // What a slot keeps is, bit for bit, what the session gives back: a level that rounds
+        // to nothing from below has a sign as it is worked out, none in the session, and so
+        // none in the slot either.
+        // (The levels are in order, the lowest first: every one that is not under nothing is
+        // put at nothing, from below.)
+        auto loudest = measured;
+        auto& levels = loudest.bands[1].quantile;
+        const auto first = static_cast<size_t> (std::lower_bound (levels.begin(), levels.end(), 0.0f) - levels.begin());
+        CHECK (first > 0 && first < levels.size());
+
+        for (size_t i = first; i < levels.size(); ++i)
+            levels[i] = -0.0f;
+
+        CHECK (p.getReferences().setDynamics (2, before.hash, before.region, loudest));
+        const auto kept = p.getReferences().getSlot (2).dynamics;
+        CHECK (kept.valid && sameDynamics (kept, loudest));
+        CHECK (std::signbit (loudest.bands[1].quantile[200]) && ! std::signbit (kept.bands[1].quantile[200]));
+        CHECK (p.getReferences().setDynamics (2, before.hash, before.region, measured));
+        CHECK (sameDynamics (p.getReferences().getSlot (2).dynamics, measured));
+
         state = p.getReferences().toState();
     }
 
