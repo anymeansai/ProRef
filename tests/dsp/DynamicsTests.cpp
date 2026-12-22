@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -209,6 +210,9 @@ namespace
     //==============================================================================
     /** The gain computer again, written out from the plan's nine steps in the plainest way and
         in double precision, with the plan's table of times: what BandDynamics is held against.
+        Step 5 is as it was hardened in step 2b: the fast follower is read at the highest it
+        stood within the last 26 ms (found here by looking through them all), let down as fast
+        as the follower itself falls, and the slow follower follows that reading.
     */
     struct PlanModel
     {
@@ -225,6 +229,10 @@ namespace
             kSlow = step (500.0);
             kAttack = step (attackMs[b]);
             kRelease = step (releaseMs[b]);
+
+            // 26 ms in cells, to the nearest; the low band holds nothing.
+            lately.assign (band == 0 ? size_t { 1 } : static_cast<size_t> (std::lround (0.026 * cellRate)), 0.0);
+            kLetDown = band == 0 ? 1.0 : kFast;
         }
 
         /** `up` and `down` are a cell's two sums already divided by the cell's length. */
@@ -260,7 +268,9 @@ namespace
             if (first)
             {
                 q = { tri, tri, tri };
-                fast = slow = tri;
+                fast = slow = held = tri;
+                std::fill (lately.begin(), lately.end(), tri);
+                cell = 0;
             }
             else
             {
@@ -268,11 +278,15 @@ namespace
                     q[i] += kContrast * ((i == 0 ? tri : q[i - 1]) - q[i]);
 
                 fast += kFast * (q[2] - fast);
-                slow += kSlow * (q[2] - slow);
+                lately[++cell % lately.size()] = fast;
+
+                const auto top = *std::max_element (lately.begin(), lately.end());
+                held = top >= held ? top : held + kLetDown * (top - held);
+                slow += kSlow * (held - slow);
             }
 
             const auto floor = std::pow (10.0, (anchor - 40.0) / 10.0);
-            contrast = 10.0 * std::log10 ((fast + floor) / (slow + floor));
+            contrast = 10.0 * std::log10 ((held + floor) / (slow + floor));
 
             // 6
             const auto exponentNow = 1.0 + amount * (static_cast<double> (program.exponent) - 1.0);
@@ -291,15 +305,60 @@ namespace
             return std::clamp (stage1 + stage2 + makeUp, -18.0, 12.0);
         }
 
-        double kLevel = 1.0, kContrast = 1.0, kFast = 1.0, kSlow = 1.0, kAttack = 1.0, kRelease = 1.0;
+        double kLevel = 1.0, kContrast = 1.0, kFast = 1.0, kSlow = 1.0, kAttack = 1.0, kRelease = 1.0, kLetDown = 1.0;
         std::array<double, 3> e {}, q {};
-        double fast = 0.0, slow = 0.0, slowed = 0.0, previousUp = 0.0, contrast = 0.0;
+        std::vector<double> lately;         // the fast follower in each of the last 26 ms of cells
+        size_t cell = 0;
+        double fast = 0.0, slow = 0.0, held = 0.0, slowed = 0.0, previousUp = 0.0, contrast = 0.0;
         bool first = true;
     };
+
+    /** Which cells of a band are in a window that counts, by the plan's two gates written out
+        again in the plainest way: windows of 50 ms half a window apart, those over -70 dBFS,
+        and of those the ones no more than 40 dB under their mean.
+    */
+    std::vector<char> cellsThatCount (const LevelSeries& series, int band)
+    {
+        const auto& up = series.up[static_cast<size_t> (band)];
+        const auto& down = series.down[static_cast<size_t> (band)];
+        const auto window = std::max (size_t { 2 }, static_cast<size_t> (std::lround (0.05 * series.cellRate))), hop = window / 2;
+
+        std::vector<size_t> starts;
+        std::vector<double> powers;
+        double sum = 0.0;
+
+        for (size_t start = 0; start + window <= up.size(); start += hop)
+        {
+            double power = 0.0;
+
+            for (size_t k = start; k < start + window; ++k)
+                power += (static_cast<double> (up[k]) + static_cast<double> (down[k])) / static_cast<double> (window);
+
+            if (power >= 1.0e-7)
+            {
+                starts.push_back (start);
+                powers.push_back (power);
+                sum += power;
+            }
+        }
+
+        std::vector<char> counted (up.size(), 0);
+
+        for (size_t i = 0; i < starts.size(); ++i)
+            if (powers[i] >= 1.0e-4 * sum / static_cast<double> (starts.size()))
+                std::fill_n (counted.begin() + static_cast<std::ptrdiff_t> (starts[i]), window, char { 1 });
+
+        return counted;
+    }
 
     /** What each cell of a band is played at once a program is played on it, as what its power
         is multiplied by, by the plan's rule for the simulation: a cell is played at the mean of
         the two gains before it. Through advance(), cell by cell, as the audio thread calls it.
+
+        The gain computer has been running all along, in the one way that is laid down for a
+        stretch that stands by itself (step 2b): before the first cell it has heard the
+        stretch's own first two seconds of cells that count, backwards (a cell heard backwards
+        has its two sums the other way round).
     */
     std::vector<double> playedAt (const LevelSeries& series, int band, const BandProgram& program, float amount, bool tree)
     {
@@ -311,15 +370,283 @@ namespace
         dynamics.prepareForCells (series.cellRate, band);
         double before = 1.0, twoBefore = 1.0;
 
+        const auto counted = cellsThatCount (series, band);
+        const auto wanted = static_cast<size_t> (std::lround (2.0 * series.cellRate));
+        size_t until = 0, found = 0;
+
+        while (until < up.size() && found < wanted)
+            if (counted[until++] != 0)
+                ++found;
+
+        for (auto k = until; k-- > 0;)
+        {
+            if (counted[k] != 0)
+            {
+                twoBefore = before;
+                before = std::pow (10.0, static_cast<double> (dynamics.advance (down[k], up[k], program, amount, tree)) / 20.0);
+            }
+        }
+
         for (size_t k = 0; k < up.size(); ++k)
         {
-            const auto gain = k < 2 ? 1.0 : 0.5 * (twoBefore + before);
+            const auto gain = 0.5 * (twoBefore + before);
             factor[k] = gain * gain;
             twoBefore = before;
             before = std::pow (10.0, static_cast<double> (dynamics.advance (up[k], down[k], program, amount, tree)) / 20.0);
         }
 
         return factor;
+    }
+
+    /** A gain in dB as the factor it is. */
+    double factorOf (float gainDb)
+    {
+        return std::exp (static_cast<double> (gainDb) * 0.11512925464970228);      // ln 10 / 20
+    }
+
+    /** How a gain computer came to a stretch of cells that it is about to play. */
+    enum class Past
+    {
+        ownBeginning,       // warmed for the stretch as such: it has heard the stretch's own first three seconds, backwards
+        cellsAhead,         // it has heard the cells of the series that come before the stretch: what really led up to it
+        roundAndRound       // it has heard the stretch itself, once round already
+    };
+
+    /** What a gain computer that was running before a stretch began makes of the stretch: the
+        level and the contrast it reads at each cell of it, and at the two cells it heard last
+        before the first. Nothing of the solver's own warming is in this (that is two seconds
+        of the cells that count; `ownBeginning` here is three seconds of every cell: the same
+        thought, not the same arithmetic).
+
+        advance() is listen() and then gainFor() (gainComputerIsThePlansArithmetic holds the
+        two to the same bits), and what is listened to does not hang on the Amount: so a
+        stretch is listened to once here, and played at every Amount from that.
+    */
+    struct Listened
+    {
+        std::vector<float> level, contrast;
+        std::array<float, 2> levelBefore {}, contrastBefore {};
+        int heardBefore = 0;
+    };
+
+    Listened listenedTo (const LevelSeries& series, size_t first, size_t count, Past past, size_t ahead, int band, float anchorDb)
+    {
+        const auto& up = series.up[static_cast<size_t> (band)];
+        const auto& down = series.down[static_cast<size_t> (band)];
+
+        BandDynamics dynamics;
+        dynamics.prepareForCells (series.cellRate, band);
+
+        Listened heard;
+        heard.level.resize (count);
+        heard.contrast.resize (count);
+
+        // A cell heard backwards has its two sums the other way round.
+        const auto hearBefore = [&] (size_t k, bool backwards)
+        {
+            dynamics.listen (backwards ? down[k] : up[k], backwards ? up[k] : down[k], anchorDb);
+            heard.levelBefore = { heard.levelBefore[1], dynamics.getLevelDb() };
+            heard.contrastBefore = { heard.contrastBefore[1], dynamics.getContrastDb() };
+            ++heard.heardBefore;
+        };
+
+        if (past == Past::ownBeginning)
+        {
+            for (auto k = first + std::min (count, static_cast<size_t> (std::lround (3.0 * series.cellRate))); k-- > first;)
+                hearBefore (k, true);
+        }
+        else if (past == Past::cellsAhead)
+        {
+            for (auto k = first - std::min (first, ahead); k < first; ++k)
+                hearBefore (k, false);
+        }
+        else
+        {
+            for (auto k = first; k < first + count; ++k)
+                hearBefore (k, false);
+        }
+
+        for (size_t k = 0; k < count; ++k)
+        {
+            dynamics.listen (up[first + k], down[first + k], anchorDb);
+            heard.level[k] = dynamics.getLevelDb();
+            heard.contrast[k] = dynamics.getContrastDb();
+        }
+
+        return heard;
+    }
+
+    /** The change, in dB, to the power of a band's cells from `first` on (every one of them,
+        each once) when a program is played on them by the gain computer that listened: each
+        cell at the mean of the two gains before it, as the plan's rule for the simulation has it.
+    */
+    double powerChange (const LevelSeries& series, size_t first, const Listened& heard, int band, const BandProgram& program, float amount, bool tree)
+    {
+        const auto& up = series.up[static_cast<size_t> (band)];
+        const auto& down = series.down[static_cast<size_t> (band)];
+        const auto gainAt = [&] (float level, float contrast) { return factorOf (BandDynamics::gainFor (level, contrast, program, amount, tree)); };
+
+        auto twoBefore = heard.heardBefore >= 2 ? gainAt (heard.levelBefore[0], heard.contrastBefore[0]) : 1.0;
+        auto before = heard.heardBefore >= 1 ? gainAt (heard.levelBefore[1], heard.contrastBefore[1]) : 1.0;
+        double in = 0.0, out = 0.0;
+
+        for (size_t k = 0; k < heard.level.size(); ++k)
+        {
+            const auto gain = 0.5 * (twoBefore + before);
+            const auto power = static_cast<double> (up[first + k]) + static_cast<double> (down[first + k]);
+            in += power;
+            out += power * gain * gain;
+            twoBefore = before;
+            before = gainAt (heard.level[k], heard.contrast[k]);
+        }
+
+        return 10.0 * std::log10 (out / in);
+    }
+
+    /** The same through advance(), cell by cell, as the audio thread calls it: what the two
+        functions above are held against.
+    */
+    double powerChangeByAdvance (const LevelSeries& series, size_t first, size_t count, Past past, size_t ahead, int band, const BandProgram& program, float amount, bool tree)
+    {
+        const auto& up = series.up[static_cast<size_t> (band)];
+        const auto& down = series.down[static_cast<size_t> (band)];
+
+        BandDynamics dynamics;
+        dynamics.prepareForCells (series.cellRate, band);
+        double before = 1.0, twoBefore = 1.0, in = 0.0, out = 0.0;
+
+        const auto hearBefore = [&] (size_t k, bool backwards)
+        {
+            twoBefore = before;
+            before = factorOf (dynamics.advance (backwards ? down[k] : up[k], backwards ? up[k] : down[k], program, amount, tree));
+        };
+
+        if (past == Past::ownBeginning)
+        {
+            for (auto k = first + std::min (count, static_cast<size_t> (std::lround (3.0 * series.cellRate))); k-- > first;)
+                hearBefore (k, true);
+        }
+        else if (past == Past::cellsAhead)
+        {
+            for (auto k = first - std::min (first, ahead); k < first; ++k)
+                hearBefore (k, false);
+        }
+        else
+        {
+            for (auto k = first; k < first + count; ++k)
+                hearBefore (k, false);
+        }
+
+        for (auto k = first; k < first + count; ++k)
+        {
+            const auto gain = 0.5 * (twoBefore + before);
+            const auto power = static_cast<double> (up[k]) + static_cast<double> (down[k]);
+            in += power;
+            out += power * gain * gain;
+            twoBefore = before;
+            before = factorOf (dynamics.advance (up[k], down[k], program, amount, tree));
+        }
+
+        return 10.0 * std::log10 (out / in);
+    }
+
+    /** The cells of a series from `first` on, `count` of them, as a series of their own. */
+    LevelSeries stretchOf (const LevelSeries& whole, size_t first, size_t count)
+    {
+        LevelSeries stretch;
+        stretch.cellRate = whole.cellRate;
+
+        for (size_t b = 0; b < stretch.up.size(); ++b)
+        {
+            const auto from = static_cast<std::ptrdiff_t> (first), to = static_cast<std::ptrdiff_t> (first + count);
+            stretch.up[b].assign (whole.up[b].begin() + from, whole.up[b].begin() + to);
+            stretch.down[b].assign (whole.down[b].begin() + from, whole.down[b].begin() + to);
+        }
+
+        return stretch;
+    }
+
+    /** A band's own level over a series, in dBFS: where its anchor would stand. */
+    double levelOf (const LevelSeries& series, int band)
+    {
+        const auto& up = series.up[static_cast<size_t> (band)];
+        double sum = 0.0;
+
+        for (size_t k = 0; k < up.size(); ++k)
+            sum += static_cast<double> (up[k]) + static_cast<double> (series.down[static_cast<size_t> (band)][k]);
+
+        return 10.0 * std::log10 (std::max (sum / static_cast<double> (up.size()), 1.0e-30));
+    }
+
+    /** What stage 2 alone does to a band, cell by cell, in dB: no curve, no make-up, that
+        exponent, an Amount of 100 %, the band's own level for an anchor. The series is heard
+        once round first, so the gain computer is not new to it.
+    */
+    std::vector<double> stageTwoGain (const LevelSeries& series, int band, float exponent)
+    {
+        const auto& up = series.up[static_cast<size_t> (band)];
+        const auto& down = series.down[static_cast<size_t> (band)];
+
+        BandProgram program;
+        program.exponent = exponent;
+        program.anchorDb[0] = program.anchorDb[1] = static_cast<float> (levelOf (series, band));
+
+        BandDynamics dynamics;
+        dynamics.prepareForCells (series.cellRate, band);
+        std::vector<double> gain (up.size());
+
+        for (int round = 0; round < 2; ++round)
+            for (size_t k = 0; k < up.size(); ++k)
+                gain[k] = static_cast<double> (dynamics.advance (up[k], down[k], program, 1.0f, false));
+
+        return gain;
+    }
+
+    /** The most that a match solved from a capture alone changes a band's power over that
+        capture, in dB, over the four bands, both splits and the tenths of the Amount that are
+        named, with the gain computer come to the capture in each of the three ways. The capture
+        is the cells of the two series from `first` on, `count` of them; the solver is given
+        those and nothing else.
+    */
+    struct Kept
+    {
+        double warmed = 0.0, withThePast = 0.0, roundAndRound = 0.0;
+        int atALimit = 0;           // bands whose exponent stands at one of its limits
+        bool solved = false;        // every band was given a program
+    };
+
+    Kept keptOver (const LevelSeries& wholeFir, const LevelSeries& wholeTree, size_t first, size_t count, size_t ahead,
+                   const ReferenceDynamics& reference, const std::vector<int>& tenths)
+    {
+        Kept kept;
+        const auto solution = solveDynamics (stretchOf (wholeFir, first, count), stretchOf (wholeTree, first, count), reference, nullptr);
+        kept.solved = solution.valid;
+
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto& band = solution.bands[static_cast<size_t> (b)];
+            kept.solved = kept.solved && ! band.thin;
+            kept.atALimit += band.program.exponent <= DynamicsLayout::exponentMin (b) || band.program.exponent >= DynamicsLayout::exponentMax (b) ? 1 : 0;
+
+            for (const auto tree : { false, true })
+            {
+                const auto& series = tree ? wholeTree : wholeFir;
+                const auto anchor = band.program.anchorDb[tree ? 1 : 0];
+                const auto warm = listenedTo (series, first, count, Past::ownBeginning, 0, b, anchor);
+                const auto real = listenedTo (series, first, count, Past::cellsAhead, ahead, b, anchor);
+                const auto round = listenedTo (series, first, count, Past::roundAndRound, 0, b, anchor);
+
+                for (const auto j : tenths)
+                {
+                    const auto amount = static_cast<float> (j) / 10.0f;
+                    kept.warmed = std::max (kept.warmed, std::abs (powerChange (series, first, warm, b, band.program, amount, tree)));
+                    kept.withThePast = std::max (kept.withThePast, std::abs (powerChange (series, first, real, b, band.program, amount, tree)));
+                    kept.roundAndRound = std::max (kept.roundAndRound, std::abs (powerChange (series, first, round, b, band.program, amount, tree)));
+                }
+            }
+        }
+
+        return kept;
     }
 
     /** What one band's cells are after a program has been played on them: each cell's power. */
@@ -740,6 +1067,12 @@ PROREF_TEST (gainComputerIsThePlansArithmetic)
 {
     // A program with something in every part of it, on the plan's test signal, at two Amounts
     // and for both splits: BandDynamics against the plan's nine steps written out again.
+    //
+    // And at both families of rates. The plan's times are milliseconds, and a cell is 32
+    // samples at 48 kHz and at 44.1 kHz alike: 1500 cells a second and 1378.125, so that the
+    // 26 ms a follower holds on for are 39 cells at one and 36 at the other. The same cells
+    // are taken as so many a second (a cell is a cell): a hold counted as 39 cells at every
+    // rate, where the plan has milliseconds, is up to 0.66 dB off at 44.1 kHz.
     const auto& plan = planCase();
 
     for (int b = 0; b < numBands; ++b)
@@ -758,33 +1091,36 @@ PROREF_TEST (gainComputerIsThePlansArithmetic)
         {
             const auto& series = tree ? plan.match.mineTree : plan.match.mineFir;
 
-            for (const auto amount : { 1.0f, 0.37f })
+            for (const auto sampleRate : { rate, 44100.0 })
             {
-                BandDynamics dynamics;
-                dynamics.prepare (rate, b);
-                PlanModel model (series.cellRate, b);
-                double worst = 0.0, worstContrast = 0.0, lowest = 0.0, highest = 0.0;
-
-                for (size_t k = 0; k < series.up[band].size(); ++k)
+                for (const auto amount : { 1.0f, 0.37f })
                 {
-                    const auto gain = static_cast<double> (dynamics.advance (series.up[band][k], series.down[band][k], program, amount, tree));
-                    const auto wanted = model.advance (static_cast<double> (series.up[band][k]), static_cast<double> (series.down[band][k]),
-                                                       program, static_cast<double> (amount), tree);
-                    worst = std::max (worst, std::abs (gain - wanted));
-                    worstContrast = std::max (worstContrast, std::abs (static_cast<double> (dynamics.getContrastDb()) - model.contrast));
-                    lowest = std::min (lowest, gain);
-                    highest = std::max (highest, gain);
+                    BandDynamics dynamics;
+                    dynamics.prepare (sampleRate, b);
+                    PlanModel model (DynamicsLayout::cellRate (sampleRate), b);
+                    double worst = 0.0, worstContrast = 0.0, lowest = 0.0, highest = 0.0;
 
-                    // advance() is listen() and gainFor(), and nothing else.
-                    CHECK (sameBits (static_cast<float> (gain), BandDynamics::gainFor (dynamics.getLevelDb(), dynamics.getContrastDb(), program, amount, tree)));
+                    for (size_t k = 0; k < series.up[band].size(); ++k)
+                    {
+                        const auto gain = static_cast<double> (dynamics.advance (series.up[band][k], series.down[band][k], program, amount, tree));
+                        const auto wanted = model.advance (static_cast<double> (series.up[band][k]), static_cast<double> (series.down[band][k]),
+                                                           program, static_cast<double> (amount), tree);
+                        worst = std::max (worst, std::abs (gain - wanted));
+                        worstContrast = std::max (worstContrast, std::abs (static_cast<double> (dynamics.getContrastDb()) - model.contrast));
+                        lowest = std::min (lowest, gain);
+                        highest = std::max (highest, gain);
+
+                        // advance() is listen() and gainFor(), and nothing else.
+                        CHECK (sameBits (static_cast<float> (gain), BandDynamics::gainFor (dynamics.getLevelDb(), dynamics.getContrastDb(), program, amount, tree)));
+                    }
+
+                    CHECK_MSG (worst <= 1.0e-3 && worstContrast <= 1.0e-3,
+                               "band " << b + 1 << (tree ? " (tree)" : "") << " at an Amount of " << amount << " and " << DynamicsLayout::cellRate (sampleRate) << " cells a second is " << worst
+                                   << " dB off the plan's arithmetic (its contrast " << worstContrast << " dB)");
+
+                    // None of which is true of a gain that never moves.
+                    CHECK_GREATER (highest - lowest, 3.0);
                 }
-
-                CHECK_MSG (worst <= 1.0e-3 && worstContrast <= 1.0e-3,
-                           "band " << b + 1 << (tree ? " (tree)" : "") << " at an Amount of " << amount << " is " << worst
-                               << " dB off the plan's arithmetic (its contrast " << worstContrast << " dB)");
-
-                // None of which is true of a gain that never moves.
-                CHECK_GREATER (highest - lowest, 3.0);
             }
         }
     }
@@ -1808,14 +2144,13 @@ PROREF_TEST (steadyBandsAreLeftAlone)
     {
         const char* name;
         signals::Stereo signal;
-        bool sines;
     };
 
     std::vector<Steady> cases;
 
     // One sine in each band, twice: at other frequencies and another level.
-    cases.push_back ({ "a sine in each band", sineInEachBand (14.0, -12.0, { 50.0, 350.0, 3000.0, 10000.0 }), true });
-    cases.push_back ({ "other sines, lower", sineInEachBand (14.0, -20.11, { 70.0, 440.0, 1900.0, 7300.0 }), true });
+    cases.push_back ({ "a sine in each band", sineInEachBand (14.0, -12.0, { 50.0, 350.0, 3000.0, 10000.0 }) });
+    cases.push_back ({ "other sines, lower", sineInEachBand (14.0, -20.11, { 70.0, 440.0, 1900.0, 7300.0 }) });
 
     // And one held note with overtones in every band: a square wave at 100 Hz.
     auto square = silence (static_cast<int> (14.0 * rate));
@@ -1823,7 +2158,7 @@ PROREF_TEST (steadyBandsAreLeftAlone)
     for (size_t n = 0; n < square.left.size(); ++n)
         square.left[n] = square.right[n] = (n / 240) % 2 == 1 ? 0.5f : -0.5f;
 
-    cases.push_back ({ "a square wave", square, false });
+    cases.push_back ({ "a square wave", square });
 
     for (const auto& c : cases)
     {
@@ -1847,9 +2182,10 @@ PROREF_TEST (steadyBandsAreLeftAlone)
             // Nothing was gained, and it says so: the distance afterwards is the distance before.
             CHECK (band.distanceBefore > 1.0f && sameBits (band.distanceAfter, band.distanceBefore));
 
-            // The reference has sudden moves and a sine has none: if the exponent is anything, it is over 1.
-            if (c.sines)
-                CHECK_MSG (program.exponent >= 1.0f, c.name << ", band " << b + 1 << ": exponent " << program.exponent);
+            // The reference has sudden moves and a held note has none of its own for an exponent
+            // to scale: the exponent is exactly 1. (Before step 2b it ran to its limit here,
+            // 1.4 and 2: the reference's contrast over next to none.)
+            CHECK_MSG (sameBits (program.exponent, 1.0f), c.name << ", band " << b + 1 << ": exponent " << program.exponent << " for a band that only holds a note");
 
             CHECK_MSG (firChange <= 0.05 && treeChange <= 0.05, c.name << ", band " << b + 1 << ": the band's power changes by up to " << firChange
                                                                     << " dB, and " << treeChange << " dB through the tree (limit 0.05)");
@@ -2218,7 +2554,10 @@ PROREF_TEST (plainNoiseIsMatchedToo)
 PROREF_TEST (contrastExponentFollowsTheReference)
 {
     // Steady noise with a burst four times a second. Mine has bursts of 12 dB; the reference's
-    // are taller, lower, a little taller, and all but the same.
+    // are taller, lower, a little taller, and all but the same. ("A little taller" is the
+    // height at which the reference reads 15 % more contrast than mine, the middle of what the
+    // exponent comes in over: 14.5 dB, and 14.2 dB before step 2b, when the fast follower did
+    // not yet hold on to its highest and read the same bursts a little apart.)
     const auto mine = dynamic::bursts (30.0, 5, 12.0);
     const auto mineFir = seriesOf (mine, SeriesWriter::Split::fir);
     const auto mineTree = seriesOf (mine, SeriesWriter::Split::tree);
@@ -2247,7 +2586,7 @@ PROREF_TEST (contrastExponentFollowsTheReference)
         return s;
     };
 
-    const auto taller = solvedFor (18.0), lower = solvedFor (6.0), aLittleTaller = solvedFor (14.2), same = solvedFor (12.5);
+    const auto taller = solvedFor (18.0), lower = solvedFor (6.0), aLittleTaller = solvedFor (14.5), same = solvedFor (12.5);
     CHECK (taller.solution.valid && lower.solution.valid && aLittleTaller.solution.valid && same.solution.valid);
 
     for (size_t b = 0; b < numBands; ++b)
@@ -2284,14 +2623,16 @@ PROREF_TEST (contrastExponentFollowsTheReference)
         if (up < highest)
             CHECK_MSG (std::abs (reached - 1.0) <= 0.03, "band " << b + 1 << ": with an exponent of " << up << " the contrast is " << reached << " of the reference's (before it " << before << ")");
         else
-            CHECK_MSG (reached > before && reached < 1.0, "band " << b + 1 << ": at its limit of " << up << " the contrast is " << reached << " of the reference's (before it " << before << ")");
+            // At its limit: nearer the reference's than it was, and no further past it than an
+            // exponent that was found may land (the limit can be the very exponent that does it).
+            CHECK_MSG (reached > before && reached <= 1.03, "band " << b + 1 << ": at its limit of " << up << " the contrast is " << reached << " of the reference's (before it " << before << ")");
 
         // The plan's figures are for the two upper bands.
         if (b >= 2)
         {
             CHECK_MSG (up > 1.2f && up < highest, "band " << b + 1 << ": exponent " << up << " for taller bursts (must be over 1.2, and it is not the limit that gives it)");
             CHECK_MSG (down < 0.85f, "band " << b + 1 << ": exponent " << down << " for lower bursts (must be under 0.85)");
-            CHECK_MSG (from / to > 0.83 && from / to < 0.90, "band " << b + 1 << ": bursts of 14.2 dB should stand in the middle of the 10 to 20 % that the exponent comes in over; mine is " << from / to << " of the reference's");
+            CHECK_MSG (from / to > 0.83 && from / to < 0.90, "band " << b + 1 << ": bursts of 14.5 dB should stand in the middle of the 10 to 20 % that the exponent comes in over; mine is " << from / to << " of the reference's");
             CHECK_MSG (moved >= 0.35 && moved <= 0.70, "band " << b + 1 << ": a reference with 15 % more contrast moves mine " << 100.0 * moved << " % of the way (about half is meant)");
         }
 
@@ -2303,9 +2644,14 @@ PROREF_TEST (contrastExponentFollowsTheReference)
     // Held notes that swell by 10 dB in 14 s, against a reference that is full of sudden moves.
     // There is nothing sudden in them for an exponent to work on, and in the upper bands a
     // larger exponent even leaves a little less contrast than there was (it works against what
-    // the curve does to the swell). A search that followed that backwards would end at the
-    // other limit, 0.5, for a reference that has many times my contrast. More contrast in the
-    // reference never gives an exponent under 1.
+    // the curve does to the swell). A search that followed that backwards ended at the other
+    // limit, 0.5, for a reference that has many times my contrast.
+    //
+    // Since step 2b it is the floor that answers here, and no search is made: a band with a
+    // contrast of 0.03 has none of its own, and its exponent is exactly 1. (The search is
+    // still kept to its own side of 1 in the solver. No case that passes the floors is known
+    // in which it would go the other way, so no test here reaches that: 55 pairs of
+    // programmes were tried in the review of step 2b.)
     const auto swell = sineInEachBand (14.0, -24.0, { 50.0, 350.0, 3000.0, 10000.0 }, [] (double seconds) { return 10.0 * seconds / 14.0; });
     const auto swellFir = seriesOf (swell, SeriesWriter::Split::fir);
     const auto& full = planCase().match.measured;
@@ -2327,7 +2673,7 @@ PROREF_TEST (contrastExponentFollowsTheReference)
 
         CHECK (! swelling.bands[b].thin && ! isAtUnity (swelling.bands[b].program));
         CHECK_GREATER (wanted, 5.0 * mineNow);
-        CHECK_MSG (exponent >= 1.0f, "band " << b + 1 << ": exponent " << exponent << " for a reference with " << wanted / mineNow << " times my contrast");
+        CHECK_MSG (sameBits (exponent, 1.0f), "band " << b + 1 << ": exponent " << exponent << " for a swell with no sudden moves in it, against a reference with " << wanted / mineNow << " times its contrast");
     }
 
     // The low band is held closer to 1 than the others.
@@ -2343,29 +2689,33 @@ PROREF_TEST (entryAfterSilenceIsBounded)
     //
     // Two things are held. The gain is never above +6.0 dB, as the plan has it. And it comes
     // back as the plan's slow follower of half a second lets it, with the plan's limit of 6 dB
-    // on what stage 2 may add: t seconds in, that follower has made up 1 - exp (-t / 0.5) of
-    // the way, which at an exponent of 2 reads 6 tanh (10 log10 (1 / (1 - exp (-t / 0.5))) / 6):
-    // 5.07 dB at 0.1 s, 3.53 at 0.25 s, 1.92 at 0.5 s and 0.87 at 0.85 s. (The plan's first
-    // "within 1 dB at 500 ms" was a slip in its arithmetic and is withdrawn: with its own
-    // follower the gain is 1.92 dB there, and under 1 dB from about 0.8 s.) The lower bands
-    // stand a little higher, because what their followers hear is smoothed for longer first.
+    // on what stage 2 may add. Since step 2b the slow follower follows the fast one (5 ms in
+    // the top band), so t seconds in it has made up
+    // 1 - (0.5 exp (-t / 0.5) - 0.005 exp (-t / 0.005)) / (0.5 - 0.005) of the way while the
+    // fast one is there already, which at an exponent of 2 reads 6 tanh (10 log10 (fast / slow) / 6):
+    // 5.12 dB at 0.1 s, 3.57 at 0.25 s, 1.94 at 0.5 s and 0.88 at 0.85 s. (A slow follower
+    // that heard the cells themselves, as it did before step 2b, gave 5.07, 3.53, 1.92 and
+    // 0.87. The plan's first "within 1 dB at 500 ms" was a slip in its arithmetic and is
+    // withdrawn: with its own follower the gain is 1.92 dB there, and under 1 dB from about
+    // 0.8 s.) The lower bands stand a little higher, because what their followers hear is
+    // smoothed for longer first.
     //
     // The figures are held closely from both sides, so that a follower of another length or
     // another limit fails here: a follower 2 % slower or faster moves the gain at half a second
     // by 0.045 dB, and a limit of 5.9 or 6.1 dB moves the gain at 0.1 s by 0.05 dB.
-    constexpr double followerSeconds = 0.5, limitDb = 6.0, exact = 0.02;
+    constexpr double followerSeconds = 0.5, fastSeconds = 0.005, limitDb = 6.0, exact = 0.02;
     constexpr size_t numMoments = 4;
     constexpr std::array<double, numMoments> moments { 0.1, 0.25, 0.5, 0.85 };
 
     // As built, on cells that are exactly steady: a row for each moment, a figure for each band.
-    constexpr std::array<std::array<double, numBands>, numMoments> asBuilt { { { 5.393, 5.186, 5.086, 5.070 },
-                                                                               { 3.850, 3.625, 3.545, 3.533 },
-                                                                               { 2.089, 1.971, 1.930, 1.923 },
-                                                                               { 0.939, 0.891, 0.873, 0.871 } } };
-    constexpr std::array<double, numBands> highestAsBuilt { 5.844, 5.974, 5.979, 5.980 };
+    constexpr std::array<std::array<double, numBands>, numMoments> asBuilt { { { 5.608, 5.239, 5.139, 5.123 },
+                                                                               { 4.046, 3.667, 3.587, 3.574 },
+                                                                               { 2.191, 1.993, 1.951, 1.945 },
+                                                                               { 0.982, 0.900, 0.882, 0.880 } } };
+    constexpr std::array<double, numBands> highestAsBuilt { 5.982, 5.994, 5.997, 5.998 };
 
     // The same with noise, over what the gain is when the noise has been playing all along.
-    constexpr std::array<double, numBands> halfSecondWithNoise { 2.83, 1.53, 1.96, 1.90 };
+    constexpr std::array<double, numBands> halfSecondWithNoise { 2.93, 1.73, 1.98, 1.93 };
 
     const auto cellRate = DynamicsLayout::cellRate (rate);
     const auto cellsIn = [cellRate] (double seconds) { return static_cast<int> (std::lround (seconds * cellRate)); };
@@ -2419,21 +2769,23 @@ PROREF_TEST (entryAfterSilenceIsBounded)
                                << " dB (as built " << asBuilt[m][band] << ", held within " << exact << ")");
 
         CHECK_MSG (highestLater <= 1.0f, "band " << b + 1 << ": from 0.85 s after the entry the gain is still " << highestLater << " dB (limit 1.0)");
-        CHECK_MSG (underOneDbFrom[band] >= 0.77 && underOneDbFrom[band] <= 0.84,
-                   "band " << b + 1 << ": the gain is under 1 dB from " << underOneDbFrom[band] << " s after the entry (as built 0.79 to 0.82 s)");
+        CHECK_MSG (underOneDbFrom[band] >= 0.77 && underOneDbFrom[band] <= 0.85,
+                   "band " << b + 1 << ": the gain is under 1 dB from " << underOneDbFrom[band] << " s after the entry (as built 0.79 to 0.84 s)");
     }
 
     // The top band's followers hear the cells almost as they are, so it stands where the plan's
-    // arithmetic puts it: worked out here from the plan's two numbers and nothing of the code's.
+    // arithmetic puts it: worked out here from the plan's numbers (the two followers' times and
+    // the limit) and nothing of the code's.
     for (size_t m = 0; m < numMoments; ++m)
     {
-        const auto madeUp = 1.0 - std::exp (-moments[m] / followerSeconds);
-        const auto byThePlan = limitDb * std::tanh (10.0 * std::log10 (1.0 / madeUp) / limitDb);
+        const auto fastMadeUp = 1.0 - std::exp (-moments[m] / fastSeconds);
+        const auto slowMadeUp = 1.0 - (followerSeconds * std::exp (-moments[m] / followerSeconds) - fastSeconds * std::exp (-moments[m] / fastSeconds)) / (followerSeconds - fastSeconds);
+        const auto byThePlan = limitDb * std::tanh (10.0 * std::log10 (fastMadeUp / slowMadeUp) / limitDb);
         const auto topBand = steadyCells[m][static_cast<size_t> (numBands - 1)];
 
         CHECK_MSG (std::abs (topBand - byThePlan) <= 0.01,
                    moments[m] << " s after the entry the top band's gain is " << topBand << " dB, and a follower of " << followerSeconds
-                              << " s with a limit of " << limitDb << " dB gives " << byThePlan);
+                              << " s after one of " << fastSeconds << " s, with a limit of " << limitDb << " dB, gives " << byThePlan);
     }
 
     // The same with noise. With noise the gain never stands still, so "steady" is the same
@@ -2505,9 +2857,9 @@ PROREF_TEST (entryAfterSilenceIsBounded)
         CHECK_MSG (std::abs (withNoise[2] - halfSecondWithNoise[band]) <= 0.1,
                    "band " << b + 1 << ": 500 ms after the entry the gain is " << withNoise[2] << " dB over steady (as built " << halfSecondWithNoise[band] << ", held within 0.1)");
         CHECK_MSG (worstFromOneSecond <= 1.0, "band " << b + 1 << ": from 1 s after the entry the gain is still up to " << worstFromOneSecond << " dB off steady (limit 1.0)");
-        CHECK_MSG (worstFromOneSecond >= 0.5, "band " << b + 1 << ": from 1 s after the entry the gain is already within " << worstFromOneSecond << " dB of steady (as built 0.60 to 0.76)");
+        CHECK_MSG (worstFromOneSecond >= 0.5, "band " << b + 1 << ": from 1 s after the entry the gain is already within " << worstFromOneSecond << " dB of steady (as built 0.62 to 0.78)");
 
-        std::printf ("    band %d: +%.2f dB at the most. 0.1, 0.25, 0.5 and 0.85 s after the entry: %.2f, %.2f, %.2f, %.2f dB on steady cells (a follower of 500 ms with a limit of 6 dB: 5.07, 3.53, 1.92, 0.87), under 1 dB from %.2f s; "
+        std::printf ("    band %d: +%.2f dB at the most. 0.1, 0.25, 0.5 and 0.85 s after the entry: %.2f, %.2f, %.2f, %.2f dB on steady cells (followers of 5 and 500 ms with a limit of 6 dB: 5.12, 3.57, 1.94, 0.88), under 1 dB from %.2f s; "
                      "%.2f, %.2f, %.2f, %.2f dB over steady with noise, from 1 s on %.2f dB at the most\n",
                      b + 1, static_cast<double> (highest), steadyCells[0][band], steadyCells[1][band], steadyCells[2][band], steadyCells[3][band], underOneDbFrom[band],
                      withNoise[0], withNoise[1], withNoise[2], withNoise[3], worstFromOneSecond);
@@ -2679,6 +3031,748 @@ PROREF_TEST (referenceDynamicsAreAlreadyInSavedUnits)
 
         CHECK (hundredths);
         CHECK (whole (static_cast<double> (band.program.exponent) * 1000.0));
+    }
+}
+
+//==============================================================================
+// Step 2b: stage 2 hardened.
+
+PROREF_TEST (heldNotesLeaveTheGainStandingStill)
+{
+    // A low note that is held: a sawtooth, a train of narrow pulses, and something like a sung
+    // vowel. In the bands above its fundamental such a note is one burst for each period, and
+    // before step 2b stage 2 followed every one of them (by 3.9, 9.4 and 10.1 dB in bands 2 to
+    // 4 on these notes under 80 Hz, by 5.3 and 6.9 dB in bands 3 and 4 from 80 Hz up).
+    //
+    // Wanted: a second into the note, with the exponent at either of its limits and the Amount
+    // at 100 %, stage 2 moves the gain by no more than 1.0 dB from the highest to the lowest
+    // in any band for a note from 80 Hz up, and no more than 2.0 dB from 41 Hz to 80 Hz.
+    constexpr size_t numSources = 3;
+    constexpr std::array<const char*, numSources> sourceNames { "a sawtooth", "pulses", "a voice" };
+    constexpr std::array<double, 12> notes { 41.2, 46.25, 55.0, 65.41, 77.78, 80.0, 82.41, 98.0, 110.0, 146.83, 220.0, 440.0 };
+    constexpr double noteSeconds = 4.0, from = 0.5, heard = 3.0;
+
+    struct Moves
+    {
+        double whole = 0.0;             // from the highest to the lowest, from one second in
+        double withTheNote = 0.0;       // the same of the gain's mean at each of 16 places in the note's period
+        double sidebands = -200.0;      // what that puts on a steady tone in the band, in dB against the tone
+    };
+
+    const auto movesOf = [] (const std::vector<double>& gain, double cellRate, double hz)
+    {
+        Moves m;
+        const auto first = static_cast<size_t> (std::lround (cellRate));
+        const auto [lowest, highest] = std::minmax_element (gain.begin() + static_cast<std::ptrdiff_t> (first), gain.end());
+        m.whole = *highest - *lowest;
+
+        std::array<double, 16> sum {}, factor {};
+        std::array<int, 16> count {};
+
+        for (size_t k = first; k < gain.size(); ++k)
+        {
+            const auto place = std::min (size_t { 15 }, static_cast<size_t> (std::fmod (static_cast<double> (k) * hz / cellRate, 1.0) * 16.0));
+            sum[place] += gain[k];
+            factor[place] += std::pow (10.0, gain[k] / 20.0);
+            ++count[place];
+        }
+
+        double low = 1.0e9, high = -1.0e9, mean = 0.0, squares = 0.0;
+        int places = 0;
+
+        for (size_t i = 0; i < sum.size(); ++i)
+        {
+            if (count[i] > 0)
+            {
+                low = std::min (low, sum[i] / count[i]);
+                high = std::max (high, sum[i] / count[i]);
+                factor[i] /= count[i];
+                mean += factor[i];
+                ++places;
+            }
+        }
+
+        mean /= places;
+
+        for (size_t i = 0; i < sum.size(); ++i)
+            if (count[i] > 0)
+                squares += (factor[i] - mean) * (factor[i] - mean) / places;
+
+        // A gain that moves with the note is that note's rhythm put on everything else in the
+        // band: on a steady tone it is sidebands, whose power against the tone's is the
+        // variance of the gain (as a factor) over the square of its mean.
+        m.withTheNote = high - low;
+        m.sidebands = 10.0 * std::log10 (squares / (mean * mean) + 1.0e-20);
+        return m;
+    };
+
+    // The worst of each: [under 80 Hz or not][band].
+    std::array<std::array<double, numBands>, 2> alone {}, aloneTree {}, underNoiseWhole {}, underNoiseWithTheNote {};
+    std::array<std::array<double, numBands>, 2> sidebands { { { -200.0, -200.0, -200.0, -200.0 }, { -200.0, -200.0, -200.0, -200.0 } } };
+
+    for (size_t source = 0; source < numSources; ++source)
+    {
+        for (const auto hz : notes)
+        {
+            const auto range = hz < 80.0 ? size_t { 0 } : size_t { 1 };
+            const auto limit = hz < 80.0 ? 2.0 : 1.0;
+            const auto note = source == 0 ? dynamic::sawtooth (hz, noteSeconds) : source == 1 ? dynamic::pulseTrain (hz, noteSeconds) : dynamic::voice (hz, noteSeconds);
+            auto noisy = note;
+            dynamic::addNoiseUnder (noisy, 12.0, 77);
+
+            // The note once it stands: neither its beginning nor its end.
+            const auto whole = seriesOf (note, SeriesWriter::Split::fir);
+            const auto first = static_cast<size_t> (std::lround (from * whole.cellRate)), count = static_cast<size_t> (std::lround (heard * whole.cellRate));
+            const auto fir = stretchOf (whole, first, count);
+            const auto tree = stretchOf (seriesOf (note, SeriesWriter::Split::tree), first, count);
+            const auto firNoisy = stretchOf (seriesOf (noisy, SeriesWriter::Split::fir), first, count);
+
+            for (int b = 0; b < numBands; ++b)
+            {
+                const auto band = static_cast<size_t> (b);
+
+                // Where the note has nothing (a voice in the top band, a high note in the low
+                // one), there is no note to hold: under what the solver takes for sound at all.
+                if (levelOf (fir, b) < -70.0)
+                    continue;
+
+                for (const auto exponent : { DynamicsLayout::exponentMin (b), DynamicsLayout::exponentMax (b) })
+                {
+                    const auto moves = movesOf (stageTwoGain (fir, b, exponent), fir.cellRate, hz);
+                    const auto movesInTree = movesOf (stageTwoGain (tree, b, exponent), tree.cellRate, hz);
+                    const auto movesUnderNoise = movesOf (stageTwoGain (firNoisy, b, exponent), firNoisy.cellRate, hz);
+
+                    CHECK_MSG (moves.whole <= limit, sourceNames[source] << " at " << hz << " Hz, band " << b + 1 << ", exponent " << exponent << ": the gain moves by "
+                                                       << moves.whole << " dB while the note is held (limit " << limit << ")");
+                    CHECK_MSG (movesInTree.whole <= limit, sourceNames[source] << " at " << hz << " Hz, band " << b + 1 << " of the tree, exponent " << exponent << ": the gain moves by "
+                                                             << movesInTree.whole << " dB while the note is held (limit " << limit << ")");
+
+                    // Under noise the gain also moves as the noise does, which is stage 2 at
+                    // its work and nothing to do with the note. What the note may not do is
+                    // put its own period on the gain: that part is held to the same limit.
+                    CHECK_MSG (movesUnderNoise.withTheNote <= limit, sourceNames[source] << " at " << hz << " Hz under noise, band " << b + 1 << ", exponent " << exponent
+                                                                       << ": the gain moves by " << movesUnderNoise.withTheNote << " dB in time with the note (limit " << limit << ")");
+
+                    alone[range][band] = std::max (alone[range][band], moves.whole);
+                    aloneTree[range][band] = std::max (aloneTree[range][band], movesInTree.whole);
+                    sidebands[range][band] = std::max (sidebands[range][band], moves.sidebands);
+                    underNoiseWhole[range][band] = std::max (underNoiseWhole[range][band], movesUnderNoise.whole);
+                    underNoiseWithTheNote[range][band] = std::max (underNoiseWithTheNote[range][band], movesUnderNoise.withTheNote);
+                }
+            }
+        }
+    }
+
+    // Steady noise with no note in it at all: what its own grain does to the gain.
+    std::array<double, numBands> noiseAlone {};
+
+    for (std::uint32_t seed = 77; seed < 81; ++seed)
+    {
+        const auto whole = seriesOf (measure::programNoise (static_cast<int> (noteSeconds * rate), seed), SeriesWriter::Split::fir);
+        const auto noise = stretchOf (whole, static_cast<size_t> (std::lround (from * whole.cellRate)), static_cast<size_t> (std::lround (heard * whole.cellRate)));
+
+        for (int b = 0; b < numBands; ++b)
+            for (const auto exponent : { DynamicsLayout::exponentMin (b), DynamicsLayout::exponentMax (b) })
+                noiseAlone[static_cast<size_t> (b)] = std::max (noiseAlone[static_cast<size_t> (b)], movesOf (stageTwoGain (noise, b, exponent), noise.cellRate, 100.0).whole);
+    }
+
+    for (size_t range = 0; range < 2; ++range)
+    {
+        const auto limit = range == 0 ? 2.0 : 1.0;
+
+        // What a gain moving by that much, as a sine, puts on a steady tone: -21.8 dBc for
+        // 2 dB from the highest to the lowest, -27.8 dBc for 1 dB.
+        const auto index = (std::pow (10.0, limit / 40.0) - std::pow (10.0, -limit / 40.0)) / (std::pow (10.0, limit / 40.0) + std::pow (10.0, -limit / 40.0));
+        const auto sidebandLimit = 10.0 * std::log10 (0.5 * index * index);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            CHECK_MSG (sidebands[range][b] <= sidebandLimit, "band " << b + 1 << ": a held note puts sidebands of " << sidebands[range][b] << " dBc on a steady tone in the band (limit " << sidebandLimit << ")");
+
+            // The whole of what the gain does under noise 12 dB lower was wanted within the
+            // same 1.0 and 2.0 dB. That is met in the upper two bands for a note under 80 Hz
+            // and in the top band from 80 Hz up, and held there. In the others it is not: the
+            // noise's own grain moves the gain by more than that with no note there at all, as
+            // it did before step 2b (by up to 5.5 dB then). Those are held at what was built
+            // (2.62 and 3.35 dB in the lower two bands under 80 Hz; 2.61, 3.38 and 1.46 dB in
+            // the lower three from 80 Hz up) and a tenth, each band at its own, so that none
+            // can get worse unseen.
+            constexpr std::array<std::array<double, numBands>, 2> underNoiseLimit { { { 2.7, 3.5, 2.0, 2.0 }, { 2.7, 3.5, 1.6, 1.0 } } };
+            CHECK_MSG (underNoiseWhole[range][b] <= underNoiseLimit[range][b], "band " << b + 1 << ": under noise 12 dB lower the gain moves by " << underNoiseWhole[range][b]
+                                                                                 << " dB in all (held at " << underNoiseLimit[range][b] << "; wanted " << limit
+                                                                                 << ", and the noise alone moves it by " << noiseAlone[b] << " dB)");
+        }
+
+        std::printf ("    %s, bands 1 to 4: the gain moves by %.2f, %.2f, %.2f, %.2f dB while a note is held (the tree %.2f, %.2f, %.2f, %.2f; limit %.1f), sidebands on a steady tone %.0f, %.0f, %.0f, %.0f dBc; "
+                     "under noise 12 dB lower %.2f, %.2f, %.2f, %.2f dB in time with the note and %.2f, %.2f, %.2f, %.2f dB in all\n",
+                     range == 0 ? "41 to 80 Hz" : "80 Hz and up", alone[range][0], alone[range][1], alone[range][2], alone[range][3],
+                     aloneTree[range][0], aloneTree[range][1], aloneTree[range][2], aloneTree[range][3], limit,
+                     sidebands[range][0], sidebands[range][1], sidebands[range][2], sidebands[range][3],
+                     underNoiseWithTheNote[range][0], underNoiseWithTheNote[range][1], underNoiseWithTheNote[range][2], underNoiseWithTheNote[range][3],
+                     underNoiseWhole[range][0], underNoiseWhole[range][1], underNoiseWhole[range][2], underNoiseWhole[range][3]);
+    }
+
+    std::printf ("    steady noise alone moves the gain by %.2f, %.2f, %.2f, %.2f dB\n", noiseAlone[0], noiseAlone[1], noiseAlone[2], noiseAlone[3]);
+
+    // Two or three notes held together. What the follower holds on to is one period of one
+    // note. Notes that sound together beat against each other, far more slowly than that
+    // (a major third on the bass's low E 21 times a second, a fourth above its A 18 times),
+    // and that is a level that really comes and goes: stage 2 follows it as it follows a
+    // tremolo. No number of the plan is for this; what a single note is held to (1.0 and
+    // 2.0 dB) is not met by it. Held at what was built, so that it cannot get worse unseen.
+    struct Chord
+    {
+        const char* name;
+        signals::Stereo signal;
+        double lowestHz;
+        std::array<double, numBands> asBuilt;       // the most the gain moves, in dB, from the highest to the lowest
+    };
+
+    const std::array<Chord, 3> chords { {
+        { "a major third of sawtooths on 82.41 Hz", dynamic::together ({ dynamic::sawtooth (82.41, noteSeconds, 0.125), dynamic::sawtooth (103.83, noteSeconds, 0.125) }), 82.41, { 0.17, 1.86, 3.27, 2.27 } },
+        { "a fourth of sawtooths on 55 Hz", dynamic::together ({ dynamic::sawtooth (55.0, noteSeconds, 0.125), dynamic::sawtooth (73.42, noteSeconds, 0.125) }), 55.0, { 0.27, 2.22, 1.60, 1.60 } },
+        { "a triad of voices on 130.81 Hz", dynamic::together ({ dynamic::voice (130.81, noteSeconds, 0.25 / 3.0), dynamic::voice (164.81, noteSeconds, 0.25 / 3.0), dynamic::voice (196.0, noteSeconds, 0.25 / 3.0) }), 130.81, { 0.04, 4.60, 5.39, 0.0 } } } };
+
+    for (const auto& chord : chords)
+    {
+        const auto whole = seriesOf (chord.signal, SeriesWriter::Split::fir);
+        const auto fir = stretchOf (whole, static_cast<size_t> (std::lround (from * whole.cellRate)), static_cast<size_t> (std::lround (heard * whole.cellRate)));
+        std::array<double, numBands> moved {};
+
+        for (int b = 0; b < numBands; ++b)
+        {
+            if (levelOf (fir, b) < -70.0)
+                continue;
+
+            for (const auto exponent : { DynamicsLayout::exponentMin (b), DynamicsLayout::exponentMax (b) })
+                moved[static_cast<size_t> (b)] = std::max (moved[static_cast<size_t> (b)], movesOf (stageTwoGain (fir, b, exponent), fir.cellRate, chord.lowestHz).whole);
+
+            CHECK_MSG (moved[static_cast<size_t> (b)] <= chord.asBuilt[static_cast<size_t> (b)] + 0.1, chord.name << ", band " << b + 1 << ": the gain moves by " << moved[static_cast<size_t> (b)]
+                                                                                                         << " dB while the notes are held (as built " << chord.asBuilt[static_cast<size_t> (b)]
+                                                                                                         << "; a single note is held to " << (chord.lowestHz < 80.0 ? 2.0 : 1.0) << ")");
+        }
+
+        std::printf ("    %s, bands 1 to 4: the gain moves by %.2f, %.2f, %.2f, %.2f dB while the notes are held (a single note is held to %.1f)\n",
+                     chord.name, moved[0], moved[1], moved[2], moved[3], chord.lowestHz < 80.0 ? 2.0 : 1.0);
+    }
+
+    // The same on cells made by hand, at both families of rates (1500 cells a second, and
+    // 1378.125 at 44.1 kHz): one cell in each period of the bass's lowest string is 30 dB
+    // louder than the rest. And that the measure is a live one: the same hit every 100 ms is a
+    // rhythm, far longer than the follower holds on for, and is followed as it always was.
+    // (Between the two the hold gives way by degrees: 0.2 to 1.6 dB at 30 Hz, 1.0 to 4.4 dB
+    // at 25 Hz.)
+    for (const auto cellRate : { DynamicsLayout::cellRate (48000.0), DynamicsLayout::cellRate (44100.0) })
+    {
+        for (int b = 1; b < numBands; ++b)
+        {
+            const auto moved = [cellRate, b, &movesOf] (double hz)
+            {
+                LevelSeries cells;
+                cells.cellRate = cellRate;
+                auto& up = cells.up[static_cast<size_t> (b)];
+                auto& down = cells.down[static_cast<size_t> (b)];
+                up.assign (static_cast<size_t> (std::lround (3.0 * cellRate)), 0.0005f);
+                down = up;
+
+                for (int period = 0; static_cast<size_t> (period * cellRate / hz) < up.size(); ++period)
+                    up[static_cast<size_t> (period * cellRate / hz)] = down[static_cast<size_t> (period * cellRate / hz)] = 0.5f;
+
+                return movesOf (stageTwoGain (cells, b, DynamicsLayout::exponentMax (b)), cellRate, hz).whole;
+            };
+
+            const auto held = moved (41.2), followed = moved (10.0);
+            CHECK_MSG (held <= 2.0, "band " << b + 1 << " at " << cellRate << " cells a second: the gain moves by " << held << " dB on a pulse every 24.3 ms (limit 2.0)");
+            CHECK_MSG (followed > 2.0, "band " << b + 1 << " at " << cellRate << " cells a second: the gain moves by only " << followed << " dB on a hit every 100 ms, which is a rhythm and no note");
+            std::printf ("    band %d at %.1f cells a second, cells made by hand: the gain moves by %.2f dB on a pulse every 24.3 ms and by %.2f dB on a hit every 100 ms\n", b + 1, cellRate, held, followed);
+        }
+    }
+}
+
+PROREF_TEST (aDrumIsMetAsQuicklyAsBefore)
+{
+    // What stage 2 is for: noise that rises by 15 dB in 1 ms and dies away over 80 ms, every
+    // 400 ms, over a steady bed. The gain over a hit's first 30 ms, against the 30 ms before
+    // it, as it is played (each cell at the mean of the two gains before it), with the
+    // exponent at each of its limits.
+    //
+    // Held against what the gain computer gave before step 2b, when the fast follower did not
+    // yet hold on to its highest: at least 70 % of it is wanted. (It is more than all of it:
+    // the reading now stays at the hit's top for 26 ms, where it came down with the hit.)
+    constexpr std::array<std::array<double, numBands>, 2> before { { { -0.510, -2.490, -2.822, -2.848 },      // at the lowest exponent
+                                                                     { 0.681, 4.981, 5.649, 5.703 } } };      // at the highest
+    std::vector<int> hits;
+    const auto series = seriesOf (dynamic::drumHits (14.0, 31, hits), SeriesWriter::Split::fir);
+    const auto span = static_cast<size_t> (std::lround (0.03 * series.cellRate));
+    const auto cell = static_cast<size_t> (DynamicsLayout::cellSamples (rate));
+    CHECK (hits.size() > 20);
+
+    for (int b = 0; b < numBands; ++b)
+    {
+        std::array<double, 2> now {};
+
+        for (size_t side = 0; side < 2; ++side)
+        {
+            const auto gain = stageTwoGain (series, b, side == 0 ? DynamicsLayout::exponentMin (b) : DynamicsLayout::exponentMax (b));
+            std::vector<double> played (gain.size(), 0.0);
+
+            for (size_t k = 2; k < gain.size(); ++k)
+                played[k] = 20.0 * std::log10 (0.5 * (std::pow (10.0, gain[k - 2] / 20.0) + std::pow (10.0, gain[k - 1] / 20.0)));
+
+            double sum = 0.0;
+            int counted = 0;
+
+            for (const auto hit : hits)
+            {
+                const auto at = static_cast<size_t> (hit) / cell;
+
+                if (hit < static_cast<int> (2.0 * rate) || at + 6 * span >= gain.size())
+                    continue;
+
+                double during = 0.0, ahead = 0.0;
+
+                for (size_t k = at - span; k < at; ++k)
+                    ahead += played[k] / static_cast<double> (span);
+
+                for (size_t k = at; k < at + span; ++k)
+                    during += played[k] / static_cast<double> (span);
+
+                sum += during - ahead;
+                ++counted;
+            }
+
+            now[side] = sum / counted;
+            const auto was = before[side][static_cast<size_t> (b)];
+
+            CHECK_MSG (now[side] / was >= 0.7, "band " << b + 1 << ", exponent " << (side == 0 ? DynamicsLayout::exponentMin (b) : DynamicsLayout::exponentMax (b))
+                                                 << ": a hit's first 30 ms are given " << now[side] << " dB (before step 2b " << was << "; at least 70 % of that is wanted)");
+        }
+
+        std::printf ("    band %d: a hit's first 30 ms are given %+.2f dB at the highest exponent and %+.2f dB at the lowest (before step 2b %+.2f and %+.2f: %.0f and %.0f %%)\n",
+                     b + 1, now[1], now[0], before[1][static_cast<size_t> (b)], before[0][static_cast<size_t> (b)],
+                     100.0 * now[1] / before[1][static_cast<size_t> (b)], 100.0 * now[0] / before[0][static_cast<size_t> (b)]);
+    }
+}
+
+PROREF_TEST (aBandGoesOnWhenItsProgramArrives)
+{
+    // Before there is a match the plug-in's gain computers listen all the same, so that they
+    // are warm when one arrives: with the anchor of a program as it is made, 0 dBFS. And a
+    // new match replaces an old one while the music plays. Either way the anchor is another
+    // from one cell to the next, and the band has not stopped sounding. The level was kept in
+    // dB against the anchor and went on from the old number: a band 30 dB under full scale
+    // was read 30 dB too low when its program arrived and played at the gain for something
+    // that quiet, up to 9.6 dB wrong, until the level had found its way again: more than
+    // 0.5 dB wrong for 0.4 s in the low band (15 ms in the top one), and for 0.6 s where a
+    // higher match replaced a lower.
+    //
+    // Wanted: from the very cell at which the anchor changes, the gain computer reads the
+    // level and the contrast, and so gives the gain, of one that had that anchor all along.
+    const auto& plan = planCase();
+
+    struct Arrival
+    {
+        const char* name;
+        float before;           // the anchor until then, in dB against the one that arrives
+        bool againstFullScale;  // or the 0 dBFS of a program as it is made
+        float lowerBy;          // the whole programme this much lower, in dB
+    };
+
+    // The second is the band that stands more than 40 dB under full scale, under the low end
+    // of the curve against 0 dBFS: what was kept against the old anchor does not say where.
+    const std::array<Arrival, 4> arrivals { { { "a program arrives", 0.0f, true, 0.0f },
+                                              { "a program arrives for a quiet mix", 0.0f, true, 40.0f },
+                                              { "a new match 9 dB lower replaces the old", 9.0f, false, 0.0f },
+                                              { "a new match 9 dB higher replaces the old", -9.0f, false, 0.0f } } };
+
+    for (const auto& arrival : arrivals)
+    {
+        double worstLevel = 0.0, worstContrast = 0.0, worstGain = 0.0, least = 0.0;
+
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto band = static_cast<size_t> (b);
+
+            for (const auto tree : { false, true })
+            {
+                const auto& series = tree ? plan.match.mineTree : plan.match.mineFir;
+                const auto split = tree ? size_t { 1 } : size_t { 0 };
+                auto program = plan.match.solution.bands[band].program;
+                program.anchorDb[split] -= arrival.lowerBy;
+                const auto scale = static_cast<float> (std::pow (10.0, -0.1 * static_cast<double> (arrival.lowerBy)));
+                const auto before = arrival.againstFullScale ? BandProgram().anchorDb[split] : program.anchorDb[split] + arrival.before;
+                const auto arrives = static_cast<size_t> (std::lround (10.3 * series.cellRate));
+
+                BandDynamics late, allAlong;
+                late.prepareForCells (series.cellRate, b);
+                allAlong.prepareForCells (series.cellRate, b);
+                least = std::min (least, static_cast<double> (program.anchorDb[split]));
+
+                for (size_t k = 0; k < series.up[band].size(); ++k)
+                {
+                    const auto up = scale * series.up[band][k], down = scale * series.down[band][k];
+                    late.listen (up, down, k < arrives ? before : program.anchorDb[split]);
+                    allAlong.listen (up, down, program.anchorDb[split]);
+
+                    if (k >= arrives)
+                    {
+                        worstLevel = std::max (worstLevel, std::abs (static_cast<double> (late.getLevelDb()) - static_cast<double> (allAlong.getLevelDb())));
+                        worstContrast = std::max (worstContrast, std::abs (static_cast<double> (late.getContrastDb()) - static_cast<double> (allAlong.getContrastDb())));
+                        worstGain = std::max (worstGain, std::abs (static_cast<double> (BandDynamics::gainFor (late.getLevelDb(), late.getContrastDb(), program, 1.0f, tree))
+                                                                   - static_cast<double> (BandDynamics::gainFor (allAlong.getLevelDb(), allAlong.getContrastDb(), program, 1.0f, tree))));
+                    }
+                }
+            }
+        }
+
+        std::printf ("    %s (the lowest anchor %.1f dBFS): from that cell on the level is %.6f dB off one that had the anchor all along, the contrast %.6f dB, the gain %.6f dB\n",
+                     arrival.name, least, worstLevel, worstContrast, worstGain);
+        CHECK_MSG (worstLevel <= 1.0e-3 && worstContrast <= 1.0e-3 && worstGain <= 1.0e-3,
+                   arrival.name << ": the level is " << worstLevel << " dB off one that had the anchor all along, the contrast " << worstContrast << " dB and the gain " << worstGain << " dB");
+    }
+}
+
+PROREF_TEST (aBandKeepsItsPowerWhenTheProgramHasAlwaysBeenPlaying)
+{
+    // The solver is given a capture and nothing else, and the plug-in's gain computers have
+    // been running long before it. A solver that started its own from nothing balanced the
+    // make-up for a start that is never played: played warm, a band then stood up to 0.57 dB
+    // off its power on 12 s, 0.46 on 20 s and 0.11 on 60 s (42 solves; the plan allows 0.2).
+    //
+    // Here the capture is 10.5, 12, 20 or 60 s out of 80 s of programme, and the solver is
+    // given those alone. Not at one place: a capture is taken wherever the MATCH key happens
+    // to be pressed, so one is taken every 3.4 s along the programme, and at its very end. At
+    // each, the band's power over the capture is measured in both splits and at every tenth
+    // of the Amount, with the gain computer come to the capture in three ways.
+    //
+    // Warmed for the capture as such (its own beginning, heard backwards). This is what a
+    // solver can answer for, and the plan's number stands: 0.1 dB, at every place.
+    //
+    // And two ways that no solver can know from the capture alone: with the 20 s that really
+    // came before it heard as well, and with the capture played round and round. What the
+    // capture's first second is played at then hangs on the level before it began, by up to
+    // the 6 dB that stage 2 can give; on a programme whose level steps by up to 24 dB every
+    // 0.3 to 1.2 s that is up to 0.9 dB of a band's power over 10.5 s with the exponent at
+    // its limit, and less the longer the capture is. Wanted there too: 0.1 dB. It is not met,
+    // and no limit below says it is: each is the most that was measured at these places (and
+    // over 12 programmes, a capture every 1.7 s: see the notes of step 2b), so that it cannot
+    // get worse unseen. What is measured is printed, with the number of places over 0.1 dB.
+    struct Case
+    {
+        const char* name;
+        int kind;
+        std::uint32_t seed;
+        std::array<double, 4> withThePast, roundAndRound;       // the most, in dB, for each length of capture
+    };
+
+    constexpr std::array<double, 4> lengths { 10.5, 12.0, 20.0, 60.0 };
+    constexpr double all = 80.0, heardAhead = 20.0, firstPlace = 25.1, betweenPlaces = 6.8, wanted = 0.1;
+
+    // As built, the most at these places (0.1 where that is met). The two programmes of bursts
+    // meet it everywhere. The plan's programme against its own compressor misses it on 10.5
+    // and 12 s (0.118 and 0.239 dB with the 20 s before; 0.181 and 0.237 round and round) and
+    // meets it from 20 s. Against bursts of 18 dB, where every exponent stands at its limit,
+    // it misses it up to 20 s: 0.910, 0.864 and 0.346 dB with the 20 s before, and 1.228,
+    // 0.967 and 0.200 dB round and round. On 60 s every case meets it.
+    const std::array<Case, 4> cases { {
+        { "bursts of 6 dB against bursts of 18 dB", 0, 1, { 0.1, 0.1, 0.1, 0.1 }, { 0.1, 0.1, 0.1, 0.1 } },
+        { "bursts of 18 dB against bursts of 6 dB", 1, 1, { 0.1, 0.1, 0.1, 0.1 }, { 0.1, 0.1, 0.1, 0.1 } },
+        { "the plan's programme against its compressor", 2, 11, { 0.13, 0.26, 0.1, 0.1 }, { 0.20, 0.26, 0.1, 0.1 } },
+        { "the plan's programme against bursts of 18 dB", 3, 11, { 1.0, 0.95, 0.38, 0.1 }, { 1.35, 1.06, 0.22, 0.1 } } } };
+
+    // Every tenth of the Amount where the capture is the programme's end, half and all of it elsewhere.
+    const std::vector<int> everyTenth { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, halfAndAll { 5, 10 };
+
+    for (const auto& c : cases)
+    {
+        const auto reference = measureReference (seriesOf (c.kind == 0 || c.kind == 3 ? dynamic::bursts (30.0, 41, 18.0)
+                                                           : c.kind == 1 ? dynamic::bursts (30.0, 41, 6.0)
+                                                                         : dynamic::knownCompressor (dynamic::dynamicProgram (40.0, 11), 3.0), SeriesWriter::Split::fir));
+        const auto mine = c.kind == 0 ? dynamic::bursts (all, c.seed, 6.0) : c.kind == 1 ? dynamic::bursts (all, c.seed, 18.0) : dynamic::dynamicProgram (all, c.seed);
+        const auto wholeFir = seriesOf (mine, SeriesWriter::Split::fir), wholeTree = seriesOf (mine, SeriesWriter::Split::tree);
+        const auto ahead = static_cast<size_t> (std::lround (heardAhead * wholeFir.cellRate));
+
+        for (size_t l = 0; l < lengths.size(); ++l)
+        {
+            const auto seconds = lengths[l];
+            const auto count = static_cast<size_t> (std::lround (seconds * wholeFir.cellRate)), last = wholeFir.up[0].size() - count;
+
+            std::vector<size_t> places;
+
+            for (auto from = firstPlace; from + seconds <= all; from += betweenPlaces)
+                places.push_back (std::min (last, static_cast<size_t> (std::lround (from * wholeFir.cellRate))));
+
+            if (places.empty() || places.back() != last)
+                places.push_back (last);
+
+            Kept worst;
+            int pastOver = 0, roundOver = 0;
+
+            for (const auto first : places)
+            {
+                const auto kept = keptOver (wholeFir, wholeTree, first, count, ahead, reference, first == last ? everyTenth : halfAndAll);
+                const auto from = static_cast<double> (first) / wholeFir.cellRate;
+
+                // The cases are what they say: all but the third have exponents at a limit.
+                CHECK (kept.solved);
+                CHECK (c.kind == 2 || kept.atALimit >= 2);
+
+                CHECK_MSG (kept.warmed <= wanted, c.name << ", " << seconds << " s from " << from << " s: played warm, a band's power changes by " << kept.warmed << " dB (limit " << wanted << ")");
+                CHECK_MSG (kept.withThePast <= c.withThePast[l], c.name << ", " << seconds << " s from " << from << " s: a band's power changes by " << kept.withThePast
+                                                                        << " dB when the 20 s before were heard too (held at " << c.withThePast[l] << "; wanted " << wanted << ")");
+                CHECK_MSG (kept.roundAndRound <= c.roundAndRound[l], c.name << ", " << seconds << " s from " << from << " s: a band's power changes by " << kept.roundAndRound
+                                                                            << " dB when the capture is played round and round (held at " << c.roundAndRound[l] << "; wanted " << wanted << ")");
+
+                worst.warmed = std::max (worst.warmed, kept.warmed);
+                worst.withThePast = std::max (worst.withThePast, kept.withThePast);
+                worst.roundAndRound = std::max (worst.roundAndRound, kept.roundAndRound);
+                pastOver += kept.withThePast > wanted ? 1 : 0;
+                roundOver += kept.roundAndRound > wanted ? 1 : 0;
+            }
+
+            std::printf ("    %s, %.1f s, %d captures: a band's power changes by %.3f dB at the most played warm (limit %.1f), by %.3f dB with the 20 s before heard too (over %.1f at %d of them; held at %.2f) and by %.3f dB played round and round (over %.1f at %d; held at %.2f)\n",
+                         c.name, seconds, static_cast<int> (places.size()), worst.warmed, wanted, worst.withThePast, wanted, pastOver, c.withThePast[l], worst.roundAndRound, wanted, roundOver, c.roundAndRound[l]);
+        }
+
+        // The three ways are measured from one hearing of the capture each, for all the tenths
+        // of the Amount. Held here against advance() itself, cell by cell, as the audio thread
+        // calls it: the same to the last bit, since advance() is listen() and then gainFor().
+        if (c.kind >= 2)
+        {
+            const auto count = static_cast<size_t> (std::lround (lengths[0] * wholeFir.cellRate)), first = wholeFir.up[0].size() - count;
+            const auto solution = solveDynamics (stretchOf (wholeFir, first, count), stretchOf (wholeTree, first, count), reference, nullptr);
+
+            for (int b = 0; b < numBands; ++b)
+                for (const auto past : { Past::ownBeginning, Past::cellsAhead, Past::roundAndRound })
+                {
+                    const auto& program = solution.bands[static_cast<size_t> (b)].program;
+                    const auto tree = b % 2 == 1;
+                    const auto& series = tree ? wholeTree : wholeFir;
+                    const auto heard = listenedTo (series, first, count, past, ahead, b, program.anchorDb[tree ? 1 : 0]);
+                    CHECK_NEAR (powerChange (series, first, heard, b, program, 0.7f, tree), powerChangeByAdvance (series, first, count, past, ahead, b, program, 0.7f, tree), 1.0e-12);
+                }
+        }
+    }
+}
+
+PROREF_TEST (onlyBandsWithContrastOfTheirOwnGetAnExponent)
+{
+    // An exponent scales the sudden moves a band has. One that only stays as it is has next
+    // to none, and the reference's contrast over next to none was a large number that sent
+    // the exponent to its limit (1.4 and 2), where it made the grain of noise louder. Now an
+    // exponent is solved only where a band has contrast of its own, on both sides, and under
+    // that it is exactly 1.
+    struct Mine
+    {
+        LevelSeries fir, tree;
+    };
+
+    const auto heard = [] (const signals::Stereo& signal, double sampleRate = rate)
+    {
+        return Mine { seriesOf (signal, SeriesWriter::Split::fir, sampleRate), seriesOf (signal, SeriesWriter::Split::tree, sampleRate) };
+    };
+
+    const auto asReference = [] (const signals::Stereo& signal)
+    {
+        return measureReference (seriesOf (signal, SeriesWriter::Split::fir));
+    };
+
+    const auto exponents = [] (const DynamicsSolution& solution)
+    {
+        std::array<float, numBands> all {};
+
+        for (size_t b = 0; b < numBands; ++b)
+            all[b] = solution.bands[b].program.exponent;
+
+        return all;
+    };
+
+    const auto print = [] (const char* name, const std::array<float, numBands>& e)
+    {
+        std::printf ("    %s: exponents %.3f, %.3f, %.3f, %.3f\n", name, static_cast<double> (e[0]), static_cast<double> (e[1]), static_cast<double> (e[2]), static_cast<double> (e[3]));
+    };
+
+    const auto hits = asReference (dynamic::bursts (30.0, 41, 18.0));           // a reference with contrast in plenty
+    const auto steadyNoise = measure::programNoise (static_cast<int> (30.0 * rate), 9);
+
+    // Under the floor on my side: steady noise, the same with bursts of only 1 dB, and a held
+    // note over noise. Each against a reference full of hits: no exponent at all.
+    auto note = dynamic::sawtooth (55.0, 14.0);
+    dynamic::addNoiseUnder (note, 12.0, 5);
+
+    const std::array<std::pair<const char*, signals::Stereo>, 3> steady { { { "steady noise against hits", steadyNoise },
+                                                                            { "bursts of 1 dB against hits", dynamic::bursts (30.0, 5, 1.0) },
+                                                                            { "a held note over noise against hits", note } } };
+
+    for (const auto& [name, signal] : steady)
+    {
+        const auto mine = heard (signal);
+        const auto solution = solveDynamics (mine.fir, mine.tree, hits, nullptr);
+        CHECK (solution.valid);
+        const auto e = exponents (solution);
+        print (name, e);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            CHECK (! solution.bands[b].thin);
+            CHECK_MSG (sameBits (e[b], 1.0f), name << ", band " << b + 1 << ": exponent " << e[b] << " for a band with no contrast of its own");
+        }
+    }
+
+    // Steady noise reads the most contrast when both channels carry the same, as everything
+    // low in a mix does, and the more the narrower the band and the shorter the capture: one
+    // channel's worth of noise has the most grain. Pink noise reads up to 0.49 in the low
+    // band and noise that falls 6 dB an octave up to 0.27 in the second, where the floors
+    // stood at 0.42 and 0.24 before the review of step 2b: such noise was given an exponent.
+    // These are the seeds that read the most of 40 for each colour, on the shortest capture
+    // that is solved at all and at both families of rates.
+    struct Same
+    {
+        const char* name;
+        int dbAnOctave;
+        std::uint32_t seed;
+        double sampleRate;
+    };
+
+    const std::array<Same, 7> sames { { { "pink noise", 3, 505, 48000.0 }, { "pink noise at 44.1 kHz", 3, 505, 44100.0 }, { "pink noise", 3, 522, 48000.0 },
+                                        { "brown noise", 6, 505, 48000.0 }, { "brown noise", 6, 536, 48000.0 }, { "brown noise at 44.1 kHz", 6, 522, 44100.0 },
+                                        { "white noise", 0, 519, 48000.0 } } };
+    std::array<double, numBands> mostContrast {};
+
+    for (const auto& same : sames)
+    {
+        const auto mine = heard (dynamic::noiseInBothChannels (same.dbAnOctave, 10.5, same.seed, same.sampleRate), same.sampleRate);
+        const auto contrasts = measureReference (mine.fir);
+        const auto solution = solveDynamics (mine.fir, mine.tree, hits, nullptr);
+        CHECK (solution.valid);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            mostContrast[b] = std::max (mostContrast[b], static_cast<double> (contrasts.bands[b].contrast));
+            CHECK (! solution.bands[b].thin);
+            CHECK_MSG (sameBits (solution.bands[b].program.exponent, 1.0f), same.name << " in both channels alike (seed " << same.seed << "), band " << b + 1 << ": exponent "
+                                                                              << solution.bands[b].program.exponent << " for steady noise, whose contrast reads " << contrasts.bands[b].contrast);
+        }
+    }
+
+    std::printf ("    steady noise, both channels alike (7 of them): contrast up to %.3f, %.3f, %.3f, %.3f, and every exponent exactly 1\n", mostContrast[0], mostContrast[1], mostContrast[2], mostContrast[3]);
+
+    // And they are the noise that is meant: over where the two lower floors stood.
+    CHECK_GREATER (mostContrast[0], 0.45);
+    CHECK_GREATER (mostContrast[1], 0.25);
+
+    // Over the floor: bursts of 8 dB against the same reference are given all the exponent
+    // there is to give, in every band. Between the two it comes in by degrees and not at one
+    // step, and each band is held at a place of its own in between: bursts of 6 dB in the low
+    // band, of 3 dB in the second, of 2 dB in the upper two. (The low band is narrow, so its
+    // noise reads the most and its floor stands the highest: bursts of 6 dB, which had all of
+    // the exponent in every band before the review of step 2b, now have a third of it there.)
+    const std::array<double, 4> heights { 2.0, 3.0, 6.0, 8.0 };
+    std::array<std::array<float, numBands>, 4> forBursts {};
+
+    for (size_t i = 0; i < heights.size(); ++i)
+    {
+        const auto mine = heard (dynamic::bursts (30.0, 5, heights[i]));
+        forBursts[i] = exponents (solveDynamics (mine.fir, mine.tree, hits, nullptr));
+        std::printf ("    bursts of %.0f dB against hits: exponents %.3f, %.3f, %.3f, %.3f\n", heights[i], static_cast<double> (forBursts[i][0]), static_cast<double> (forBursts[i][1]),
+                     static_cast<double> (forBursts[i][2]), static_cast<double> (forBursts[i][3]));
+    }
+
+    constexpr std::array<size_t, numBands> partWayAt { 2, 1, 0, 0 };                    // which height stands part of the way in, for each band
+    constexpr std::array<float, numBands> partWay { 1.125f, 1.268f, 1.393f, 1.523f };   // as built
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        const auto full = forBursts[3][b], some = forBursts[partWayAt[b]][b];
+        CHECK_MSG (full >= DynamicsLayout::exponentMax (static_cast<int> (b)) - 0.05f, "band " << b + 1 << ": exponent " << full << " for bursts of 8 dB against bursts of 18 dB");
+        CHECK_MSG (std::abs (some - partWay[b]) <= 0.05f, "band " << b + 1 << ": exponent " << some << " for bursts of " << heights[partWayAt[b]] << " dB (as built " << partWay[b]
+                                                             << ": part of the way from 1 to " << full << ")");
+
+        // A reference with more contrast than mine never gives an exponent under 1.
+        for (size_t i = 0; i < heights.size(); ++i)
+            CHECK (forBursts[i][b] >= 1.0f);
+    }
+
+    // The same rule for the reference. Mine has bursts of 12 dB; a reference that only stays
+    // as it is says nothing about how hits should stand, and mine are left as they are (they
+    // were pressed flat before, to an exponent of 0.5). A reference with lower bursts still
+    // gets its exponent under 1: all the way for bursts of 8 dB, and part of the way where
+    // the reference stands between its own floor and what counts in full.
+    const auto mine = heard (dynamic::bursts (30.0, 5, 12.0));
+    const auto against = [&] (const signals::Stereo& reference) { return exponents (solveDynamics (mine.fir, mine.tree, asReference (reference), nullptr)); };
+    const auto againstNoise = against (steadyNoise);
+    const auto againstSame = against (dynamic::noiseInBothChannels (3, 10.5, 505));
+    std::array<std::array<float, numBands>, 5> againstBursts {};
+    const std::array<double, 5> referenceHeights { 1.0, 2.0, 3.0, 6.0, 8.0 };
+    print ("bursts of 12 dB against steady noise", againstNoise);
+    print ("bursts of 12 dB against pink noise in both channels alike", againstSame);
+
+    for (size_t i = 0; i < referenceHeights.size(); ++i)
+    {
+        againstBursts[i] = against (dynamic::bursts (30.0, 41, referenceHeights[i]));
+        std::printf ("    bursts of 12 dB against bursts of %.0f dB: exponents %.3f, %.3f, %.3f, %.3f\n", referenceHeights[i], static_cast<double> (againstBursts[i][0]),
+                     static_cast<double> (againstBursts[i][1]), static_cast<double> (againstBursts[i][2]), static_cast<double> (againstBursts[i][3]));
+    }
+
+    constexpr std::array<size_t, numBands> referencePartWayAt { 3, 2, 1, 1 };
+    constexpr std::array<float, numBands> referencePartWay { 0.812f, 0.856f, 0.797f, 0.736f };      // as built
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        CHECK_MSG (sameBits (againstNoise[b], 1.0f), "band " << b + 1 << ": exponent " << againstNoise[b] << " against a reference of steady noise");
+        CHECK_MSG (sameBits (againstSame[b], 1.0f), "band " << b + 1 << ": exponent " << againstSame[b] << " against a reference of steady noise in both channels alike");
+        CHECK_MSG (sameBits (againstBursts[0][b], 1.0f), "band " << b + 1 << ": exponent " << againstBursts[0][b] << " against a reference with bursts of 1 dB");
+
+        const auto full = againstBursts[4][b], some = againstBursts[referencePartWayAt[b]][b];
+        CHECK_MSG (full <= DynamicsLayout::exponentMin (static_cast<int> (b)) + 0.05f, "band " << b + 1 << ": exponent " << full << " against a reference with bursts of 8 dB");
+        CHECK_MSG (std::abs (some - referencePartWay[b]) <= 0.05f, "band " << b + 1 << ": exponent " << some << " against a reference with bursts of " << referenceHeights[referencePartWayAt[b]]
+                                                                      << " dB (as built " << referencePartWay[b] << ": part of the way from 1 to " << full << ")");
+
+        // Nor one with less an exponent over 1.
+        for (size_t i = 0; i < referenceHeights.size(); ++i)
+            CHECK (againstBursts[i][b] <= 1.0f);
+    }
+
+    // What the floor cannot tell from hits: notes that are held together. Their beating is a
+    // level that comes and goes, and reads as much contrast as soft hits do: a pad of nine
+    // detuned sawtooths 0.65 in the low band, a triad of three sung notes 0.36 in the third.
+    // Wanted: an exponent of exactly 1 for both, as for all that only stays as it is. That is
+    // not met, and cannot be by a floor: the song of the listening clips reads 0.62 and 0.38
+    // in those bands, and twelve other measures of a band's level told the two apart no
+    // better (the notes of step 2b). Held at what was built, so that it cannot get worse
+    // unseen; the pad's low band and the triad's third stand at or near their band's limit.
+    const auto pad = dynamic::together ({ dynamic::sawtooth (110.0 * std::pow (2.0, -7.0 / 1200.0), 14.0, 0.25 / 9.0), dynamic::sawtooth (110.0, 14.0, 0.25 / 9.0),
+                                          dynamic::sawtooth (110.0 * std::pow (2.0, 6.0 / 1200.0), 14.0, 0.25 / 9.0),
+                                          dynamic::sawtooth (130.81 * std::pow (2.0, -7.0 / 1200.0), 14.0, 0.25 / 9.0), dynamic::sawtooth (130.81, 14.0, 0.25 / 9.0),
+                                          dynamic::sawtooth (130.81 * std::pow (2.0, 6.0 / 1200.0), 14.0, 0.25 / 9.0),
+                                          dynamic::sawtooth (164.81 * std::pow (2.0, -7.0 / 1200.0), 14.0, 0.25 / 9.0), dynamic::sawtooth (164.81, 14.0, 0.25 / 9.0),
+                                          dynamic::sawtooth (164.81 * std::pow (2.0, 6.0 / 1200.0), 14.0, 0.25 / 9.0) });
+    const auto triad = dynamic::together ({ dynamic::voice (130.81, 14.0, 0.25 / 3.0), dynamic::voice (164.81, 14.0, 0.25 / 3.0), dynamic::voice (196.0, 14.0, 0.25 / 3.0) });
+
+    struct Together
+    {
+        const char* name;
+        const signals::Stereo* signal;
+        std::array<float, numBands> asBuilt;
+    };
+
+    const std::array<Together, 2> held { { { "a pad of nine sawtooths", &pad, { 1.354f, 1.106f, 1.138f, 1.017f } },
+                                           { "a triad of three voices", &triad, { 1.0f, 1.0f, 2.0f, 1.0f } } } };
+
+    for (const auto& h : held)
+    {
+        const auto together = heard (*h.signal);
+        const auto contrasts = measureReference (together.fir);
+        const auto solution = solveDynamics (together.fir, together.tree, hits, nullptr);
+        const auto e = exponents (solution);
+        std::printf ("    %s against hits: exponents %.3f, %.3f, %.3f, %.3f (wanted 1 in every band; its contrast reads %.3f, %.3f, %.3f, %.3f)\n", h.name,
+                     static_cast<double> (e[0]), static_cast<double> (e[1]), static_cast<double> (e[2]), static_cast<double> (e[3]),
+                     static_cast<double> (contrasts.bands[0].contrast), static_cast<double> (contrasts.bands[1].contrast),
+                     static_cast<double> (contrasts.bands[2].contrast), static_cast<double> (contrasts.bands[3].contrast));
+
+        for (size_t b = 0; b < numBands; ++b)
+            CHECK_MSG (e[b] >= 1.0f && e[b] <= std::min (h.asBuilt[b] + 0.05f, DynamicsLayout::exponentMax (static_cast<int> (b))),
+                       h.name << ", band " << b + 1 << ": exponent " << e[b] << " for notes that are only held (as built " << h.asBuilt[b] << "; wanted 1)");
     }
 }
 

@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <random>
@@ -450,6 +451,235 @@ inline signals::Stereo dynamicProgram (double seconds, std::uint32_t seed, doubl
             signal.left[index] = static_cast<float> (envelope[index] * (signal.left[index] + bass));
             signal.right[index] = static_cast<float> (envelope[index] * (signal.right[index] + bass));
             phase = std::fmod (phase + 2.0 * signals::pi * section.note / rate, 2.0 * signals::pi);
+        }
+    }
+
+    return signal;
+}
+
+/** A held note, three ways, each with every harmonic up to 20 kHz and no more (so that nothing
+    folds back), on both channels alike and with a peak of about `peak`. What they are for: in
+    the bands above its fundamental a low note is one burst for each of its periods, and a gain
+    computer must not take those for hits.
+
+    A sawtooth: the harmonics fall off as one over their number.
+*/
+inline signals::Stereo sawtooth (double hz, double seconds, double peak = 0.25, double rate = 48000.0)
+{
+    const auto count = static_cast<size_t> (std::lround (seconds * rate));
+    const auto harmonics = static_cast<int> (std::floor (20000.0 / hz));
+
+    signals::Stereo out;
+    out.left.resize (count);
+
+    for (size_t n = 0; n < count; ++n)
+    {
+        // sin (k angle) for each k in turn, by its recurrence.
+        const auto angle = 2.0 * signals::pi * hz * static_cast<double> (n) / rate;
+        const auto twice = 2.0 * std::cos (angle);
+        double before = 0.0, now = std::sin (angle), sum = 0.0;
+
+        for (int k = 1; k <= harmonics; ++k)
+        {
+            sum += now / k;
+            const auto next = twice * now - before;
+            before = now;
+            now = next;
+        }
+
+        out.left[n] = static_cast<float> (peak * sum * 2.0 / signals::pi);
+    }
+
+    out.right = out.left;
+    return out;
+}
+
+/** A train of narrow pulses, one a period: all the harmonics equally strong, which is the
+    hardest a held note gets for a follower. As samples in double precision, peak 1.
+*/
+inline std::vector<double> pulseSamples (double hz, double seconds, double rate = 48000.0)
+{
+    const auto count = static_cast<size_t> (std::lround (seconds * rate));
+    const auto harmonics = static_cast<int> (std::floor (20000.0 / hz));
+    const auto terms = 2.0 * harmonics + 1.0;
+    std::vector<double> out (count);
+
+    for (size_t n = 0; n < count; ++n)
+    {
+        // The sum of the harmonics in closed form, a quarter of a sample off so that no sample
+        // sits on a pulse's very top; the steady part is taken out.
+        const auto x = hz * (static_cast<double> (n) + 0.25) / rate;
+        const auto denominator = terms * std::sin (signals::pi * x);
+        const auto whole = std::abs (denominator) < 1.0e-9 ? 1.0 : std::sin (signals::pi * terms * x) / denominator;
+        out[n] = (whole * terms - 1.0) / (terms - 1.0);
+    }
+
+    return out;
+}
+
+inline signals::Stereo pulseTrain (double hz, double seconds, double peak = 0.25, double rate = 48000.0)
+{
+    const auto samples = pulseSamples (hz, seconds, rate);
+
+    signals::Stereo out;
+    out.left.resize (samples.size());
+
+    for (size_t n = 0; n < samples.size(); ++n)
+        out.left[n] = static_cast<float> (peak * samples[n]);
+
+    out.right = out.left;
+    return out;
+}
+
+/** The pulse train through three resonances, one after the other (700, 1220 and 2600 Hz): a
+    sung "ah", near enough.
+*/
+inline signals::Stereo voice (double hz, double seconds, double peak = 0.25, double rate = 48000.0)
+{
+    auto samples = pulseSamples (hz, seconds, rate);
+    constexpr double formants[3][2] = { { 700.0, 130.0 }, { 1220.0, 70.0 }, { 2600.0, 160.0 } };     // where, and how wide, in Hz
+
+    for (const auto& formant : formants)
+    {
+        const auto r = std::exp (-signals::pi * formant[1] / rate);
+        const auto a1 = -2.0 * r * std::cos (2.0 * signals::pi * formant[0] / rate), a2 = r * r;
+        const auto b0 = 1.0 + a1 + a2;
+        double y1 = 0.0, y2 = 0.0;
+
+        for (auto& x : samples)
+        {
+            const auto y = b0 * x - a1 * y1 - a2 * y2;
+            y2 = y1;
+            y1 = y;
+            x = y;
+        }
+    }
+
+    // Its peak once the resonances ring steadily.
+    double highest = 0.0;
+
+    for (size_t n = samples.size() / 2; n < samples.size(); ++n)
+        highest = std::max (highest, std::abs (samples[n]));
+
+    signals::Stereo out;
+    out.left.resize (samples.size());
+
+    for (size_t n = 0; n < samples.size(); ++n)
+        out.left[n] = static_cast<float> (peak * samples[n] / highest);
+
+    out.right = out.left;
+    return out;
+}
+
+/** Several notes held together: the sum of them, each at its own share of `peak`. */
+inline signals::Stereo together (std::initializer_list<signals::Stereo> notes)
+{
+    signals::Stereo sum;
+
+    for (const auto& note : notes)
+    {
+        if (sum.left.empty())
+        {
+            sum = note;
+            continue;
+        }
+
+        const auto count = std::min (sum.left.size(), note.left.size());
+
+        for (size_t n = 0; n < count; ++n)
+        {
+            sum.left[n] += note.left[n];
+            sum.right[n] += note.right[n];
+        }
+    }
+
+    return sum;
+}
+
+/** Steady noise with both channels the same, as a bass is, falling by 0, 3 or 6 dB an octave:
+    white, pink, and brown from 25 Hz up. Of all that only stays as it is this reads the most
+    contrast: one channel's worth of noise has the most grain of its own, most of all in a
+    narrow band.
+*/
+inline signals::Stereo noiseInBothChannels (int dbAnOctave, double seconds, std::uint32_t seed, double rate = 48000.0)
+{
+    const auto count = static_cast<int> (std::lround (seconds * rate));
+    auto signal = dbAnOctave == 3 ? measure::programNoise (count, seed) : signals::noise (count, seed, 0.25);
+
+    if (dbAnOctave == 6)
+    {
+        // One pole at 25 Hz, then brought to half of full scale at its highest.
+        const auto step = 1.0 - std::exp (-2.0 * signals::pi * 25.0 / rate);
+        std::vector<double> low (signal.left.size());
+        double state = 0.0, peak = 0.0;
+
+        for (size_t n = 0; n < low.size(); ++n)
+        {
+            state += step * (static_cast<double> (signal.left[n]) - state);
+            low[n] = state;
+            peak = std::max (peak, std::abs (state));
+        }
+
+        for (size_t n = 0; n < low.size(); ++n)
+            signal.left[n] = static_cast<float> (0.5 * low[n] / peak);
+    }
+
+    signal.right = signal.left;
+    return signal;
+}
+
+/** Adds steady noise shaped like music, `downDb` under the signal's own power. */
+inline void addNoiseUnder (signals::Stereo& signal, double downDb, std::uint32_t seed)
+{
+    const auto noise = measure::programNoise (signal.size(), seed);
+    const auto powerOf = [] (const signals::Stereo& s)
+    {
+        double sum = 0.0;
+
+        for (size_t n = 0; n < s.left.size(); ++n)
+            sum += static_cast<double> (s.left[n]) * s.left[n] + static_cast<double> (s.right[n]) * s.right[n];
+
+        return sum;
+    };
+
+    const auto gain = std::sqrt (powerOf (signal) / powerOf (noise)) * std::pow (10.0, -downDb / 20.0);
+
+    for (size_t n = 0; n < signal.left.size(); ++n)
+    {
+        signal.left[n] += static_cast<float> (gain * noise.left[n]);
+        signal.right[n] += static_cast<float> (gain * noise.right[n]);
+    }
+}
+
+/** Something like a drum over a steady bed of noise: every 400 ms the noise rises by 15 dB in
+    1 ms and dies away again, 60 dB down after 80 ms. `hits` is given the sample each begins at.
+*/
+inline signals::Stereo drumHits (double seconds, std::uint32_t seed, std::vector<int>& hits, double rate = 48000.0)
+{
+    const auto count = static_cast<int> (std::lround (seconds * rate));
+    auto signal = measure::programNoise (count, seed, 0.03);
+    const auto every = static_cast<int> (std::lround (0.4 * rate));
+    const auto rise = static_cast<int> (std::lround (0.001 * rate));
+    const auto length = static_cast<int> (std::lround (0.08 * rate));
+    const auto top = std::pow (10.0, 15.0 / 20.0);
+    const auto dyingAway = 0.08 * rate / std::log (1000.0);
+
+    hits.clear();
+
+    for (int n = every; n < count; ++n)
+    {
+        const auto at = n % every;
+
+        if (at == 0)
+            hits.push_back (n);
+
+        if (at < length)
+        {
+            const auto envelope = at < rise ? static_cast<double> (at) / rise : std::exp (-(at - rise) / dyingAway);
+            const auto gain = 1.0 + (top - 1.0) * envelope;
+            const auto index = static_cast<size_t> (n);
+            signal.left[index] = static_cast<float> (signal.left[index] * gain);
+            signal.right[index] = static_cast<float> (signal.right[index] * gain);
         }
     }
 

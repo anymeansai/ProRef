@@ -17,6 +17,12 @@
     for the first and stage 2's exponent for the second, both by trying them on the gain computer
     the audio thread runs (BandDynamics) and measuring what comes out.
 
+    The plug-in's gain computers have been running long before a stretch begins. So everything
+    here is measured and tried with one that is warm, my mix and the reference alike: before a
+    stretch's first cell it is given the stretch's own first two seconds to hear, backwards. And
+    an exponent is solved only where a band has sudden moves of its own, on both sides: for a
+    band that only stays as it is (noise, a held note), mine or the reference's, it is exactly 1.
+
     Own design; see docs/BUILD_PLAN.md, 2.7. Nothing here is for the audio thread.
 */
 namespace proref::dsp

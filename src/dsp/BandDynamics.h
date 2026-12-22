@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 /** The gain computer of the dynamics match: for each of the four bands, the gain that makes its
     level move the way the reference's does.
@@ -14,6 +15,12 @@
     moved (a fast follower against a slow one) and lets sudden moves through more, or less: that
     is what makes the hits stand out as the reference's do. A make-up gain then keeps the band as
     loud as it was, on the whole.
+
+    A held note is not a row of hits. In the upper bands a low note arrives as one burst for each
+    of its periods, and a follower quick enough for a drum would go up and down with every one of
+    them, and the gain with it. So the fast follower keeps to the highest it has stood within the
+    last period of the lowest bass note, and the slow one follows that: a hit is met as quickly
+    as ever, and a note that is held leaves the gain standing still.
 
     Nothing here works on single samples. A band's power is summed up over cells of 32 samples
     (64 and 128 at the higher rates), and there is one gain for each cell. The solver, which works
@@ -149,12 +156,20 @@ public:
         it has moved. A cell that is not a number counts as silence, and one that stands more
         than 40 dB over the anchor as 40 dB over it: whatever comes in, the band is itself
         again a few seconds later.
+
+        The anchor may be another one from one cell to the next, as it is when a program
+        arrives or a new match replaces the old: the band goes on from where it stands, read
+        against the new anchor, and does not start again. A band that has no program yet is
+        listened to with an anchor of 0 dBFS (a BandProgram as it is made), so that it has
+        been running when its program arrives; an anchor far under the band would not do,
+        since nothing counts as louder than 40 dB over the anchor.
     */
     void listen (float up, float down, float anchorDb) noexcept;
 
     /** What listen() last found. The level is in dB against the anchor, slowed by the band's
         attack and release and kept within the curve's ends; the contrast is the fast follower
-        over the slow one, in dB.
+        (held at the highest it stood in the last 26 ms, in all bands but the low one) over the
+        slow one, which follows it, in dB.
     */
     float getLevelDb() const noexcept       { return levelDb; }
     float getContrastDb() const noexcept    { return contrastDb; }
@@ -177,11 +192,35 @@ private:
         double step = 1.0, state = 0.0;
     };
 
+    /** The highest a reading has stood over the last so-many cells. Only the cells that could
+        still become the highest are kept, the oldest first and each lower than the one before
+        it: a cell is put in once and taken out once, so nothing is ever looked through, however
+        long the stretch.
+    */
+    struct Highest
+    {
+        static constexpr int capacity = 64;         // cells: 26 ms are 39 of them at the most
+
+        void prepare (int cells) noexcept;
+        void reset() noexcept;
+        double process (double x) noexcept;
+
+    private:
+        std::array<double, capacity> value {};
+        std::array<std::uint32_t, capacity> at {};  // the cell each was heard in
+        std::uint32_t span = 1, now = 0;            // (counted round and round: only differences are read)
+        int first = 0, count = 0;
+    };
+
     std::array<OnePole, 3> levelSmoothers;          // before the level is read
     std::array<OnePole, 3> contrastSmoothers;       // before the followers
     OnePole fast, slow;                             // the two followers stage 2 compares
+    Highest highest;                                // of the fast follower, over one period of the lowest note
+    double held = 0.0;                              // the fast follower as stage 2 reads it: kept up, then let down
+    double letDown = 1.0;                           // how much of the way down it goes in a cell
     double attack = 1.0, release = 1.0;             // of the level, in dB
-    double level = 0.0;                             // the level after its attack and release
+    double level = 0.0;                             // the level after its attack and release, in dB against the anchor
+    double levelInDbfs = 0.0;                       // the same against full scale and kept to no curve's ends: for another anchor
     float previousUp = 0.0f;
     float floorAnchorDb = 0.0f;                     // the anchor that `floor` was worked out for
     double floor = 1.0e-4;                          // what both followers stand on: 40 dB under the anchor

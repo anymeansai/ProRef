@@ -1,6 +1,7 @@
 #include "DynamicsSolve.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <numeric>
@@ -28,6 +29,11 @@ namespace
     constexpr double absoluteGate = 1.0e-7;
     constexpr double relativeGate = 1.0e-4;
 
+    // What a gain computer is given to hear before a stretch's first cell: this much of the
+    // stretch's own beginning, backwards. Four of the slow follower's half seconds, and eight
+    // of the longest release: what is left of having started from nothing is under 2 % of it.
+    constexpr double warmUpSeconds = 2.0;
+
     // Two spreads of levels are compared from the 5th to the 95th hundredth.
     constexpr int firstHundredth = 5, lastHundredth = 95;
 
@@ -46,6 +52,32 @@ namespace
     constexpr double exponentCloseEnough = 0.02;    // of the reference's contrast
     constexpr double smallestExponentStep = 1.0e-4;
     constexpr double deadZone = 0.10, deadZoneRamp = 0.10;
+
+    // Stage 2 scales the sudden moves that are there. A band that only stays as it is (noise,
+    // a held note) has next to none, and the reference's contrast over next to none is a large
+    // number that says nothing: the exponent ran to its limit on it and made the grain of the
+    // noise louder. So an exponent is solved only where a band has contrast of its own, on
+    // both sides: under the first figure there is none, from the second it counts in full,
+    // and in between it comes in by degrees.
+    //
+    // Where the figures stand, band by band, measured as a reference is (step 2b). Steady
+    // noise reads the most when both channels carry the same, as a bass does: pink noise up to
+    // 0.49 in the low band, noise that falls 6 dB an octave up to 0.27 in the second (white,
+    // pink and brown, 40 seeds each, 10.5 and 30 s, at 48 and 44.1 kHz), and 0.13 and 0.04 in
+    // the upper two. Held notes, alone or over noise, read no more than 0.08, and noise with
+    // bursts of only 1 dB 0.35, 0.19, 0.13 and 0.11. Each floor stands a tenth or more over
+    // the highest of these. Bursts of 6 dB read 0.58 to 0.65, the plan's programme 1.1 to 1.3
+    // (0.59 to 0.82 once compressed 3:1), and the song of the listening clips 0.62, 0.47, 0.38
+    // and 1.75 at the least. The low band is narrow, so its noise has the most grain of its
+    // own and leaves the least room: bursts of 6 dB and the song's low band lie between its
+    // two figures, and count in part.
+    //
+    // What the floor cannot tell from hits is the slow beating of notes that are held
+    // together: a pad of detuned voices reads 0.65 in the low band, a held triad 0.36 in the
+    // third, as much as music with hits in it does. No measure of the level alone tells the
+    // two apart (twelve were tried), so such a band still gets an exponent.
+    constexpr std::array<double, numBands> contrastFloor { 0.54, 0.30, 0.16, 0.12 };
+    constexpr std::array<double, numBands> contrastInFull { 0.66, 0.46, 0.32, 0.30 };
 
     // The make-up: how often one tenth of the Amount is played again with its make-up in place.
     constexpr int mostMakeUpTries = 8;
@@ -95,6 +127,7 @@ namespace
         int window = 0, hop = 0;                    // in cells
         std::vector<int> starts;                    // the first cell of each window that counts
         std::vector<char> counted;                  // for each cell: is it in a window that counts?
+        size_t tailFrom = 0;                        // the cells from here on sound too (see powerThatSounds)
         std::vector<double> levels;                 // of those windows, in dB against the mean, lowest first
         double mean = 0.0;                          // their mean power
         double anchorDb = anchorLowDb;              // the same in dB, as it is saved
@@ -124,6 +157,7 @@ namespace
         runningTotal (up, down, total);
         const auto cells = static_cast<int> (total.size()) - 1;
         m.counted.assign (static_cast<size_t> (cells), 0);
+        m.tailFrom = static_cast<size_t> (cells);
 
         std::vector<int> starts;
         std::vector<double> powers;
@@ -170,6 +204,11 @@ namespace
 
         for (const auto start : m.starts)
             std::fill_n (m.counted.begin() + start, m.window, char { 1 });
+
+        // Past the last window of all there are a few cells left, too few for a window of their
+        // own: no window says whether they count. They go with that last window.
+        if (m.starts.back() + m.hop + m.window > cells)
+            m.tailFrom = static_cast<size_t> (m.starts.back() + m.window);
 
         m.seconds = static_cast<double> (m.starts.size()) * m.hop / cellRate;
 
@@ -243,17 +282,60 @@ namespace
     struct Heard
     {
         std::vector<float> level, contrast;
+        std::array<float, 2> levelBefore {}, contrastBefore {};     // of the two cells before the first: the end of the warming
+        bool warmed = false;
     };
 
-    void listenTo (const std::vector<float>& up, const std::vector<float>& down, double anchorDb,
-                   double cellRate, int band, Heard& heard)
+    /** Listens to a band the way the plug-in does: with a gain computer that has been running
+        all along. The plug-in's is never new when a stretch begins, and one that started from
+        nothing here would spend the first second or two of every stretch coming to its
+        bearings, so that the make-up and the contrast were worked out for a start that is
+        never played (on twelve seconds, with the exponent at a limit, a band then played up to
+        0.6 dB off the power it was given).
+
+        So before the first cell it is given the stretch's own first two seconds to hear,
+        backwards: what came before is taken to have been like what comes first, and to have
+        led up to it without a seam. (The stretch's end would do as well for the make-up, but
+        a stretch that ends loud and begins quiet would then begin with a drop that is not in
+        the music, and that one drop would be read as contrast.) Only the cells that count are
+        heard, so that a stretch that begins with a pause is warmed with sound like any other.
+        Both sides are listened to this way, and so is everything that is played and listened
+        to again. A stretch with nothing in it that counts is started as the gain computer
+        starts by itself.
+    */
+    void listenTo (const std::vector<float>& up, const std::vector<float>& down, const std::vector<char>& counted,
+                   double anchorDb, double cellRate, int band, Heard& heard)
     {
         const auto cells = std::min (up.size(), down.size());
         heard.level.resize (cells);
         heard.contrast.resize (cells);
+        heard.levelBefore.fill (0.0f);
+        heard.contrastBefore.fill (0.0f);
 
         BandDynamics dynamics;
         dynamics.prepareForCells (cellRate, band);
+
+        // On from the beginning until two seconds of cells that count have been passed, and
+        // back from there. A cell heard backwards has its two sums the other way round: what
+        // rose through it falls.
+        const auto within = std::min (cells, counted.size());
+        const auto wanted = static_cast<size_t> (std::lround (warmUpSeconds * cellRate));
+        size_t until = 0, found = 0;
+
+        while (until < within && found < wanted)
+            found += counted[until++] != 0 ? size_t { 1 } : size_t { 0 };
+
+        for (auto k = until; k-- > 0;)
+        {
+            if (counted[k] != 0)
+            {
+                dynamics.listen (down[k], up[k], static_cast<float> (anchorDb));
+                heard.levelBefore = { heard.levelBefore[1], dynamics.getLevelDb() };
+                heard.contrastBefore = { heard.contrastBefore[1], dynamics.getContrastDb() };
+            }
+        }
+
+        heard.warmed = found >= 2;
 
         for (size_t k = 0; k < cells; ++k)
         {
@@ -289,9 +371,17 @@ namespace
         return std::sqrt (std::max (0.0, squares / static_cast<double> (count) - mean * mean)) / decibelsPerNeper;
     }
 
+    /** How far a contrast counts as a band's own, 0 to 1. */
+    double ownContrast (double contrast, int band) noexcept
+    {
+        const auto b = static_cast<size_t> (std::clamp (band, 0, numBands - 1));
+        return std::clamp ((contrast - contrastFloor[b]) / (contrastInFull[b] - contrastFloor[b]), 0.0, 1.0);
+    }
+
     /** What a band's cells are once a program has been played on them. As BandDynamics says:
         the gain from one cell is reached by a straight line across the next, so a cell is
-        played at the mean of the two gains before it, near enough.
+        played at the mean of the two gains before it, near enough. The first two cells have
+        theirs from the end of the warming: the program has been playing all along too.
     */
     void play (const std::vector<float>& up, const std::vector<float>& down, const Heard& heard,
                const BandProgram& program, float amount, bool tree,
@@ -303,9 +393,15 @@ namespace
 
         float before = 1.0f, twoBefore = 1.0f;      // the gains from the last cell and the one before it
 
+        if (heard.warmed)
+        {
+            twoBefore = gainFromDb (BandDynamics::gainFor (heard.levelBefore[0], heard.contrastBefore[0], program, amount, tree));
+            before = gainFromDb (BandDynamics::gainFor (heard.levelBefore[1], heard.contrastBefore[1], program, amount, tree));
+        }
+
         for (size_t k = 0; k < cells; ++k)
         {
-            const auto gain = k < 2 ? 1.0f : 0.5f * (twoBefore + before);
+            const auto gain = 0.5f * (twoBefore + before);
             upOut[k] = up[k] * gain * gain;
             downOut[k] = down[k] * gain * gain;
 
@@ -326,6 +422,23 @@ namespace
             const auto start = static_cast<size_t> (of.starts[i]);
             powers[i] = (total[start + static_cast<size_t> (of.window)] - total[start]) / of.window;
         }
+    }
+
+    /** The power of all that sounds in a band, every cell taken once: the cells of the windows
+        that count, and the few past the last window when that one counts. (The mean of the
+        windows is not this: they overlap by half, so the first and the last 25 ms of every run
+        of them weigh half as much as the rest, and what follows the last window nothing.)
+    */
+    double powerThatSounds (const std::vector<float>& up, const std::vector<float>& down, const Measured& of) noexcept
+    {
+        const auto cells = std::min (std::min (up.size(), down.size()), of.counted.size());
+        double sum = 0.0;
+
+        for (size_t k = 0; k < cells; ++k)
+            if (of.counted[k] != 0 || k >= of.tailFrom)
+                sum += static_cast<double> (up[k]) + static_cast<double> (down[k]);
+
+        return sum;
     }
 
     double meanOf (const std::vector<double>& values) noexcept
@@ -392,7 +505,7 @@ namespace
             : up (upToUse), down (downToUse), cellRate (cellsPerSecond), band (bandToSolve),
               mine (measured), reference (referenceToMatch), shouldStop (stop)
         {
-            listenTo (up, down, mine.anchorDb, cellRate, band, heard);
+            listenTo (up, down, mine.counted, mine.anchorDb, cellRate, band, heard);
 
             // The running total of the level, for its mean over any window.
             levelTotal.resize (heard.level.size() + 1);
@@ -442,7 +555,7 @@ namespace
             program.anchorDb[1] = static_cast<float> (tree.anchorDb);
 
             Heard treeHeard;
-            listenTo (treeUp, treeDown, tree.anchorDb, cellRate, band, treeHeard);
+            listenTo (treeUp, treeDown, tree.counted, tree.anchorDb, cellRate, band, treeHeard);
             return solveMakeUp (program, treeUp, treeDown, treeHeard, tree, true);
         }
 
@@ -691,7 +804,7 @@ namespace
             windowPowers (upOut, downOut, mine, total, powers);
 
             // The output is listened to as my mix was: against its own level.
-            listenTo (upOut, downOut, decibels (meanOf (powers)), cellRate, band, heardOut);
+            listenTo (upOut, downOut, mine.counted, decibels (meanOf (powers)), cellRate, band, heardOut);
             return contrastOf (heardOut.contrast, mine.counted);
         }
 
@@ -704,6 +817,14 @@ namespace
             const auto lowest = static_cast<double> (Layout::exponentMin (band));
             const auto highest = static_cast<double> (Layout::exponentMax (band));
             const auto wanted = static_cast<double> (reference.contrast);
+            program.exponent = 1.0f;
+
+            // Only where both sides have sudden moves of their own: mine as I gave it, before
+            // the curve, and the reference's, both measured the same way.
+            const auto own = ownContrast (contrastOf (heard.contrast, mine.counted), band) * ownContrast (wanted, band);
+
+            if (! (own > 0.0))
+                return true;
 
             if (stopped())
                 return false;
@@ -765,12 +886,13 @@ namespace
                 }
             }
 
-            program.exponent = static_cast<float> (std::clamp (rounded (1.0 + weight * (best - 1.0), perExponent), lowest, highest));
+            program.exponent = static_cast<float> (std::clamp (rounded (1.0 + weight * own * (best - 1.0), perExponent), lowest, highest));
             return true;
         }
 
-        /** The make-up for every tenth of the Amount: what brings the band's mean power back to
-            what it was, with the curve and the exponent scaled as that Amount scales them.
+        /** The make-up for every tenth of the Amount: what brings the power of all that sounds
+            in the band back to what it was, with the curve and the exponent scaled as that
+            Amount scales them.
         */
         bool solveMakeUp (BandProgram& program, const std::vector<float>& bandUp, const std::vector<float>& bandDown,
                           const Heard& bandHeard, const Measured& measured, bool tree)
@@ -781,6 +903,12 @@ namespace
             // At unity nothing changes the band, at any Amount.
             if (isLevel (program.curve) && ! (program.exponent < 1.0f || program.exponent > 1.0f))
                 return true;
+
+            // What is kept is the power of all of the band that sounds, every cell once, as
+            // it is played. Not the mean of the windows that the levels are taken from: those
+            // overlap by half, so the first and the last 25 ms of a stretch weigh half, and a
+            // stretch that began or ended on a hit was left up to 0.18 dB off its power.
+            const auto before = powerThatSounds (bandUp, bandDown, measured);
 
             for (int j = 1; j < Layout::amountPoints; ++j)
             {
@@ -800,9 +928,8 @@ namespace
                         return false;
 
                     play (bandUp, bandDown, bandHeard, program, amount, tree, upOut, downOut);
-                    windowPowers (upOut, downOut, measured, total, powers);
 
-                    const auto lacking = decibels (measured.mean) - decibels (meanOf (powers));
+                    const auto lacking = decibels (before) - decibels (powerThatSounds (upOut, downOut, measured));
                     const auto next = static_cast<float> (rounded (std::clamp (static_cast<double> (makeUp) + lacking, -makeUpLimitDb, makeUpLimitDb), perDb));
                     const auto settled = std::abs (next - makeUp) < 0.5f / static_cast<float> (perDb);
                     makeUp = next;
@@ -959,7 +1086,7 @@ ReferenceDynamics measureReference (const LevelSeries& firSeries)
         }
 
         Heard heard;
-        listenTo (up, down, measured.anchorDb, firSeries.cellRate, b, heard);
+        listenTo (up, down, measured.counted, measured.anchorDb, firSeries.cellRate, b, heard);
 
         band.contrast = static_cast<float> (std::min (rounded (contrastOf (heard.contrast, measured.counted), perExponent), contrastLimit));
         band.seconds = static_cast<float> (std::min (rounded (measured.seconds, 10.0), secondsLimit));

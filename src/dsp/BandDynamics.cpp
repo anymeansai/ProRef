@@ -18,6 +18,19 @@ namespace
     constexpr double levelSmoothMs = 12.0;
     constexpr double slowMs = 500.0;
 
+    /** How long the fast follower keeps to the highest it has stood, in milliseconds. Above the
+        low band a pitched note arrives as one burst a period (the upper harmonics of a bass, a
+        voice, a brass note all do), and a follower of 5 ms reads each burst as a hit: on a note
+        at 55 Hz the gain went up and down by as much as 9 dB within every period, which is
+        heard as a rasp on the note and on everything else in the band. Kept at its highest for
+        26 ms, a little over one period of the lowest string of a bass (41.2 Hz, 24.3 ms), the
+        follower stands still through a held note and still meets a drum as quickly as it did:
+        it rises as before and comes down 26 ms later than before. Lower notes than that are
+        followed again by degrees, not at once. The low band holds nothing: all it has of a
+        note is the fundamental, whose power does not move through the period.
+    */
+    constexpr std::array<double, BandLayout::numBands> holdMs { 0.0, 26.0, 26.0, 26.0 };
+
     /** What is heard of a cell lies within this of the band's own level, either way. Under it
         the two followers stand on a floor, so that the hiss in a pause is not taken for music
         coming and going. Over it a cell counts as no louder than that: nothing in music stands
@@ -76,6 +89,43 @@ bool CellMeter::add (float power) noexcept
 }
 
 //==============================================================================
+void BandDynamics::Highest::prepare (int cells) noexcept
+{
+    span = static_cast<std::uint32_t> (std::clamp (cells, 1, capacity));
+    reset();
+}
+
+void BandDynamics::Highest::reset() noexcept
+{
+    first = count = 0;
+    now = 0;
+}
+
+double BandDynamics::Highest::process (double x) noexcept
+{
+    // The oldest leaves once it is `span` cells old. (Never more than one in a cell: no two
+    // were heard in the same one.)
+    if (count > 0 && now - at[static_cast<size_t> (first)] >= span)
+    {
+        first = (first + 1) % capacity;
+        --count;
+    }
+
+    // Whatever is no higher than the newcomer can never be the highest again: it is older, and
+    // will be gone first.
+    while (count > 0 && value[static_cast<size_t> ((first + count - 1) % capacity)] <= x)
+        --count;
+
+    const auto place = static_cast<size_t> ((first + count) % capacity);
+    value[place] = x;
+    at[place] = now;
+    ++count;
+    ++now;
+
+    return value[static_cast<size_t> (first)];
+}
+
+//==============================================================================
 void BandDynamics::prepare (double sampleRate, int band)
 {
     prepareForCells (Layout::cellRate (sampleRate), band);
@@ -93,6 +143,8 @@ void BandDynamics::prepareForCells (double cellsPerSecond, int band)
 
     fast.step = stepFor (fastMs[b], cellsPerSecond);
     slow.step = stepFor (slowMs, cellsPerSecond);
+    highest.prepare (static_cast<int> (std::lround (holdMs[b] * 0.001 * cellsPerSecond)));
+    letDown = holdMs[b] > 0.0 ? fast.step : 1.0;
     attack = stepFor (attackMs[b], cellsPerSecond);
     release = stepFor (releaseMs[b], cellsPerSecond);
 
@@ -103,7 +155,7 @@ void BandDynamics::reset() noexcept
 {
     fresh = true;
     previousUp = 0.0f;
-    level = 0.0;
+    level = levelInDbfs = 0.0;
     levelDb = contrastDb = 0.0f;
 }
 
@@ -115,7 +167,9 @@ void BandDynamics::listen (float up, float down, float anchor) noexcept
     const auto anchorDb = anchor > Layout::anchorMinDb ? std::min (anchor, Layout::anchorMaxDb) : Layout::anchorMinDb;
 
     // Worked out again only when the anchor is another one: it hardly ever is.
-    if (fresh || anchorDb < floorAnchorDb || anchorDb > floorAnchorDb)
+    const auto anotherAnchor = ! fresh && (anchorDb < floorAnchorDb || anchorDb > floorAnchorDb);
+
+    if (fresh || anotherAnchor)
     {
         floorAnchorDb = anchorDb;
         floor = std::pow (10.0, 0.1 * (static_cast<double> (anchorDb) - reachAboutAnchorDb));
@@ -141,7 +195,9 @@ void BandDynamics::listen (float up, float down, float anchor) noexcept
         for (auto& smoother : contrastSmoothers)
             smoother.state = power;
 
-        fast.state = slow.state = power;
+        fast.state = slow.state = held = power;
+        highest.reset();
+        highest.process (power);
     }
     else
     {
@@ -153,24 +209,48 @@ void BandDynamics::listen (float up, float down, float anchor) noexcept
         for (auto& smoother : contrastSmoothers)
             calmed = smoother.process (calmed);
 
-        fast.process (calmed);
-        slow.process (calmed);
+        // The fast follower rises as it always did. What stage 2 reads of it is the highest it
+        // has stood within the last period of the lowest note, let down from there no faster
+        // than the follower falls by itself (the highest of a stretch comes down in steps): a
+        // note that is held is one level, not a hit for each of its periods. The slow follower
+        // follows that same reading, so that a sound that stays as it is has no contrast at
+        // all, whatever its shape within the period. (In the low band, which holds nothing,
+        // the reading is the fast follower itself.)
+        const auto top = highest.process (fast.process (calmed));
+        held = top >= held ? top : held + letDown * (top - held);
+        slow.process (held);
     }
 
     // Stage 1 reads the level in dB against the band's own. It is kept to the curve's ends
     // before it is slowed, so that after a silence it has 40 dB to come back from and no more.
-    const auto now = std::clamp (10.0 * std::log10 (smoothed) - static_cast<double> (anchorDb),
-                                 static_cast<double> (Layout::curveLowDb), static_cast<double> (Layout::curveHighDb));
+    const auto lowEnd = static_cast<double> (Layout::curveLowDb), highEnd = static_cast<double> (Layout::curveHighDb);
+    const auto inDbfs = 10.0 * std::log10 (smoothed);
+    const auto now = std::clamp (inDbfs - static_cast<double> (anchorDb), lowEnd, highEnd);
 
     if (fresh)
+    {
         level = now;
+        levelInDbfs = inDbfs;
+    }
     else
+    {
+        // Another anchor (a program has arrived, or a new match has replaced the old one): the
+        // band has not stopped sounding, and its level is where it was. What was kept against
+        // the old anchor cannot say where: it was held to that anchor's curve, and a band that
+        // stood under its lower end (as a quiet band does against the 0 dBFS of no program at
+        // all) would be read 40 dB under an anchor that is gone. So the level is also kept
+        // against full scale, slowed the same way and held to nothing, and is read from there.
+        if (anotherAnchor)
+            level = std::clamp (levelInDbfs - static_cast<double> (anchorDb), lowEnd, highEnd);
+
         level += (now > level ? attack : release) * (now - level);
+        levelInDbfs += (inDbfs > levelInDbfs ? attack : release) * (inDbfs - levelInDbfs);
+    }
 
     levelDb = static_cast<float> (level);
 
     // Stage 2 reads how far the last few milliseconds stand above (or below) the last half second.
-    contrastDb = static_cast<float> (10.0 * std::log10 ((fast.state + floor) / (slow.state + floor)));
+    contrastDb = static_cast<float> (10.0 * std::log10 ((held + floor) / (slow.state + floor)));
     fresh = false;
 }
 
