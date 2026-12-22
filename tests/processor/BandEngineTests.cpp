@@ -387,10 +387,28 @@ PROREF_TEST (bandEnginePlaysAProgramAsTheSolverPlayedIt)
     const auto input = dynamic::steppedNoise (6.0, 3);
     auto program = compressor (0.5f, 1.6f, -34.0f);
 
+    // A program has two of each band's own level and of its make-up: one as the linear-phase
+    // split has the band, one as the tree has it. The solver finds them apart, and here they
+    // are apart by far more than it ever finds them, so that an engine which read the wrong
+    // split's in either mode would play something else than the solver did.
+    auto oneSplitOnly = program;
+
     for (size_t b = 0; b < program.bands.size(); ++b)
-        for (auto& table : program.bands[b].makeUp)
-            for (size_t k = 0; k < table.size(); ++k)
-                table[k] = 0.15f * static_cast<float> (k) * (b % 2 == 0 ? 1.0f : -0.6f);
+    {
+        auto& band = program.bands[b];
+
+        for (size_t k = 0; k < band.makeUp[0].size(); ++k)
+        {
+            band.makeUp[0][k] = 0.15f * static_cast<float> (k) * (b % 2 == 0 ? 1.0f : -0.6f);
+            band.makeUp[1][k] = -0.5f * band.makeUp[0][k] + 0.05f * static_cast<float> (k);
+        }
+
+        band.anchorDb[1] += 3.0f;
+
+        // The same program with the tree given the linear-phase split's numbers.
+        oneSplitOnly.bands[b].makeUp[0] = band.makeUp[0];
+        oneSplitOnly.bands[b].makeUp[1] = band.makeUp[0];
+    }
 
     for (const auto amount : { 1.0f, 0.4f })
     {
@@ -418,6 +436,11 @@ PROREF_TEST (bandEnginePlaysAProgramAsTheSolverPlayedIt)
             // And the program is doing something, so that the two being alike says something.
             const auto dry = lowLatency ? input : delayedBy (input, late);
             CHECK_GREATER (largestDifference (player.output, shift, dry, shift, count), 0.02);
+
+            // So are the tree's own numbers: with the other split's in their place, Low latency
+            // is played quite differently.
+            if (lowLatency)
+                CHECK_GREATER (largestDifference (wanted, 0, dynamic::played (input, oneSplitOnly, amount, true), 0, count), 0.02);
         }
     }
 }
@@ -1201,79 +1224,113 @@ PROREF_TEST (bandEngineNeverAllocatesOnTheAudioThread)
 {
     const auto input = dynamic::steppedNoise (6.0, 15);
     auto work = input;
-    Player player;
     int position = 0;
 
-    // Whatever the engine is told between two stretches, the stretch itself asks for no memory.
-    const auto playCounted = [&] (int count)
+    // What the engine does with a program it has finished with is the new thing here: it hands
+    // it back for another thread to free. So what is given back is counted as well as what is
+    // asked for. The audio thread does neither, and no program is lost on the way.
     {
-        const juce::ScopedNoDenormals noDenormals;
-        const test::AllocationCount allocations;
+        Player player;
 
-        for (int done = 0; done < count; done += 512)
+        // Whatever the engine is told between two stretches, the stretch itself asks for no
+        // memory and gives none back. (Counted before it is checked: the check itself may ask.)
+        const auto quiet = [&] (int count, const char* when)
         {
-            auto* l = work.left.data() + position + done;
-            auto* r = work.right.data() + position + done;
+            int asked = 0, givenBack = 0;
 
-            if (player.locked)
-                player.engine.processLocked (l, r, 512, player.lowLatency);
-            else
-                player.engine.process (l, r, 512, player.lowLatency, player.bypass, player.controls);
+            {
+                const juce::ScopedNoDenormals noDenormals;
+                const test::AllocationCount memory;
+
+                for (int done = 0; done < count; done += 512)
+                {
+                    auto* l = work.left.data() + position + done;
+                    auto* r = work.right.data() + position + done;
+
+                    if (player.locked)
+                        player.engine.processLocked (l, r, 512, player.lowLatency);
+                    else
+                        player.engine.process (l, r, 512, player.lowLatency, player.bypass, player.controls);
+                }
+
+                asked = memory.count();
+                givenBack = memory.frees();
+            }
+
+            position += count;
+            CHECK_MSG (asked == 0 && givenBack == 0, when << ": " << asked << " allocations and " << givenBack << " frees on the audio thread");
+        };
+
+        quiet (10240, "no program yet");
+        player.give (compressor (0.5f, 1.5f, -34.0f));
+        quiet (10240, "a program arrives");
+        player.give (plainGains ({ 3.0f, -3.0f, 3.0f, -3.0f }));
+        quiet (10240, "another takes over");
+        player.lowLatency = true;
+        quiet (10240, "the other mode");
+        player.give (compressor (0.5f, 1.5f, -34.0f));
+        player.controls.dynamicsOn = false;
+        quiet (10240, "another program, and the key off");
+        player.lowLatency = false;
+        player.bypass = true;
+        quiet (10240, "the mode back, bypassed");
+        player.bypass = false;
+        player.controls.dynamicsOn = true;
+        player.clear();
+        quiet (10240, "cleared");
+        player.locked = true;
+        quiet (10240, "locked");
+        player.locked = false;
+        player.give (plainGains ({ 3.0f, -3.0f, 3.0f, -3.0f }));
+        quiet (10240, "unlocked, with a program");
+
+        int inReset = 0, freedInReset = 0;
+
+        {
+            const test::AllocationCount memory;
+            player.engine.reset();
+            inReset = memory.count();
+            freedInReset = memory.frees();
         }
 
-        position += count;
-        return allocations.count();
-    };
-
-    CHECK (playCounted (10240) == 0);                           // no program yet
-    player.give (compressor (0.5f, 1.5f, -34.0f));
-    CHECK (playCounted (10240) == 0);                           // one arrives
-    player.give (plainGains ({ 3.0f, -3.0f, 3.0f, -3.0f }));
-    CHECK (playCounted (10240) == 0);                           // another takes over
-    player.lowLatency = true;
-    CHECK (playCounted (10240) == 0);                           // the other mode
-    player.give (compressor (0.5f, 1.5f, -34.0f));
-    player.controls.dynamicsOn = false;
-    CHECK (playCounted (10240) == 0);
-    player.lowLatency = false;
-    player.bypass = true;
-    CHECK (playCounted (10240) == 0);                           // and back, bypassed
-    player.bypass = false;
-    player.controls.dynamicsOn = true;
-    player.clear();
-    CHECK (playCounted (10240) == 0);                           // cleared
-    player.locked = true;
-    CHECK (playCounted (10240) == 0);                           // locked
-    player.locked = false;
-    player.give (plainGains ({ 3.0f, -3.0f, 3.0f, -3.0f }));
-    CHECK (playCounted (10240) == 0);                           // and unlocked again
-
-    // (Counted before it is checked: the check itself may ask for memory.)
-    int inReset = 0;
-
-    {
-        const test::AllocationCount allocations;
-        player.engine.reset();
-        inReset = allocations.count();
+        CHECK (inReset == 0 && freedInReset == 0);
+        quiet (10240, "after a reset");
     }
 
-    CHECK (inReset == 0);
+    // Many programs, with nobody collecting in between but the giving itself, on an engine of
+    // their own that is made and gone again while everything on this thread is counted. The
+    // audio thread still asks for nothing and gives nothing back; and once the engine is gone,
+    // all that was asked for has been given back: no program was dropped on the way.
+    int made = 0, givenBack = 0, onTheAudioThread = 0;
 
-    CHECK (playCounted (10240) == 0);
-
-    // Many programs with nobody collecting in between but the giving itself: none is lost, and
-    // the audio thread still asks for nothing.
-    for (int i = 0; i < 200; ++i)
     {
-        if (i % 3 == 2)
-            player.clear();
-        else
-            player.give (plainGains ({ static_cast<float> (i % 5), 0.0f, 0.0f, 0.0f }));
+        const juce::ScopedNoDenormals noDenormals;
+        const test::AllocationCount memory;
 
-        CHECK (playCounted (512) == 0);
+        {
+            Player player;
+
+            for (int i = 0; i < 200; ++i)
+            {
+                if (i % 3 == 2)
+                    player.clear();
+                else
+                    player.give (plainGains ({ static_cast<float> (i % 5), 0.0f, 0.0f, 0.0f }));
+
+                const auto before = memory.count() + memory.frees();
+                player.engine.process (work.left.data() + position, work.right.data() + position, 512, false, false, player.controls);
+                onTheAudioThread += memory.count() + memory.frees() - before;
+                position += 512;
+            }
+        }
+
+        made = memory.count();
+        givenBack = memory.frees();
     }
 
-    player.engine.collect();
+    CHECK_MSG (onTheAudioThread == 0, onTheAudioThread << " allocations and frees on the audio thread while programs came and went");
+    CHECK_MSG (made >= 200 && made == givenBack, made << " allocations and " << givenBack << " frees from the engine's making to its end");
+    CHECK (position <= work.size());
     CHECK (allFinite (work));
 }
 
@@ -1394,9 +1451,26 @@ PROREF_TEST (lockedBandEngineIsItsInputAndStartsWithoutAClick)
             const auto limit = static_cast<float> (signals::dbToGain (0.0) * 2.0 * signals::pi * frequency / rate);
             CHECK_LESS (largestStep (player.output, late + 1, 96000), limit * 1.05f + 0.002f);
 
+            // The window is shown them while they are heard, and nothing from the first locked
+            // block on: a plug-in that has gone locked does not go on showing its last gains.
+            auto shown = 0.0f;
+
+            for (const auto gain : player.engine.getGainsDb())
+                shown = std::max (shown, std::abs (gain));
+
+            CHECK_GREATER (shown, 5.9f);
+
             player.locked = true;
+            player.play (input, 512);
+
+            for (const auto gain : player.engine.getGainsDb())
+                CHECK_NEAR (gain, 0.0, 0.0);
+
             player.playRest (input);
             CHECK (sameBits (player.output, 96000, dry, 96000, input.size() - 96000));
+
+            for (const auto gain : player.engine.getGainsDb())
+                CHECK_NEAR (gain, 0.0, 0.0);
         }
     }
 }

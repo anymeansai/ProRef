@@ -9,6 +9,7 @@ namespace
 {
 thread_local bool countingAllocations = false;
 thread_local int allocationCount = 0;
+thread_local int freeCount = 0;
 
 void* allocate (std::size_t size, std::size_t alignment)
 {
@@ -30,6 +31,10 @@ void* allocate (std::size_t size, std::size_t alignment)
 
 void release (void* memory, bool aligned) noexcept
 {
+    // (Deleting nothing gives nothing back, and is no call into the allocator.)
+    if (countingAllocations && memory != nullptr)
+        ++freeCount;
+
    #if defined (_WIN32)
     if (aligned)
     {
@@ -77,4 +82,5 @@ namespace test
 {
 void countAllocations (bool on) noexcept    { countingAllocations = on; }
 int allocationsCounted() noexcept           { return allocationCount; }
+int freesCounted() noexcept                 { return freeCount; }
 } // namespace test

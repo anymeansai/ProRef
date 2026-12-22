@@ -91,7 +91,10 @@ void Analysis::prepare (double newSampleRate)
 
         // Room for a second and a half: the thread comes round every few milliseconds.
         const auto capacity = static_cast<int> (newSampleRate * 1.5);
-        inputTap.prepare (capacity);
+
+        // The input is also kept as audio, and where the queue has dropped some of it the capture
+        // has to be told exactly where: this queue keeps the two sides of a gap apart.
+        inputTap.prepare (capacity, true);
         mineTap.prepare (capacity);
         referenceTap.prepare (capacity);
         inputTap.reset();
@@ -111,7 +114,6 @@ void Analysis::prepare (double newSampleRate)
         inputHistory.prepare (captureSeconds, framesPerSecond);
         mineHistory.prepare (longTermSeconds, framesPerSecond);
         raw.prepare (newSampleRate);
-        inputDropped = 0;
         referencePlaying = false;
         lastDrain = juce::Time::getMillisecondCounter();
     }
@@ -169,29 +171,27 @@ void Analysis::drain()
 
     // The input: its long-term spectrum is the capture a match is made from, gathered whether
     // or not anyone is looking, and beside it the input itself, for the dynamics.
-    for (;;)
-    {
-        const auto count = inputTap.pop (scratchLeft.data(), scratchRight.data(), chunk);
+    inputTap.popAll (scratchLeft.data(), scratchRight.data(), chunk,
+                     [this] (int count)
+                     {
+                         raw.write (scratchLeft.data(), scratchRight.data(), count);
 
-        if (count == 0)
-            break;
-
-        raw.write (scratchLeft.data(), scratchRight.data(), count);
-
-        inputFramer.process (scratchLeft.data(), scratchRight.data(), count, [this] (const dsp::GridSpectrum& frame, bool silent)
-        {
-            if (! silent)
-                inputHistory.add (frame);
-        });
-    }
-
-    // If the queue was full at some point (this thread was kept waiting for more than a second),
-    // samples are missing between what has just been written and what comes next.
-    if (const auto dropped = inputTap.getDropped(); dropped != inputDropped)
-    {
-        inputDropped = dropped;
-        raw.splice();
-    }
+                         inputFramer.process (scratchLeft.data(), scratchRight.data(), count, [this] (const dsp::GridSpectrum& frame, bool silent)
+                         {
+                             if (! silent)
+                                 inputHistory.add (frame);
+                         });
+                     },
+                     [this]
+                     {
+                         // The queue was full at some point (this thread was kept waiting for more
+                         // than a second, or a bounce runs far faster than the music): samples are
+                         // missing between what has just been written and what comes next. The
+                         // queue says so at the gap itself, having let nothing in behind it: the
+                         // capture has everything from before the gap by now, and nothing from
+                         // after it, though the audio thread went on playing all the while.
+                         raw.splice();
+                     });
 
     for (;;)
     {

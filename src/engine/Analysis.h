@@ -136,7 +136,6 @@ private:
     dsp::LongTermFramer inputFramer, mineFramer;
     SpectrumHistory inputHistory, mineHistory;
     CaptureBuffer raw;                          // the input as audio; written with stateLock held, read under its own
-    int inputDropped = 0;                       // what the input queue had dropped when it was last looked at
     std::vector<float> scratchLeft, scratchRight;
     juce::uint32 lastReferenceAudio = 0, lastDrain = 0;
     bool referencePlaying = false;

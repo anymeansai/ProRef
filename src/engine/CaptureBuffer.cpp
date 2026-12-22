@@ -18,8 +18,17 @@ void CaptureBuffer::prepare (double sampleRate)
     // A minute of stereo is tens of megabytes: it is only made again when its size is another.
     // What it held is forgotten either way, since nothing before `written` can be read.
     for (auto& channel : ring)
+    {
         if (channel.size() != static_cast<size_t> (capacity))
+        {
+            // The old minute is given back first. A vector that is only told its new size keeps
+            // the memory of the largest it has ever been (a minute at 192 kHz, 92 MB, for as long
+            // as the plug-in is loaded, though the project now runs at 44.1), and where it grows
+            // it holds the old and the new for a moment.
+            std::vector<float>().swap (channel);
             channel.assign (static_cast<size_t> (capacity), 0.0f);
+        }
+    }
 
     for (auto& channel : block)
         channel.assign (static_cast<size_t> (blockSize), 0.0f);
