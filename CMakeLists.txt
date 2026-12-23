@@ -226,6 +226,7 @@ if(PROREF_BUILD_TESTS)
     # its numbers depend on the machine).
     proref_add_console_app(ProRefBench)
     target_sources(ProRefBench PRIVATE tools/Bench.cpp)
+    target_include_directories(ProRefBench PRIVATE tests)
 endif()
 
 # ---------------------------------------------------------------------------

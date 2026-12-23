@@ -17,7 +17,9 @@ namespace proref::ui
     gain that came and went between two looks at the engine is still seen. Until there is a match
     the glass is dimmed and nothing on it is lit.
 
-    Only ever touched on the message thread.
+    Its bounds reach ember::keyMargin past the glass on every side, as a key's do past the key,
+    for the glass's dark rim: place it with setGlassBounds. Only ever touched on the message
+    thread.
 */
 class BandGainView final : public juce::Component,
                            public juce::SettableTooltipClient
@@ -34,27 +36,41 @@ public:
     /** How fast a bar falls back, in dB a second. */
     static constexpr float fallDbPerSecond = 20.0f;
 
+    /** How the skin dims a control that has nothing to work on yet (a knob's is the same). */
+    static constexpr float dimmedAlpha = 0.45f;
+
     BandGainView();
 
+    void setGlassBounds (juce::Rectangle<int> glass)    { setBounds (glass.expanded (ember::keyMargin)); }
+    juce::Rectangle<int> getGlassBounds() const         { return getBounds().reduced (ember::keyMargin); }
+
     /** The gain each band is given now, in dB, low band first. Called at the window's refresh
-        rate; how far a bar falls is taken from the time since the call before.
+        rate; how far a bar falls is taken from the time since the call before (a tenth of a
+        second at the most: a window that was hidden does not find its bars dropped).
     */
     void setGains (const std::array<float, numBands>&);
+
+    /** The same for whoever keeps the time itself (the tests): the bars as they are this many
+        seconds after they were last set.
+    */
+    void setGains (const std::array<float, numBands>&, double secondsSinceTheLast);
 
     /** Whether there is a match for the bars to show. Without one the view is dimmed, as the
         controls beside it are, and nothing is lit whatever setGains is given.
     */
     void setMatched (bool);
 
-    bool isMatched() const noexcept                         { return matched; }
+    bool isMatched() const noexcept                     { return matched; }
 
     /** What the bars show, in dB: zero for a bar that is not lit. */
     std::array<float, numBands> getShownGains() const noexcept;
 
     void paint (juce::Graphics&) override;
+    bool hitTest (int x, int y) override;
 
 private:
     static bool isLit (float gainDb) noexcept;
+    juce::Rectangle<int> glass() const noexcept         { return getLocalBounds().reduced (ember::keyMargin); }
 
     std::array<float, numBands> shown {};       // where each bar is
     std::array<float, numBands> drawn {};       // where each bar was when it was last painted

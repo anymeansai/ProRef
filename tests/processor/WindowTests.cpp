@@ -1,17 +1,34 @@
 // The referencing window, driven as a user drives it: every control is there, named and inside
 // the window; the switches move their parameters and follow them; the waveform chooses the region
 // and the place to play from; the meters and the analyzer show what was measured; files dropped on
-// the window land in the slots.
+// the window land in the slots; and the strip along the foot says what MATCH made of the tone and
+// of the dynamics, and shows what the dynamics do.
 
 #include "TestFramework.h"
+#include "dsp/Dynamic.h"
 #include "reference/Files.h"
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
+#include "engine/DynamicsMatch.h"
+#include "ui/BandGainView.h"
 #include "ui/Editor.h"
+#include "ui/Knob.h"
 #include "ui/ReferencingPanel.h"
+#include "ui/Skin.h"
+#include "ui/Widgets.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <memory>
 #include <random>
+#include <utility>
+#include <vector>
 
 using namespace proref;
 
@@ -98,6 +115,7 @@ namespace
         ui::WaveformView* waveform() const                      { return dynamic_cast<ui::WaveformView*> (get (Panel::waveformId)); }
         ui::MetersView* meters() const                          { return dynamic_cast<ui::MetersView*> (get (Panel::metersId)); }
         ui::AnalyzerView* analyzer() const                      { return dynamic_cast<ui::AnalyzerView*> (get (Panel::analyzerId)); }
+        ui::BandGainView* bars() const                          { return dynamic_cast<ui::BandGainView*> (get (Panel::dynamicsGainId)); }
         juce::Component* content() const                        { return editor->getChildComponent (0); }
 
         void click (const juce::String& id)
@@ -152,6 +170,18 @@ namespace
                 p->refreshNow();
 
             pump (10);
+        }
+
+        /** MATCH, with the dynamics solved before this returns: the solver's own thread is not
+            waited for, its work is done here.
+        */
+        void match()
+        {
+            click (Panel::matchId);
+            processor.getDynamics().update();
+
+            if (auto* p = panel())
+                p->refreshNow();
         }
 
         reference::Region region (int slot = 0)
@@ -209,6 +239,79 @@ namespace
         pump (30);
         return used;
     }
+
+    //==============================================================================
+    /** Something for the dynamics to do: my mix is noise shaped like music whose level steps up
+        and down, and the reference is the same through a 3:1 compressor in each band. Made once.
+    */
+    struct DynamicMaterial
+    {
+        DynamicMaterial()
+            : mine (dynamic::steppedNoise (24.0, 21)),
+              reference (dynamic::knownCompressor (mine, 3.0))
+        {
+        }
+
+        signals::Stereo mine, reference;
+    };
+
+    const DynamicMaterial& dynamicMaterial()
+    {
+        static const DynamicMaterial made;
+        return made;
+    }
+
+    signals::Stereo part (const signals::Stereo& s, double fromSeconds, double seconds)
+    {
+        const auto from = static_cast<std::ptrdiff_t> (fromSeconds * rate);
+        const auto to = from + static_cast<std::ptrdiff_t> (seconds * rate);
+
+        signals::Stereo out;
+        out.left.assign (s.left.begin() + from, s.left.begin() + to);
+        out.right.assign (s.right.begin() + from, s.right.begin() + to);
+        return out;
+    }
+
+    /** A component as it draws by itself, one pixel to the point. */
+    juce::Image picture (juce::Component& c)
+    {
+        return c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+    }
+
+    /** How many pixels of two pictures differ within their first `rows` rows (every one, if the
+        pictures are not of one size).
+    */
+    int pixelsThatDiffer (const juce::Image& a, const juce::Image& b, int rows)
+    {
+        if (a.getBounds() != b.getBounds())
+            return a.getWidth() * a.getHeight() + b.getWidth() * b.getHeight();
+
+        auto count = 0;
+
+        for (int y = 0; y < std::min (rows, a.getHeight()); ++y)
+            for (int x = 0; x < a.getWidth(); ++x)
+                if (a.getPixelAt (x, y) != b.getPixelAt (x, y))
+                    ++count;
+
+        return count;
+    }
+
+    int pixelsThatDiffer (const juce::Image& a, const juce::Image& b)
+    {
+        return pixelsThatDiffer (a, b, a.getHeight());
+    }
+
+    float largest (const std::array<float, ui::BandGainView::numBands>& gains)
+    {
+        auto most = 0.0f;
+
+        for (const auto gain : gains)
+            most = std::max (most, std::abs (gain));
+
+        return most;
+    }
+
+    using Note = engine::DynamicsView::Note;
 }
 
 //==============================================================================
@@ -219,6 +322,7 @@ PROREF_TEST (windowHasEveryControlNamedAndInPlace)
     juce::StringArray ids { Panel::listenAId, Panel::listenBId, Panel::levelMatchId, Panel::monitorId, Panel::analyzerId,
                             Panel::waveformId, Panel::metersId, Panel::playId, Panel::playModeId, Panel::findLoudestId,
                             Panel::loadId, Panel::clearId, Panel::trimId, Panel::toneId, Panel::toneOnId, Panel::toneSmoothId,
+                            Panel::dynamicsId, Panel::dynamicsOnId, Panel::dynamicsGainId,
                             Panel::matchId, Panel::matchClearId, Panel::latencyModeId };
 
     for (int i = 1; i <= reference::ReferenceLibrary::numSlots; ++i)
@@ -500,12 +604,15 @@ PROREF_TEST (windowMatchKeySaysWhatItNeedsAndThenMatches)
     CHECK (w.panel()->getMatchReadout() == "PLAY YOUR MIX FIRST");
     CHECK (! w.processor.getTone().getView().matched);
 
-    // My mix plays (the same noise with its top taken away): the read-out counts what it has.
-    w.play (noise (8.0, 6, 0.5, 800.0));
-    w.click (Panel::matchId);                    // clears the note
+    // My mix plays (the same noise with its top taken away), for long enough to match the
+    // dynamics too: the note goes, and the read-out says what was matched to.
+    w.play (noise (12.0, 6, 0.5, 800.0));
+    w.match();
     CHECK (w.processor.getTone().getView().matched);
+    CHECK (w.processor.getDynamics().getView().matched);
     CHECK (match->getToggleState() && clear->isEnabled());
     CHECK (w.panel()->getMatchReadout() == "BRIGHT");
+    CHECK (w.panel()->getMatchLabel() == "MATCHED TO" && ! w.panel()->isMatchReadoutANote());
     CHECK (w.analyzer()->showsEq());
     CHECK (w.analyzer()->getRegionHandle (true).isVisible() && w.analyzer()->getRegionHandle (false).isVisible());
 
@@ -535,7 +642,9 @@ PROREF_TEST (windowMatchKeySaysWhatItNeedsAndThenMatches)
     w.click (Panel::matchClearId);
     w.panel()->refreshNow();
     CHECK (! w.processor.getTone().getView().matched);
+    CHECK (! w.processor.getDynamics().getView().matched);
     CHECK (! match->getToggleState() && ! clear->isEnabled());
+    CHECK (w.panel()->getMatchLabel() == "MATCH");
     CHECK (! w.analyzer()->showsEq());
     CHECK (w.panel()->getMatchReadout().endsWith ("s OF YOUR MIX READY"));
 
@@ -697,6 +806,605 @@ PROREF_TEST (windowEqRegionHandlesMoveByDragAndByKeys)
     // The window draws with a match in it, at its smallest and its largest.
     for (const auto scale : { 0.75f, 2.0f })
         CHECK (w.editor->createComponentSnapshot (w.editor->getLocalBounds(), true, scale).isValid());
+}
+
+//==============================================================================
+PROREF_TEST (dynamicsControlsUseTheSharedSkin)
+{
+    // The dynamics' controls are the skin's own knob and key, the very ones the EQ has, in the
+    // places the strip gives them: nothing drawn for this module alone but the four bars.
+    Window w;
+    auto* knob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::dynamicsId));
+    auto* toneKnob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::toneId));
+    auto* key = dynamic_cast<ui::KeyButton*> (w.get (Panel::dynamicsOnId));
+    auto* toneKey = dynamic_cast<ui::KeyButton*> (w.get (Panel::toneOnId));
+    auto* bars = w.bars();
+    CHECK (knob != nullptr && toneKnob != nullptr && key != nullptr && toneKey != nullptr && bars != nullptr);
+
+    if (knob == nullptr || toneKnob == nullptr || key == nullptr || toneKey == nullptr || bars == nullptr)
+        return;
+
+    CHECK (knob->getKnobSize() == ui::KnobSize::small && toneKnob->getKnobSize() == ui::KnobSize::small);
+    CHECK (knob->getCaption() == "DYNAMICS");
+    CHECK (knob->getTitle() == "Dynamics amount" && key->getTitle() == "Dynamics on" && bars->getTitle() == "Dynamics gain per band");
+    CHECK (knob->getTooltip().isNotEmpty() && key->getTooltip().isNotEmpty() && bars->getTooltip().isNotEmpty());
+
+    // Where the strip puts them, in the panel's own coordinates.
+    CHECK_MSG (toneKnob->getBounds() == juce::Rectangle<int> (28, 514, 112, 134), toneKnob->getBounds().toString());
+    CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (356, 514, 112, 134), knob->getBounds().toString());
+    CHECK_MSG (toneKey->getKeyBounds() == juce::Rectangle<int> (152, 532, 52, 32), toneKey->getKeyBounds().toString());
+    CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (468, 532, 52, 32), key->getKeyBounds().toString());
+    CHECK_MSG (bars->getGlassBounds() == juce::Rectangle<int> (468, 574, 52, 54), bars->getGlassBounds().toString());
+    CHECK_MSG (w.get (Panel::toneSmoothId)->getBounds() == juce::Rectangle<int> (152, 596, 192, 32), w.get (Panel::toneSmoothId)->getBounds().toString());
+    CHECK_MSG (w.get (Panel::latencyModeId)->getBounds() == juce::Rectangle<int> (836, 598, 190, 32), w.get (Panel::latencyModeId)->getBounds().toString());
+
+    if (auto* match = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchId)))
+        CHECK_MSG (match->getKeyBounds() == juce::Rectangle<int> (538, 532, 132, 46), match->getKeyBounds().toString());
+
+    if (auto* clear = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchClearId)))
+        CHECK_MSG (clear->getKeyBounds() == juce::Rectangle<int> (682, 539, 132, 32), clear->getKeyBounds().toString());
+
+    // The bars' glass stands under its key, exactly as wide; only the glass takes the mouse, so
+    // the knob beside it is not covered by the margin kept for the glass's rim.
+    CHECK (bars->getGlassBounds().getX() == key->getKeyBounds().getX() && bars->getGlassBounds().getWidth() == key->getKeyBounds().getWidth());
+    CHECK (bars->hitTest (ember::keyMargin + 2, ember::keyMargin + 2));
+    CHECK (! bars->hitTest (ember::keyMargin - 2, bars->getHeight() / 2));
+    CHECK (! bars->hitTest (bars->getWidth() / 2, ember::keyMargin - 2));
+
+    // The key draws as the EQ's key does, to the pixel, in each of its states: on; off and
+    // dimmed (nothing matched yet); and, further down, off with a match behind it.
+    CHECK (pixelsThatDiffer (picture (*key), picture (*toneKey)) == 0);
+    const auto on = picture (*key);
+
+    w.set (params::id::dynamicsOn, 0.0f);
+    w.set (params::id::toneOn, 0.0f);
+    const auto offAndDimmed = picture (*key);
+    CHECK (pixelsThatDiffer (offAndDimmed, picture (*toneKey)) == 0);
+    CHECK (pixelsThatDiffer (offAndDimmed, on) > 0);
+
+    // The knob draws as the EQ's knob does at the same value: all of it above its caption.
+    w.set (params::id::dynamicsAmount, 50.0f);
+    w.set (params::id::toneAmount, 50.0f);
+    const auto rows = juce::roundToInt (knob->getCaptionCentreY()) - 12;
+    CHECK (rows > 60);
+    CHECK_MSG (pixelsThatDiffer (picture (*knob), picture (*toneKnob), rows) == 0,
+               pixelsThatDiffer (picture (*knob), picture (*toneKnob), rows) << " pixels of the two knobs differ");
+
+    // Turned, it is another picture: the comparison above is of knobs that draw their value.
+    w.set (params::id::dynamicsAmount, 90.0f);
+    CHECK (pixelsThatDiffer (picture (*knob), picture (*toneKnob), rows) > 0);
+
+    // With a match behind both, and both still switched off: the same key again, and not the
+    // dimmed one.
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+    w.play (part (m.mine, 0.0, 12.0));
+    w.match();
+    CHECK (w.processor.getTone().getView().matched && w.processor.getDynamics().getView().matched);
+    CHECK (pixelsThatDiffer (picture (*key), picture (*toneKey)) == 0);
+    CHECK (pixelsThatDiffer (picture (*key), offAndDimmed) > 0);
+}
+
+PROREF_TEST (windowDynamicsControlsMoveTheirParametersAndFollowThem)
+{
+    Window w;
+
+    // The Amount: 40 % as a session opens.
+    auto* amount = dynamic_cast<juce::Slider*> (w.get (Panel::dynamicsId));
+    CHECK (amount != nullptr);
+
+    if (amount != nullptr)
+    {
+        CHECK_NEAR (amount->getValue(), 40.0, 0.01);
+        CHECK (amount->getTextFromValue (40.0) == "40 %");
+        amount->setValue (75.0, juce::sendNotificationSync);
+        CHECK_NEAR (w.value (params::id::dynamicsAmount), 75.0, 0.01);
+        w.set (params::id::dynamicsAmount, 15.0f);
+        CHECK_NEAR (amount->getValue(), 15.0, 0.01);
+        CHECK_NEAR (amount->getValueFromText ("65 %"), 65.0, 0.001);
+        CHECK_NEAR (amount->getMinimum(), 0.0, 0.001);
+        CHECK_NEAR (amount->getMaximum(), 100.0, 0.001);
+    }
+
+    // Power: on as a session opens. The EQ's power is another switch.
+    CHECK (w.button (Panel::dynamicsOnId)->getToggleState());
+    w.set (params::id::dynamicsOn, 0.0f);
+    CHECK (! w.button (Panel::dynamicsOnId)->getToggleState());
+    CHECK (w.button (Panel::toneOnId)->getToggleState());
+    w.click (Panel::dynamicsOnId);
+    CHECK (w.value (params::id::dynamicsOn) > 0.5f);
+    CHECK (w.button (Panel::dynamicsOnId)->getToggleState());
+    w.click (Panel::dynamicsOnId);
+    CHECK (w.value (params::id::dynamicsOn) < 0.5f);
+    CHECK (w.value (params::id::toneOn) > 0.5f);
+}
+
+PROREF_TEST (dynamicsControlsAreDimmedUntilAMatch)
+{
+    Window w;
+    auto* knob = w.get (Panel::dynamicsId);
+    auto* toneKnob = w.get (Panel::toneId);
+    auto* clear = w.button (Panel::matchClearId);
+    auto* bars = w.bars();
+    CHECK (knob != nullptr && toneKnob != nullptr && clear != nullptr && bars != nullptr);
+
+    if (knob == nullptr || toneKnob == nullptr || clear == nullptr || bars == nullptr)
+        return;
+
+    // As a session opens there is nothing for the module to scale: it is dimmed as the EQ is,
+    // and nothing is lit.
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (! bars->isMatched() && ! clear->isEnabled());
+
+    // Eight seconds of my mix: enough for the EQ and not for the dynamics. The EQ's half wakes,
+    // the dynamics' stays dimmed, and CLEAR MATCH has something to clear.
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+    w.set (params::id::dynamicsAmount, 100.0f);
+    w.play (part (m.mine, 0.0, 8.0));
+    w.match();
+    CHECK (w.processor.getTone().getView().matched && ! w.processor.getDynamics().getView().matched);
+    CHECK_NEAR (toneKnob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (clear->isEnabled());
+
+    // Not matched: nothing is lit, whatever the engine says.
+    w.play (part (m.mine, 8.0, 2.0));
+    w.panel()->refreshNow();
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    // Enough of it: MATCH is pressed, and until the dynamics are solved they stay dimmed.
+    w.play (part (m.mine, 10.0, 8.0));
+    w.processor.getDynamics().shutdown();        // the solver's thread: the answer comes when this test asks for it
+    w.click (Panel::matchId);
+    CHECK (w.processor.getDynamics().getView().solving);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (w.processor.getDynamics().getView().matched);
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 1.0, 0.001);
+    CHECK (bars->isMatched() && clear->isEnabled());
+
+    // CLEAR MATCH: both halves dimmed again.
+    const auto kept = w.processor.getDynamics().getData();
+    CHECK (kept.valid);
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! w.processor.getTone().getView().matched && ! w.processor.getDynamics().getView().matched);
+    CHECK_NEAR (toneKnob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (! bars->isMatched() && ! clear->isEnabled());
+
+    // Dynamics with no EQ beside them (as a session can hold): their half alone wakes, and
+    // CLEAR MATCH clears them.
+    w.processor.getDynamics().setData (kept);
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (w.processor.getDynamics().getView().matched && ! w.processor.getTone().getView().matched);
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (toneKnob->getAlpha(), 0.45, 0.001);
+    CHECK (clear->isEnabled());
+
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! w.processor.getDynamics().getView().matched);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK (! clear->isEnabled());
+
+    // The window opened on a plug-in that has a match shows it at once.
+    w.processor.getDynamics().setData (kept);
+    w.processor.getDynamics().update();
+    w.close();
+    w.open();
+    CHECK (w.get (Panel::dynamicsId) != nullptr && w.bars() != nullptr);
+
+    if (w.get (Panel::dynamicsId) != nullptr && w.bars() != nullptr)
+    {
+        CHECK_NEAR (w.get (Panel::dynamicsId)->getAlpha(), 1.0, 0.001);
+        CHECK (w.bars()->isMatched());
+    }
+}
+
+PROREF_TEST (dynamicsGainBarsFollowTheEngine)
+{
+    Window w;
+    auto* bars = w.bars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+    w.set (params::id::dynamicsAmount, 100.0f);
+    w.play (m.mine);
+    w.match();
+    CHECK (w.processor.getDynamics().getView().matched);
+
+    const auto furthest = [&w, bars]
+    {
+        const auto engine = w.processor.getBands().getGainsDb();
+        const auto shown = bars->getShownGains();
+        auto most = 0.0f;
+
+        for (size_t b = 0; b < shown.size(); ++b)
+            most = std::max (most, std::abs (shown[b] - engine[b]));
+
+        return most;
+    };
+
+    // My mix goes on, through the match: two ticks of the window's timer later, each bar is
+    // where the engine has its band. (And the engine is doing something to see.)
+    w.play (part (m.mine, 0.0, 2.0));
+    w.panel()->refreshNow();
+    w.panel()->refreshNow();
+    auto engine = w.processor.getBands().getGainsDb();
+    auto shown = bars->getShownGains();
+
+    for (size_t b = 0; b < shown.size(); ++b)
+        CHECK_MSG (std::abs (shown[b] - engine[b]) <= 0.5f, "band " << b + 1 << ": the bar is at " << shown[b] << " dB, the engine at " << engine[b] << " dB");
+
+    std::printf ("    the engine's gains: %+.2f %+.2f %+.2f %+.2f dB; the bars: %+.2f %+.2f %+.2f %+.2f dB\n",
+                 static_cast<double> (engine[0]), static_cast<double> (engine[1]), static_cast<double> (engine[2]), static_cast<double> (engine[3]),
+                 static_cast<double> (shown[0]), static_cast<double> (shown[1]), static_cast<double> (shown[2]), static_cast<double> (shown[3]));
+    CHECK_MSG (largest (engine) > 1.0f, "the largest gain is " << largest (engine) << " dB: nothing to see");
+
+    // On through the programme, a quarter of a second at a time, with the window's own timer
+    // doing the looking: a bar that has to fall takes its time (20 dB a second), so each look is
+    // given as long as the largest gain there can be takes to fall, and some more.
+    auto worst = 0.0f;
+
+    for (int piece = 0; piece < 12; ++piece)
+    {
+        w.play (part (m.mine, 2.0 + 0.25 * piece, 0.25));
+
+        for (int tries = 0; tries < 150 && furthest() > 0.5f; ++tries)
+            pump (20);
+
+        worst = std::max (worst, furthest());
+        CHECK_MSG (furthest() <= 0.5f, "piece " << piece << ": a bar is " << furthest() << " dB from its band");
+    }
+
+    std::printf ("    over twelve looks the bars were within %.2f dB of the engine (limit 0.5)\n", static_cast<double> (worst));
+
+    // Switched off, the engine gives every band its own level again, and the bars go dark.
+    w.set (params::id::dynamicsOn, 0.0f);
+    w.play (part (m.mine, 6.0, 1.0));
+    engine = w.processor.getBands().getGainsDb();
+    CHECK_MSG (! (largest (engine) > 0.0f), "switched off, the engine still says " << largest (engine) << " dB");
+
+    for (int tries = 0; tries < 150 && largest (bars->getShownGains()) > 0.0f; ++tries)
+        pump (20);
+
+    CHECK_MSG (! (largest (bars->getShownGains()) > 0.0f), "switched off, a bar still shows " << largest (bars->getShownGains()) << " dB");
+
+    // And on again: lit again.
+    w.set (params::id::dynamicsOn, 1.0f);
+    w.play (part (m.mine, 7.0, 2.0));
+    w.panel()->refreshNow();
+    CHECK (largest (bars->getShownGains()) > 0.5f);
+    CHECK (furthest() <= 0.5f);
+
+    // CLEAR MATCH: nothing lit, at once.
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! bars->isMatched());
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+}
+
+PROREF_TEST (gainBarsJumpUpAndFallBack)
+{
+    using Gains = std::array<float, ui::BandGainView::numBands>;
+    ui::BandGainView bars;
+    bars.setGlassBounds ({ 10, 10, 52, 54 });
+    CHECK (bars.getGlassBounds() == juce::Rectangle<int> (10, 10, 52, 54));
+    CHECK (bars.getBounds() == juce::Rectangle<int> (10, 10, 52, 54).expanded (ember::keyMargin));
+
+    const auto near = [&bars] (const Gains& expected)
+    {
+        const auto shown = bars.getShownGains();
+        auto ok = true;
+
+        for (size_t b = 0; b < shown.size(); ++b)
+            ok = ok && std::abs (shown[b] - expected[b]) < 1.0e-3f;
+
+        return ok;
+    };
+
+    // Without a match nothing is lit, whatever it is given.
+    bars.setGains (Gains { 3.0f, -4.0f, 1.0f, 2.0f }, 0.033);
+    CHECK (near (Gains { 0.0f, 0.0f, 0.0f, 0.0f }));
+    CHECK_NEAR (bars.getAlpha(), 0.45, 0.001);
+    const auto dark = picture (bars);
+
+    // With one: a gain is shown at once, up or down, and one under a tenth of a dB not at all.
+    bars.setMatched (true);
+    CHECK_NEAR (bars.getAlpha(), 1.0, 0.001);
+    CHECK (near (Gains { 0.0f, 0.0f, 0.0f, 0.0f }));
+    bars.setGains (Gains { 3.0f, -4.0f, 0.05f, 12.0f }, 0.033);
+    CHECK (near (Gains { 3.0f, -4.0f, 0.0f, 12.0f }));
+
+    // The gains gone: the bars fall back at 20 dB a second, and no faster.
+    bars.setGains (Gains { 0.0f, 0.0f, 0.0f, 0.0f }, 0.05);
+    CHECK (near (Gains { 2.0f, -3.0f, 0.0f, 11.0f }));
+
+    // A larger gain is there at once; a smaller one is come down to.
+    bars.setGains (Gains { 5.0f, -3.5f, 0.0f, 10.5f }, 0.05);
+    CHECK (near (Gains { 5.0f, -3.5f, 0.0f, 10.5f }));
+
+    // To the other side: through the middle at the same rate, then there.
+    bars.setGains (Gains { -1.0f, 6.0f, 0.0f, 10.5f }, 0.1);
+    CHECK (near (Gains { 3.0f, 6.0f, 0.0f, 10.5f }));
+    bars.setGains (Gains { -1.0f, 6.0f, 0.0f, 10.5f }, 0.1);
+    CHECK (near (Gains { 1.0f, 6.0f, 0.0f, 10.5f }));
+    bars.setGains (Gains { -1.0f, 6.0f, 0.0f, 10.5f }, 0.033);
+    CHECK (near (Gains { -1.0f, 6.0f, 0.0f, 10.5f }));
+
+    // A bar never falls past what it is given.
+    bars.setGains (Gains { -0.5f, 5.5f, 0.0f, 10.0f }, 5.0);
+    CHECK (near (Gains { -0.5f, 5.5f, 0.0f, 10.0f }));
+
+    // What is not a number is no gain.
+    bars.setGains (Gains { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 0.0f, 0.0f }, 1.0);
+    CHECK (near (Gains { 0.0f, 0.0f, 0.0f, 0.0f }));
+
+    // As it is drawn: the low band on the left; up is louder, down is quieter; full at 9 dB and
+    // never past the end of its track; nothing lit where there is no gain.
+    bars.setGains (Gains { 12.0f, -12.0f, 0.05f, 4.5f }, 0.033);
+    const auto lit = picture (bars);
+    const auto glass = bars.getLocalBounds().reduced (ember::keyMargin);
+    const auto top = glass.getY() + 6, bottom = glass.getBottom() - 6, middle = glass.getCentreY();
+
+    const auto brighter = [&lit, &dark, &glass] (int band, int y)
+    {
+        const auto x = glass.getX() + 6 + band * 11 + 3;
+        return lit.getPixelAt (x, y).getBrightness() - dark.getPixelAt (x, y).getBrightness();
+    };
+
+    CHECK_MSG (brighter (0, top + 3) > 0.3f, "band 1, +12 dB, near its top: " << brighter (0, top + 3));
+    CHECK_MSG (brighter (0, middle - 4) > 0.3f, "band 1 over the middle: " << brighter (0, middle - 4));
+    CHECK_MSG (std::abs (brighter (0, bottom - 3)) < 0.05f, "band 1 under the middle: " << brighter (0, bottom - 3));
+    CHECK_MSG (brighter (1, bottom - 3) > 0.3f, "band 2, -12 dB, near its foot: " << brighter (1, bottom - 3));
+    CHECK_MSG (std::abs (brighter (1, top + 3)) < 0.05f, "band 2 over the middle: " << brighter (1, top + 3));
+    CHECK_MSG (std::abs (brighter (2, top + 3)) < 0.05f && std::abs (brighter (2, bottom - 3)) < 0.05f, "band 3, no gain");
+    CHECK_MSG (brighter (3, middle - 4) > 0.3f, "band 4, +4.5 dB, over the middle: " << brighter (3, middle - 4));
+    CHECK_MSG (std::abs (brighter (3, top + 3)) < 0.05f, "band 4, +4.5 dB, near its top: " << brighter (3, top + 3));
+
+    // Nothing is drawn outside the glass and its rim.
+    auto outside = 0;
+
+    for (int y = 0; y < lit.getHeight(); ++y)
+        for (int x = 0; x < lit.getWidth(); ++x)
+            if (! glass.expanded (2).contains (x, y) && lit.getPixelAt (x, y).getAlpha() > 0)
+                ++outside;
+
+    CHECK_MSG (outside == 0, outside << " pixels are drawn outside the glass");
+
+    // The match gone: dark at once, and dimmed.
+    bars.setMatched (false);
+    CHECK (near (Gains { 0.0f, 0.0f, 0.0f, 0.0f }));
+    CHECK_NEAR (bars.getAlpha(), 0.45, 0.001);
+    CHECK (pixelsThatDiffer (picture (bars), dark) == 0);
+}
+
+PROREF_TEST (stripTextsFitTheirRooms)
+{
+    // Every text the strip can print is measured in the face it is printed in, against the room
+    // it has: nothing is cut short but a reference's name, which can be any length.
+    Window w;
+    ui::Skin skin;
+    skin.setTheme (w.editor->getTheme());
+
+    // The read-out under MATCH. With a note in it, its label is "MATCH".
+    CHECK (w.panel()->getMatchLabel() == "MATCH");
+    const auto room = w.panel()->getMatchReadoutRoom();
+    CHECK_MSG (room > 150.0f && room < 282.0f, "the read-out's room is " << room << " px");
+
+    for (const auto note : { Note::needsMyMix, Note::needsReferenceAudio, Note::needsLongerReference })
+    {
+        const auto text = Panel::noteText (note);
+        const auto width = skin.getTextWidth (ui::TextRole::label, text);
+        CHECK_MSG (text.isNotEmpty() && width <= room, text << " is " << width << " px wide, its room " << room << " px");
+        std::printf ("    %-28s %6.1f px of %.1f\n", text.toRawUTF8(), static_cast<double> (width), static_cast<double> (room));
+    }
+
+    CHECK (Panel::noteText (Note::needsMyMix) == "DYNAMICS NEED 10 s OF MIX");
+    CHECK (Panel::noteText (Note::needsReferenceAudio) == "DYNAMICS NEED THE FILE");
+    CHECK (Panel::noteText (Note::needsLongerReference) == "DYNAMICS NEED A 10 s REGION");
+    CHECK (Panel::noteText (Note::none).isEmpty());
+
+    for (const auto* text : { "LOAD A REFERENCE FIRST", "PLAY YOUR MIX FIRST", "PLAY YOUR MIX", "59 s OF YOUR MIX READY" })
+        CHECK_MSG (skin.getTextWidth (ui::TextRole::label, text) <= room,
+                   text << " is " << skin.getTextWidth (ui::TextRole::label, text) << " px wide, its room " << room << " px");
+
+    // The latency mode: each caption fits half the selector less 12, and the segment it is given.
+    auto* latency = dynamic_cast<ui::Segmented*> (w.get (Panel::latencyModeId));
+    CHECK (latency != nullptr);
+
+    if (latency != nullptr)
+    {
+        const auto half = static_cast<float> (latency->getWidth()) * 0.5f - 12.0f;
+
+        for (int i = 0; i < 2; ++i)
+        {
+            auto* segment = latency->getSegment (i);
+            CHECK (segment != nullptr);
+
+            if (segment == nullptr)
+                continue;
+
+            const auto width = skin.getTextWidth (ui::TextRole::label, segment->getName());
+            CHECK_MSG (width <= half, segment->getName() << " is " << width << " px wide, half the selector less 12 is " << half << " px");
+            CHECK_MSG (width <= static_cast<float> (segment->getWidth()) - 12.0f,
+                       segment->getName() << " is " << width << " px wide, its segment " << segment->getWidth() << " px");
+            std::printf ("    %-28s %6.1f px of %.1f, in a segment of %d\n", segment->getName().toRawUTF8(),
+                         static_cast<double> (width), static_cast<double> (half), segment->getWidth());
+        }
+
+        CHECK (latency->getSegment (0)->getName() == "MASTERING" && latency->getSegment (1)->getName() == "LOW LATENCY");
+    }
+
+    // How late the plug-in is, beside it: 58 px.
+    for (const auto* text : { "128 ms", "139 ms", "0 ms" })
+        CHECK_MSG (skin.getTextWidth (ui::TextRole::value, text) <= 58.0f, text << " is " << skin.getTextWidth (ui::TextRole::value, text) << " px wide");
+
+    CHECK (w.panel()->getLatencyReadout() == "128 ms");
+
+    // The key hints, on one line under it: the side column is 256 px wide.
+    const auto hints = Panel::getKeyHints();
+    const auto hintWidth = skin.getTextWidth (ui::TextRole::tick, hints);
+    CHECK_MSG (hints.isNotEmpty() && hintWidth < 256.0f, "the key hints are " << hintWidth << " px wide");
+    CHECK (hints.contains ("A / B") && hints.contains ("M MATCH") && hints.contains ("1 TO 8"));
+    std::printf ("    %-28s %6.1f px of 256\n", "the key hints", static_cast<double> (hintWidth));
+
+    // The power keys: "ON" beside its lamp, in a key of 52 (the lamp takes 26 of it).
+    CHECK_MSG (skin.getTextWidth (ui::TextRole::label, "ON") <= 52.0f - 26.0f - 6.0f,
+               "ON is " << skin.getTextWidth (ui::TextRole::label, "ON") << " px wide");
+}
+
+PROREF_TEST (windowSaysMatchingWhileTheDynamicsAreSolved)
+{
+    // MATCH returns with the EQ made; the dynamics come a moment later, from another thread.
+    // Until they are there the read-out says so. (That thread is stopped here, so that the moment
+    // lasts until this test ends it.)
+    Window w;
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+    w.play (part (m.mine, 0.0, 14.0));
+    w.processor.getDynamics().shutdown();
+
+    w.click (Panel::matchId);
+    CHECK (w.processor.getTone().getView().matched);
+    CHECK (w.processor.getDynamics().getView().solving && ! w.processor.getDynamics().getView().matched);
+    CHECK (w.panel()->getMatchLabel() == "MATCHING");
+    CHECK (w.panel()->getMatchReadout() == "MASTER" && ! w.panel()->isMatchReadoutANote());
+    CHECK (w.button (Panel::matchId)->getToggleState());
+
+    // It goes on saying so for as long as that is so, tick after tick.
+    w.panel()->refreshNow();
+    pump (50);
+    CHECK (w.panel()->getMatchLabel() == "MATCHING");
+
+    // The name still fits beside the longer label: a long one is cut short, as it always was.
+    {
+        ui::Skin skin;
+        skin.setTheme (w.editor->getTheme());
+        CHECK (skin.getTextWidth (ui::TextRole::label, w.panel()->getMatchReadout()) <= w.panel()->getMatchReadoutRoom());
+    }
+
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (w.processor.getDynamics().getView().matched && ! w.processor.getDynamics().getView().solving);
+    CHECK (w.panel()->getMatchLabel() == "MATCHED TO");
+    CHECK (w.panel()->getMatchReadout() == "MASTER");
+
+    // Pressed again, and cleared before the answer came: nothing is being matched any more.
+    w.click (Panel::matchId);
+    CHECK (w.panel()->getMatchLabel() == "MATCHING");
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! w.processor.getDynamics().getView().solving);
+    CHECK (w.panel()->getMatchLabel() == "MATCH");
+    CHECK (w.panel()->getMatchReadout().endsWith ("s OF YOUR MIX READY"));
+}
+
+PROREF_TEST (windowSaysWhyTheDynamicsWereNotMatched)
+{
+    Window w;
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+
+    const auto serial = [&w] { return w.processor.getDynamics().getView().noteSerial; };
+
+    // Eight seconds of my mix: the EQ is matched, and the read-out says what the dynamics are
+    // waiting for, in the colour that warns.
+    w.play (part (m.mine, 0.0, 8.0));
+    CHECK (serial() == 0);
+    w.click (Panel::matchId);
+    CHECK (w.processor.getTone().getView().matched && ! w.processor.getDynamics().getView().matched);
+    CHECK (w.button (Panel::matchId)->getToggleState());
+    CHECK (serial() == 1);
+    CHECK (w.panel()->getMatchReadout() == "DYNAMICS NEED 10 s OF MIX");
+    CHECK (w.panel()->isMatchReadoutANote() && w.panel()->getMatchLabel() == "MATCH");
+
+    // Pressed again with still too little: the same note, and it is said again. (The press
+    // takes the note of the press before away; it is there now because this press set it.)
+    w.play (part (m.mine, 8.0, 1.0));
+    w.click (Panel::matchId);
+    CHECK (serial() == 2);
+    CHECK (w.panel()->getMatchReadout() == "DYNAMICS NEED 10 s OF MIX");
+    CHECK (w.panel()->isMatchReadoutANote());
+
+    // Enough of my mix, and a region of six seconds: too little of the reference. That is found
+    // when the solver has looked, a moment after the press: until then, "MATCHING".
+    w.play (part (m.mine, 9.0, 6.0));
+    w.processor.getReferences().setRegion (0, { 2.0, 8.0 });
+    pump (30);
+    w.processor.getDynamics().shutdown();
+    w.click (Panel::matchId);
+    CHECK (serial() == 2);
+    CHECK (w.processor.getDynamics().getView().solving);
+    CHECK (w.panel()->getMatchLabel() == "MATCHING" && ! w.panel()->isMatchReadoutANote());
+
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (serial() == 3);
+    CHECK (w.processor.getDynamics().getView().note == Note::needsLongerReference);
+    CHECK (w.panel()->getMatchReadout() == "DYNAMICS NEED A 10 s REGION");
+    CHECK (w.panel()->isMatchReadoutANote() && w.panel()->getMatchLabel() == "MATCH");
+    CHECK (w.processor.getTone().getView().matched);
+
+    // Each note the dynamics can give has its own words, and is shown each time it is given.
+    const auto slot = w.processor.getReferences().getSlot (0);
+
+    for (const auto note : { Note::needsReferenceAudio, Note::needsMyMix, Note::needsLongerReference, Note::needsLongerReference })
+    {
+        const auto before = serial();
+        w.processor.getDynamics().cannotMatch (note, slot.hash, slot.region);
+        CHECK (serial() == before + 1);
+        w.panel()->refreshNow();
+        CHECK_MSG (w.panel()->getMatchReadout() == Panel::noteText (note), "the read-out says " << w.panel()->getMatchReadout());
+        CHECK (w.panel()->isMatchReadoutANote());
+    }
+
+    CHECK (Panel::noteText (Note::needsReferenceAudio) == "DYNAMICS NEED THE FILE");
+
+    // A press that MATCH itself can do nothing with says its own: there is no dynamics note to
+    // show for it.
+    w.processor.getReferences().clear (0);
+    pump (30);
+    w.click (Panel::matchId);
+    CHECK (w.panel()->getMatchReadout() == "LOAD A REFERENCE FIRST");
+    CHECK (w.panel()->isMatchReadoutANote());
+
+    // A note from before the window was opened is not news: the window opens without it.
+    w.close();
+    w.processor.getDynamics().cannotMatch (Note::needsReferenceAudio, slot.hash, slot.region);
+    w.open();
+    w.panel()->refreshNow();
+    CHECK (! w.panel()->isMatchReadoutANote());
+    CHECK (w.panel()->getMatchReadout() != Panel::noteText (Note::needsReferenceAudio));
+
+    // And one that comes while it is open goes away by itself, after a few seconds: the window's
+    // own clock, which this test follows until it has.
+    w.processor.getDynamics().cannotMatch (Note::needsReferenceAudio, slot.hash, slot.region);
+    w.panel()->refreshNow();
+    CHECK (w.panel()->isMatchReadoutANote());
+    const auto shownAt = juce::Time::getMillisecondCounterHiRes();
+
+    for (int tries = 0; tries < 500 && w.panel()->isMatchReadoutANote(); ++tries)
+        pump (20);
+
+    const auto shownFor = juce::Time::getMillisecondCounterHiRes() - shownAt;
+    CHECK_MSG (! w.panel()->isMatchReadoutANote(), "the note is still there after " << shownFor << " ms");
+    CHECK_MSG (shownFor > 3000.0 && shownFor < 6000.0, "the note was shown for " << shownFor << " ms");
+    CHECK (w.panel()->getMatchReadout() != Panel::noteText (Note::needsReferenceAudio));
 }
 
 PROREF_TEST (windowTakesDroppedFilesAndSlotKeys)

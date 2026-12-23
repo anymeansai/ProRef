@@ -5,6 +5,8 @@
 #include "reference/ReferenceLoader.h"
 
 #include <cmath>
+#include <initializer_list>
+#include <memory>
 
 namespace proref::ui
 {
@@ -30,20 +32,43 @@ namespace
         constexpr int metersTop = 8, metersBottom = 444;
         constexpr int knobCentreY = 512;
 
-        // The modules, along the foot: so far the EQ match.
+        // The modules, along the foot: the EQ match, the dynamics match, and MATCH with what it
+        // has to say.
         constexpr int stripTop = 532;
+        constexpr int secondRowTop = 596;
         constexpr int moduleKnobCentreY = 570;
+        constexpr int moduleKeyWidth = 52;          // a module's power key
+
         constexpr int toneKnobCentreX = 84;
         constexpr int toneLeft = 152;               // the power key, and Smooth under it
         constexpr int toneRight = 344;
-        constexpr int dividerX = 362;
-        constexpr int matchLeft = 380, matchWidth = 132, matchHeight = 46;
-        constexpr int readoutLeft = 524;
-        constexpr int secondRowTop = 596;
-        constexpr int latencyWidth = 216;
+        constexpr int dividerX = 353;               // between the EQ and the dynamics
 
-        constexpr int hintCentreY = 622;            // two lines, under the trim knob
+        constexpr int dynamicsKnobCentreX = 412;
+        constexpr int dynamicsKeyLeft = 468;        // the power key, and the bands' gains under it
+        constexpr int gainViewTop = 574, gainViewHeight = 54;
+        constexpr int dividerBX = 529;              // between the modules and MATCH
+
+        constexpr int matchLeft = 538, matchWidth = 132, matchHeight = 46;
+        constexpr int clearLeft = 682;
+        constexpr int readoutLeft = 538;
+
+        // Under the trim knob: the latency mode, and a line of key hints.
+        constexpr int latencyTop = 598;
+        constexpr int latencyWidth = 190;
+        constexpr int hintCentreY = 643;
     }
+
+    // How a control with nothing to work on yet is dimmed: the skin's own figures.
+    constexpr float dimmedKnobAlpha = 0.45f;
+    constexpr float dimmedSelectorAlpha = 0.55f;
+
+    // How long the read-out says why MATCH could not match.
+    constexpr juce::uint32 noteMilliseconds = 3500;
+
+    // The read-out under MATCH: its label on the left, its text on the right.
+    constexpr float readoutPadX = 12.0f;
+    constexpr float readoutGap = 14.0f;             // the least between the label and the text
 
     using Status = reference::ReferenceLibrary::Status;
 
@@ -69,13 +94,24 @@ namespace
 
     juce::Rectangle<int> matchReadoutArea()
     {
-        return { layout::readoutLeft, layout::stripTop, layout::mainRight - layout::readoutLeft, layout::matchHeight };
+        return { layout::readoutLeft, layout::secondRowTop, layout::mainRight - layout::readoutLeft, layout::keyHeight };
     }
 
     juce::Rectangle<int> latencyReadoutArea()
     {
-        const auto left = layout::readoutLeft + layout::latencyWidth + 8;
-        return { left, layout::secondRowTop, layout::mainRight - left, layout::keyHeight };
+        const auto left = layout::sideLeft + layout::latencyWidth + 8;
+        return { left, layout::latencyTop, layout::sideRight - left, layout::keyHeight };
+    }
+
+    /** A whole number of per cent, as the Amount knobs print and read it. */
+    juce::String percentText (double value)
+    {
+        return juce::String (juce::roundToInt (value)) + " %";
+    }
+
+    double percentValue (const juce::String& text)
+    {
+        return text.retainCharacters (".,0123456789").replaceCharacter (',', '.').getDoubleValue();
     }
 
     juce::Rectangle<int> slotReadoutArea()
@@ -114,11 +150,13 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
                         "Follow the reference in bands a third of an octave wide: its tone, not its notes.",
                         "Follow the reference in bands half an octave wide.",
                         "Follow the reference in bands an octave wide: only its broad balance." }),
+      dynamicsKnob (KnobSize::small, "DYNAMICS"),
+      dynamicsKey (skinToUse, "ON"),
       matchEqKey (skinToUse, "MATCH"),
       matchClearKey (skinToUse, "CLEAR MATCH"),
       latencySelector (skinToUse, "Latency mode", upperCase (params::latencyChoices()),
-                       { "Linear phase: the EQ changes the tone and nothing else. The plug-in is 128 ms late, which the host makes up for.",
-                         "Minimum phase: no delay at all, for tracking and mixing. The EQ shifts phase as an analogue EQ would." })
+                       { "Linear phase: the EQ and the band split change what they are asked to and nothing else. The plug-in is 128 ms late, which the host makes up for.",
+                         "Minimum phase: no delay at all, for tracking and mixing. The EQ and the band split shift phase as analogue filters would." })
 {
     setTitle ("ProRef");
     setWantsKeyboardFocus (true);
@@ -237,14 +275,14 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
     trimKnob.updateText();
 
     //==============================================================================
-    // The EQ match: its Amount, its power and Smooth, MATCH itself, and the latency mode.
+    // The EQ match: its Amount, its power and Smooth.
     add (toneKnob, toneId);
     toneKnob.setTitle ("Tone amount");
     toneKnob.setTooltip ("How much of the match's EQ is applied: 0 % leaves your mix as it is, 100 % takes it all the way to the reference's tone.");
     toneKnob.setHelpText (toneKnob.getTooltip());
     toneAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.getState(), params::id::toneAmount, toneKnob);
-    toneKnob.textFromValueFunction = [] (double value) { return juce::String (juce::roundToInt (value)) + " %"; };
-    toneKnob.valueFromTextFunction = [] (const juce::String& text) { return text.retainCharacters (".,0123456789").replaceCharacter (',', '.').getDoubleValue(); };
+    toneKnob.textFromValueFunction = [] (double value) { return percentText (value); };
+    toneKnob.valueFromTextFunction = [] (const juce::String& text) { return percentValue (text); };
     toneKnob.setGestureTarget (&parameter (processor, params::id::toneAmount), nullptr);
     toneKnob.setKeyboardStep (1.0);
     toneKnob.updateText();
@@ -265,10 +303,40 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
                                                                     [this] (float value) { smoothSelector.setSelected (juce::roundToInt (value)); });
     smoothAttachment->sendInitialUpdate();
 
+    //==============================================================================
+    // The dynamics match: its Amount, its power, and what it is doing to each band.
+    add (dynamicsKnob, dynamicsId);
+    dynamicsKnob.setTitle ("Dynamics amount");
+    dynamicsKnob.setTooltip ("How much of the match's dynamics is applied: 0 % leaves your mix's dynamics as they are, 100 % makes each band's level move the way the reference's does.");
+    dynamicsKnob.setHelpText (dynamicsKnob.getTooltip());
+    dynamicsAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.getState(), params::id::dynamicsAmount, dynamicsKnob);
+    dynamicsKnob.textFromValueFunction = [] (double value) { return percentText (value); };
+    dynamicsKnob.valueFromTextFunction = [] (const juce::String& text) { return percentValue (text); };
+    dynamicsKnob.setGestureTarget (&parameter (processor, params::id::dynamicsAmount), nullptr);
+    dynamicsKnob.setKeyboardStep (1.0);
+    dynamicsKnob.updateText();
+
+    add (dynamicsKey, dynamicsOnId);
+    dynamicsKey.setHasLamp (true);
+    dynamicsKey.setTitle ("Dynamics on");
+    dynamicsKey.setTooltip ("Switch the match's dynamics in and out, without a click and without the timing changing.");
+    dynamicsKey.setHelpText (dynamicsKey.getTooltip());
+    dynamicsKey.onClick = [this] { dynamicsOnAttachment->setValueAsCompleteGesture (dynamicsKey.getToggleState() ? 0.0f : 1.0f); };
+    dynamicsOnAttachment = std::make_unique<juce::ParameterAttachment> (parameter (processor, params::id::dynamicsOn),
+                                                                        [this] (float value) { dynamicsKey.setToggleState (value > 0.5f, juce::dontSendNotification); });
+    dynamicsOnAttachment->sendInitialUpdate();
+
+    add (gainView, dynamicsGainId);
+
+    // A note of the dynamics from before the window was opened is not news any more.
+    dynamicsNoteSerial = processor.getDynamics().getView().noteSerial;
+
+    //==============================================================================
+    // MATCH, which makes both, and the latency mode, which both follow.
     add (matchEqKey, matchId);
     matchEqKey.setHasLamp (true);
     matchEqKey.setTitle ("Match");
-    matchEqKey.setTooltip ("Make an EQ that takes your mix, as it played over the last minute, to the tone of the reference's region. Key: M");
+    matchEqKey.setTooltip ("Match your mix, as it played over the last minute, to the reference's region: an EQ for its tone and, a moment later, its dynamics band by band. Key: M");
     matchEqKey.setHelpText (matchEqKey.getTooltip());
     matchEqKey.onClick = [this] { pressMatch(); };
 
@@ -279,6 +347,7 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
     matchClearKey.onClick = [this]
     {
         processor.clearMatch();
+        refreshDynamics();
         refreshTone();
     };
 
@@ -372,12 +441,17 @@ void ReferencingPanel::resized()
     trimKnob.setRingCentre ({ (sideLeft + sideRight) / 2, knobCentreY });
 
     toneKnob.setRingCentre ({ toneKnobCentreX, moduleKnobCentreY });
-    toneKey.setKeyBounds ({ toneLeft, stripTop, 76, keyHeight });
+    toneKey.setKeyBounds ({ toneLeft, stripTop, moduleKeyWidth, keyHeight });
     smoothSelector.setBounds (toneLeft, secondRowTop, toneRight - toneLeft, keyHeight);
 
+    dynamicsKnob.setRingCentre ({ dynamicsKnobCentreX, moduleKnobCentreY });
+    dynamicsKey.setKeyBounds ({ dynamicsKeyLeft, stripTop, moduleKeyWidth, keyHeight });
+    gainView.setGlassBounds ({ dynamicsKeyLeft, gainViewTop, moduleKeyWidth, gainViewHeight });
+
+    // CLEAR MATCH beside MATCH, on its middle line.
     matchEqKey.setKeyBounds ({ matchLeft, stripTop, matchWidth, matchHeight });
-    matchClearKey.setKeyBounds ({ matchLeft, secondRowTop, matchWidth, keyHeight });
-    latencySelector.setBounds (readoutLeft, secondRowTop, latencyWidth, keyHeight);
+    matchClearKey.setKeyBounds ({ clearLeft, stripTop + (matchHeight - keyHeight) / 2, matchWidth, keyHeight });
+    latencySelector.setBounds (sideLeft, latencyTop, latencyWidth, keyHeight);
 }
 
 void ReferencingPanel::paint (juce::Graphics& g)
@@ -451,18 +525,17 @@ void ReferencingPanel::paint (juce::Graphics& g)
         g.drawRoundedRectangle (waveform.getBounds().toFloat().expanded (2.0f), ember::glassRadius + ember::bezelInset + 2.0f, 1.5f);
     }
 
-    // The EQ match: what MATCH has to go on, or what it made.
+    // The match: what MATCH has to go on, what it is doing, or what it made.
     {
         const auto area = matchReadoutArea().toFloat();
         ember::lcd (g, area);
 
         const auto faint = ! matchTextIsNote && ! matched;
-        skin.drawText (g, TextRole::menuHeader, matched && ! matchTextIsNote ? "MATCHED TO" : "MATCH", area.getX() + 12.0f, area.getCentreY(),
+        skin.drawText (g, TextRole::menuHeader, matchLabel, area.getX() + readoutPadX, area.getCentreY(),
                        juce::Justification::left, ember::col::screenFaint);
 
-        const auto labelWidth = skin.getTextWidth (TextRole::menuHeader, matched && ! matchTextIsNote ? "MATCHED TO" : "MATCH");
         auto text = matchText;
-        const auto room = area.getWidth() - 24.0f - labelWidth - 14.0f;
+        const auto room = getMatchReadoutRoom();
 
         if (skin.getTextWidth (TextRole::label, text) > room)
         {
@@ -472,7 +545,7 @@ void ReferencingPanel::paint (juce::Graphics& g)
             text = text.trimEnd() + "...";
         }
 
-        skin.drawText (g, TextRole::label, text, area.getRight() - 12.0f, area.getCentreY(), juce::Justification::right,
+        skin.drawText (g, TextRole::label, text, area.getRight() - readoutPadX, area.getCentreY(), juce::Justification::right,
                        matchTextIsNote ? ember::col::alert : (faint ? ember::col::screenSoft : ember::col::screenInk));
     }
 
@@ -482,20 +555,43 @@ void ReferencingPanel::paint (juce::Graphics& g)
         skin.drawText (g, TextRole::value, latencyText, area.getRight(), area.getCentreY(), juce::Justification::right, skin.getTheme().soft);
     }
 
-    // "Smooth", over its selector, and the line between the module and MATCH.
+    // "Smooth", over its selector, and the lines between the EQ, the dynamics and MATCH.
     skin.drawText (g, TextRole::tick, "SMOOTH, OCTAVES", static_cast<float> (layout::toneLeft + 2), static_cast<float> (layout::secondRowTop - 11),
                    juce::Justification::left, skin.getTheme().soft.withAlpha (0.8f));
 
     g.setColour (ember::col::tick.withAlpha (0.35f));
-    g.fillRect (static_cast<float> (layout::dividerX), static_cast<float> (layout::stripTop), 1.0f,
-                static_cast<float> (layout::secondRowTop + layout::keyHeight - layout::stripTop));
 
-    const auto hintX = static_cast<float> (layout::sideLeft + layout::sideRight) * 0.5f;
-    const auto hintColour = skin.getTheme().soft.withAlpha (0.55f);
-    skin.drawText (g, TextRole::tick, "KEYS  A / B SWITCH   M MATCH", hintX, static_cast<float> (layout::hintCentreY),
-                   juce::Justification::horizontallyCentred, hintColour);
-    skin.drawText (g, TextRole::tick, "1 TO 8 CHOOSE A REFERENCE", hintX, static_cast<float> (layout::hintCentreY + 16),
-                   juce::Justification::horizontallyCentred, hintColour);
+    for (const auto x : { layout::dividerX, layout::dividerBX })
+        g.fillRect (static_cast<float> (x), static_cast<float> (layout::stripTop), 1.0f,
+                    static_cast<float> (layout::secondRowTop + layout::keyHeight - layout::stripTop));
+
+    skin.drawText (g, TextRole::tick, getKeyHints(), static_cast<float> (layout::sideLeft + layout::sideRight) * 0.5f,
+                   static_cast<float> (layout::hintCentreY), juce::Justification::horizontallyCentred, skin.getTheme().soft.withAlpha (0.55f));
+}
+
+float ReferencingPanel::getMatchReadoutRoom() const
+{
+    return static_cast<float> (matchReadoutArea().getWidth()) - 2.0f * readoutPadX - skin.getTextWidth (TextRole::menuHeader, matchLabel) - readoutGap;
+}
+
+juce::String ReferencingPanel::getKeyHints()
+{
+    return "KEYS  A / B   M MATCH   1 TO 8 REFERENCE";
+}
+
+juce::String ReferencingPanel::noteText (engine::DynamicsView::Note note)
+{
+    using Note = engine::DynamicsView::Note;
+
+    switch (note)
+    {
+        case Note::needsMyMix:              return "DYNAMICS NEED 10 s OF MIX";
+        case Note::needsReferenceAudio:     return "DYNAMICS NEED THE FILE";
+        case Note::needsLongerReference:    return "DYNAMICS NEED A 10 s REGION";
+        case Note::none:                    break;
+    }
+
+    return {};
 }
 
 //==============================================================================
@@ -599,8 +695,46 @@ void ReferencingPanel::pressMatch()
         case Processor::MatchOutcome::needsAudio:       matchNote = "PLAY YOUR MIX FIRST"; break;
     }
 
-    matchNoteUntil = juce::Time::getMillisecondCounter() + 3500;
+    matchNoteUntil = juce::Time::getMillisecondCounter() + noteMilliseconds;
+
+    // The EQ is made by now. The dynamics follow in a moment, or have already said why not.
+    refreshDynamics();
     refreshTone();
+}
+
+void ReferencingPanel::refreshDynamics()
+{
+    const auto view = processor.getDynamics().getView();
+
+    if (view.revision != dynamicsRevision)
+    {
+        dynamicsRevision = view.revision;
+        dynamicsMatched = view.matched;
+        dynamicsSolving = view.solving;
+
+        // Until there is something to scale, the module's controls are dimmed, as the EQ's are.
+        dynamicsKnob.setAlpha (dynamicsMatched ? 1.0f : dimmedKnobAlpha);
+        dynamicsKey.setDimmed (! dynamicsMatched);
+        gainView.setMatched (dynamicsMatched);
+        matchClearKey.setEnabled (matched || dynamicsMatched);
+    }
+
+    // Why the last press of MATCH made no dynamics match: said once for each press, where the
+    // read-out says why MATCH could do nothing at all. It comes when the solver has looked, which
+    // is a moment after the press.
+    if (view.noteSerial != dynamicsNoteSerial)
+    {
+        dynamicsNoteSerial = view.noteSerial;
+        const auto text = noteText (view.note);
+
+        if (text.isNotEmpty())
+        {
+            matchNote = text;
+            matchNoteUntil = juce::Time::getMillisecondCounter() + noteMilliseconds;
+        }
+    }
+
+    gainView.setGains (processor.getBands().getGainsDb());
 }
 
 void ReferencingPanel::refreshTone()
@@ -614,12 +748,12 @@ void ReferencingPanel::refreshTone()
         analyzer.setTone (view);
 
         matchEqKey.setToggleState (matched, juce::dontSendNotification);
-        matchClearKey.setEnabled (matched);
+        matchClearKey.setEnabled (matched || dynamicsMatched);
 
         // Until there is something to scale, the module's controls are dimmed.
-        toneKnob.setAlpha (matched ? 1.0f : 0.45f);
+        toneKnob.setAlpha (matched ? 1.0f : dimmedKnobAlpha);
         toneKey.setDimmed (! matched);
-        smoothSelector.setAlpha (matched ? 1.0f : 0.55f);
+        smoothSelector.setAlpha (matched ? 1.0f : dimmedSelectorAlpha);
 
         captureShown = -1.0;
     }
@@ -638,9 +772,11 @@ void ReferencingPanel::refreshTone()
         }
     }
 
-    // What the read-out says: why MATCH did nothing, for a moment; else what was matched to; else
-    // how much of my mix there is to match with.
+    // What the read-out says: why MATCH did nothing, or did not match the dynamics, for a moment;
+    // else what was matched to; else how much of my mix there is to match with. Its label says
+    // "MATCHING" for as long as the dynamics are being solved.
     const auto noteShowing = matchNote.isNotEmpty() && juce::Time::getMillisecondCounter() < matchNoteUntil;
+    const juce::String label (noteShowing ? "MATCH" : dynamicsSolving ? "MATCHING" : matched ? "MATCHED TO" : "MATCH");
     juce::String text;
 
     if (noteShowing)
@@ -659,9 +795,10 @@ void ReferencingPanel::refreshTone()
                                                           : juce::String (juce::roundToInt (seconds)) + " s OF YOUR MIX READY";
     }
 
-    if (text != matchText || noteShowing != matchTextIsNote)
+    if (text != matchText || label != matchLabel || noteShowing != matchTextIsNote)
     {
         matchText = text;
+        matchLabel = label;
         matchTextIsNote = noteShowing;
         repaint (matchReadoutArea());
     }
@@ -694,6 +831,7 @@ void ReferencingPanel::refreshNow()
     playKey.setTooltip (playing ? "Pause the reference." : "Let the reference play.");
 
     refreshLevelReadout();
+    refreshDynamics();
     refreshTone();
 }
 

@@ -1,10 +1,12 @@
 #pragma once
 
 #include "AnalyzerView.h"
+#include "BandGainView.h"
 #include "Knob.h"
 #include "MetersView.h"
 #include "WaveformView.h"
 #include "Widgets.h"
+#include "engine/DynamicsMatch.h"
 
 #include <array>
 #include <memory>
@@ -19,7 +21,8 @@ namespace proref::ui
 
 /** Everything under the header: the A/B switch and the level match, the analyzer, the reference
     slots with the waveform and region of the active one, the meters, and along the foot the
-    modules that change the sound: so far the EQ match, with its MATCH key.
+    modules that change the sound: so far the EQ match and the dynamics match, and the MATCH key
+    that makes both.
 
     It reads the processor's measurements thirty times a second and never makes the audio thread
     wait. Audio files dropped anywhere on it go into the reference slots.
@@ -47,9 +50,25 @@ public:
     /** What the level read-out beside the level match shows. */
     juce::String getLevelReadout() const        { return levelText; }
 
-    /** What the read-out beside MATCH says. */
+    /** What the read-out under MATCH says, and the label in front of it: "MATCH", "MATCHING"
+        while the dynamics are being solved, "MATCHED TO" before the reference's name. And whether
+        what it says is a note: why the last press of MATCH did less than was asked, shown for a
+        few seconds in the colour that warns.
+    */
     juce::String getMatchReadout() const        { return matchText; }
+    juce::String getMatchLabel() const          { return matchLabel; }
+    bool isMatchReadoutANote() const            { return matchTextIsNote; }
     juce::String getLatencyReadout() const      { return latencyText; }
+
+    /** How wide the read-out's text may be beside its label as it is now, in pixels; a longer
+        one is drawn shortened. And the line of key hints under the latency mode. (For the tests:
+        every text the window can print has to fit where it is printed.)
+    */
+    float getMatchReadoutRoom() const;
+    static juce::String getKeyHints();
+
+    /** What the read-out says for a few seconds when MATCH made no dynamics match. */
+    static juce::String noteText (engine::DynamicsView::Note);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -78,6 +97,9 @@ public:
     static constexpr const char* toneId = "tone";
     static constexpr const char* toneOnId = "tone-on";
     static constexpr const char* toneSmoothId = "tone-smooth";
+    static constexpr const char* dynamicsId = "dynamics";
+    static constexpr const char* dynamicsOnId = "dynamics-on";
+    static constexpr const char* dynamicsGainId = "dynamics-gain";
     static constexpr const char* matchId = "match";
     static constexpr const char* matchClearId = "match-clear";
     static constexpr const char* latencyModeId = "latency-mode";
@@ -91,6 +113,7 @@ private:
     void refreshSlots();
     void refreshLevelReadout();
     void refreshTone();
+    void refreshDynamics();
     void pressMatch();
     void chooseFile();
     void setListening (bool toB);
@@ -114,12 +137,20 @@ private:
     KnobSlider toneKnob;
     KeyButton toneKey;
     Segmented smoothSelector;
+
+    // The dynamics match.
+    KnobSlider dynamicsKnob;
+    KeyButton dynamicsKey;
+    BandGainView gainView;
+
+    // What makes both, and what both share.
     KeyButton matchEqKey, matchClearKey;
     Segmented latencySelector;
 
     std::unique_ptr<juce::ParameterAttachment> listenAttachment, matchAttachment, monitorAttachment, modeAttachment;
     std::unique_ptr<juce::ParameterAttachment> toneOnAttachment, smoothAttachment, latencyAttachment, regionLowAttachment, regionHighAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment;
+    std::unique_ptr<juce::ParameterAttachment> dynamicsOnAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment, dynamicsAttachment;
     std::unique_ptr<juce::FileChooser> chooser;
 
     reference::ReferenceLibrary::Slot activeSlot;
@@ -127,9 +158,13 @@ private:
     juce::String levelText;
     bool levelOver = false;
 
-    juce::String matchText, latencyText;
+    juce::String matchText, matchLabel { "MATCH" }, latencyText;
     bool matchTextIsNote = false, matched = false;
     int toneRevision = -1;
+
+    bool dynamicsMatched = false, dynamicsSolving = false;
+    int dynamicsRevision = -1;
+    int dynamicsNoteSerial = 0;             // of the last note of the dynamics that was shown, or was there when the window opened
     double captureShown = -1.0;
     juce::String matchNote;                 // why MATCH could not match, for a few seconds
     juce::uint32 matchNoteUntil = 0;

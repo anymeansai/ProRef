@@ -8,11 +8,10 @@ namespace proref::ui
 namespace
 {
     constexpr float glassRadius = 6.0f;
-    constexpr float inset = 6.0f;               // from the glass to the bars
+    constexpr float inset = 6.0f;               // from the glass's edge to the bars
     constexpr float trackWidth = 7.0f;
     constexpr float trackGap = 4.0f;
     constexpr float trackRadius = 2.0f;
-    constexpr float dimmedAlpha = 0.45f;        // the skin's own, as for a knob with nothing to scale
     constexpr double longestStepSeconds = 0.1;  // a window that was hidden does not make the bars drop at once
 }
 
@@ -21,15 +20,18 @@ BandGainView::BandGainView()
     setTitle ("Dynamics gain per band");
     setTooltip ("What the dynamics are doing to each band now. Low band on the left; up is louder, down is quieter.");
     setDescription (getTooltip());
-
-    // The glass has a dark rim one pixel outside its edge, as every glass of the window has.
-    setPaintingIsUnclipped (true);
     setAlpha (dimmedAlpha);
 }
 
 bool BandGainView::isLit (float gainDb) noexcept
 {
     return std::abs (gainDb) >= stepDb;
+}
+
+bool BandGainView::hitTest (int x, int y)
+{
+    // The glass alone: the margin round it lies over the knob and the key beside it.
+    return glass().contains (x, y);
 }
 
 void BandGainView::setMatched (bool shouldBeMatched)
@@ -42,24 +44,24 @@ void BandGainView::setMatched (bool shouldBeMatched)
     drawn.fill (0.0f);
     lastTime = 0.0;
     setAlpha (matched ? 1.0f : dimmedAlpha);
-
-    // The rim lies outside the component, where only the parent's painting reaches it.
-    if (auto* parent = getParentComponent())
-        parent->repaint (getBounds().expanded (2));
-    else
-        repaint();
+    repaint();
 }
 
 void BandGainView::setGains (const std::array<float, numBands>& gainsDb)
 {
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    const auto seconds = lastTime > 0.0 ? juce::jlimit (0.0, longestStepSeconds, (now - lastTime) * 0.001) : 0.0;
+    lastTime = now;
+
+    setGains (gainsDb, seconds);
+}
+
+void BandGainView::setGains (const std::array<float, numBands>& gainsDb, double secondsSinceTheLast)
+{
     if (! matched)
         return;
 
-    const auto now = juce::Time::getMillisecondCounterHiRes();
-    const auto seconds = lastTime > 0.0 ? juce::jlimit (0.0, longestStepSeconds, (now - lastTime) * 0.001) : 0.0;
-    const auto fall = fallDbPerSecond * static_cast<float> (seconds);
-    lastTime = now;
-
+    const auto fall = fallDbPerSecond * static_cast<float> (std::max (0.0, secondsSinceTheLast));
     auto changed = false;
 
     for (size_t b = 0; b < shown.size(); ++b)
@@ -79,8 +81,10 @@ void BandGainView::setGains (const std::array<float, numBands>& gainsDb)
         changed = changed || std::abs (bar - drawn[b]) >= stepDb || isLit (bar) != isLit (drawn[b]);
     }
 
+    // The glass and its rim, not the margin: the knob and the key beside it are not drawn again
+    // thirty times a second for the bars' sake.
     if (changed)
-        repaint();
+        repaint (glass().expanded (1));
 }
 
 std::array<float, BandGainView::numBands> BandGainView::getShownGains() const noexcept
@@ -95,7 +99,7 @@ std::array<float, BandGainView::numBands> BandGainView::getShownGains() const no
 
 void BandGainView::paint (juce::Graphics& g)
 {
-    const auto bounds = getLocalBounds().toFloat();
+    const auto bounds = glass().toFloat();
     ember::lcd (g, bounds, glassRadius);
 
     const auto inner = bounds.reduced (inset);
@@ -114,7 +118,11 @@ void BandGainView::paint (juce::Graphics& g)
     g.setColour (ember::col::screenFaint.withAlpha (0.6f));
     g.fillRect (inner.getX(), middle - 0.5f, inner.getWidth(), 1.0f);
 
-    drawn = shown;
+    // Only a paint of the whole glass counts as the bars drawn anew. The knob and the key beside
+    // it have a corner of the margin painted again now and then, which leaves the bars as they
+    // were on the screen.
+    if (g.getClipBounds().contains (glass()))
+        drawn = shown;
 
     if (! matched)
         return;
@@ -130,8 +138,11 @@ void BandGainView::paint (juce::Graphics& g)
         const auto magnitude = std::min (1.0f, std::abs (gain) / fullScaleDb);
         const auto height = std::max (1.0f, magnitude * reach);
         const auto x = left + static_cast<float> (b) * (trackWidth + trackGap);
-        const auto corner = std::min (trackRadius, height);
         const auto up = gain > 0.0f;
+
+        // Square, standing on the middle line. Only where it reaches the round end of its track
+        // is its far end rounded, as far as the track's is there.
+        const auto corner = juce::jlimit (0.0f, trackRadius, height - (reach - trackRadius));
 
         juce::Path shape;
         shape.addRoundedRectangle (x, up ? middle - height : middle, trackWidth, height, corner, corner, up, up, ! up, ! up);

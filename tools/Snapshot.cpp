@@ -1,24 +1,30 @@
 // The UI snapshot tool: ProRefSnapshot <output folder>
 //
 // Renders the interface to PNG files without putting a window on screen: the window at work (a
-// mix playing, a reference loaded and heard), the window as it first opens, the window waiting for
-// a licence key, and the knob on its own (the part the rest of the skin is built around). Nothing
-// reaches the network or the user's own settings.
+// mix playing, a reference loaded and heard), the same with my mix heard and the dynamics match
+// moving its four bands, the window as it first opens, the window waiting for a licence key, and
+// the knob on its own (the part the rest of the skin is built around). Nothing reaches the network
+// or the user's own settings.
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
 #include "licensing/Activation.h"
 #include "licensing/MachineId.h"
+#include "ui/BandGainView.h"
 #include "ui/Editor.h"
 #include "ui/Knob.h"
 #include "ui/LookAndFeel.h"
+#include "ui/ReferencingPanel.h"
 
 #include "reference/Files.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <memory>
 #include <random>
 
@@ -41,6 +47,18 @@ namespace
     void pump (int milliseconds)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (milliseconds);
+    }
+
+    juce::Component* find (juce::Component& root, const juce::String& id)
+    {
+        if (root.getComponentID() == id)
+            return &root;
+
+        for (auto* child : root.getChildren())
+            if (auto* found = find (*child, id))
+                return found;
+
+        return nullptr;
     }
 
     /** Something with the shape of music, for the pictures: noise that falls with frequency
@@ -236,7 +254,8 @@ int main (int argc, char* argv[])
     }
 
     // The window at work: a reference is loaded with its region on the chorus, my mix has played
-    // and been matched to it, and B is being heard.
+    // and been matched to it, and B is being heard. Then the same with my mix heard, and the
+    // dynamics match moving its bands.
     {
         constexpr double rate = 48000.0;
         files::TempFolder temp;
@@ -264,6 +283,13 @@ int main (int argc, char* argv[])
         // picture does not depend on when that thread has its turn.)
         ok = processor.matchNow() == proref::Processor::MatchOutcome::matched && ok;
         processor.getDynamics().update();
+
+        if (! processor.getDynamics().getView().matched)
+        {
+            std::printf ("FAILED  the dynamics were not matched: the pictures would show their controls dimmed\n");
+            ok = false;
+        }
+
         play (processor, mine);
 
         if (auto* listen = processor.getState().getParameter (proref::params::id::listenB))
@@ -276,6 +302,30 @@ int main (int argc, char* argv[])
 
         pump (150);
         ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window.png")) && ok;
+
+        // My mix heard again, for long enough that the reference's live trace has died away,
+        // and the dynamics at work on it. The four bars are put where a picture shows all they
+        // can show: two bands held down, two brought up, each by another amount. (What the
+        // engine gives them moves with the music, and with the moment the picture is taken.)
+        if (auto* listen = processor.getState().getParameter (proref::params::id::listenB))
+            listen->setValueNotifyingHost (0.0f);
+
+        play (processor, mine);
+        pump (150);
+
+        if (auto* bars = dynamic_cast<proref::ui::BandGainView*> (find (*editor, proref::ui::ReferencingPanel::dynamicsGainId)))
+        {
+            bars->setMatched (false);       // lets go of whatever the bars were holding
+            bars->setMatched (true);
+            bars->setGains (std::array<float, proref::ui::BandGainView::numBands> { -3.2f, -1.1f, 0.8f, 2.4f });
+        }
+        else
+        {
+            std::printf ("FAILED  the window has no gain bars\n");
+            ok = false;
+        }
+
+        ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window-dynamics.png")) && ok;
 
         editor.reset();
         processor.releaseResources();
