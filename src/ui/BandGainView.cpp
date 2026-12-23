@@ -1,0 +1,145 @@
+#include "BandGainView.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace proref::ui
+{
+namespace
+{
+    constexpr float glassRadius = 6.0f;
+    constexpr float inset = 6.0f;               // from the glass to the bars
+    constexpr float trackWidth = 7.0f;
+    constexpr float trackGap = 4.0f;
+    constexpr float trackRadius = 2.0f;
+    constexpr float dimmedAlpha = 0.45f;        // the skin's own, as for a knob with nothing to scale
+    constexpr double longestStepSeconds = 0.1;  // a window that was hidden does not make the bars drop at once
+}
+
+BandGainView::BandGainView()
+{
+    setTitle ("Dynamics gain per band");
+    setTooltip ("What the dynamics are doing to each band now. Low band on the left; up is louder, down is quieter.");
+    setDescription (getTooltip());
+
+    // The glass has a dark rim one pixel outside its edge, as every glass of the window has.
+    setPaintingIsUnclipped (true);
+    setAlpha (dimmedAlpha);
+}
+
+bool BandGainView::isLit (float gainDb) noexcept
+{
+    return std::abs (gainDb) >= stepDb;
+}
+
+void BandGainView::setMatched (bool shouldBeMatched)
+{
+    if (matched == shouldBeMatched)
+        return;
+
+    matched = shouldBeMatched;
+    shown.fill (0.0f);
+    drawn.fill (0.0f);
+    lastTime = 0.0;
+    setAlpha (matched ? 1.0f : dimmedAlpha);
+
+    // The rim lies outside the component, where only the parent's painting reaches it.
+    if (auto* parent = getParentComponent())
+        parent->repaint (getBounds().expanded (2));
+    else
+        repaint();
+}
+
+void BandGainView::setGains (const std::array<float, numBands>& gainsDb)
+{
+    if (! matched)
+        return;
+
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    const auto seconds = lastTime > 0.0 ? juce::jlimit (0.0, longestStepSeconds, (now - lastTime) * 0.001) : 0.0;
+    const auto fall = fallDbPerSecond * static_cast<float> (seconds);
+    lastTime = now;
+
+    auto changed = false;
+
+    for (size_t b = 0; b < shown.size(); ++b)
+    {
+        const auto target = std::isfinite (gainsDb[b]) ? gainsDb[b] : 0.0f;
+        auto& bar = shown[b];
+
+        // Further from the middle than the bar is: there at once. Nearer: the bar comes after it
+        // at its steady rate, through the middle if the gain has changed sides.
+        if (std::abs (target) >= std::abs (bar))
+            bar = target;
+        else if (target > bar)
+            bar = std::min (target, bar + fall);
+        else
+            bar = std::max (target, bar - fall);
+
+        changed = changed || std::abs (bar - drawn[b]) >= stepDb || isLit (bar) != isLit (drawn[b]);
+    }
+
+    if (changed)
+        repaint();
+}
+
+std::array<float, BandGainView::numBands> BandGainView::getShownGains() const noexcept
+{
+    std::array<float, numBands> gains {};
+
+    for (size_t b = 0; b < gains.size(); ++b)
+        gains[b] = matched && isLit (shown[b]) ? shown[b] : 0.0f;
+
+    return gains;
+}
+
+void BandGainView::paint (juce::Graphics& g)
+{
+    const auto bounds = getLocalBounds().toFloat();
+    ember::lcd (g, bounds, glassRadius);
+
+    const auto inner = bounds.reduced (inset);
+    const auto middle = inner.getCentreY();
+    const auto reach = inner.getHeight() * 0.5f;        // a bar's full height, either way
+
+    // The four tracks, centred as a group whatever size the view is given.
+    const auto groupWidth = static_cast<float> (numBands) * trackWidth + static_cast<float> (numBands - 1) * trackGap;
+    const auto left = inner.getCentreX() - groupWidth * 0.5f;
+
+    g.setColour (ember::col::ledOff);
+
+    for (int b = 0; b < numBands; ++b)
+        g.fillRoundedRectangle (left + static_cast<float> (b) * (trackWidth + trackGap), inner.getY(), trackWidth, inner.getHeight(), trackRadius);
+
+    g.setColour (ember::col::screenFaint.withAlpha (0.6f));
+    g.fillRect (inner.getX(), middle - 0.5f, inner.getWidth(), 1.0f);
+
+    drawn = shown;
+
+    if (! matched)
+        return;
+
+    for (int b = 0; b < numBands; ++b)
+    {
+        const auto gain = shown[static_cast<size_t> (b)];
+
+        if (! isLit (gain))
+            continue;
+
+        // A lit bar is a pixel high at the least: the smallest gain that is shown is seen.
+        const auto magnitude = std::min (1.0f, std::abs (gain) / fullScaleDb);
+        const auto height = std::max (1.0f, magnitude * reach);
+        const auto x = left + static_cast<float> (b) * (trackWidth + trackGap);
+        const auto corner = std::min (trackRadius, height);
+        const auto up = gain > 0.0f;
+
+        juce::Path shape;
+        shape.addRoundedRectangle (x, up ? middle - height : middle, trackWidth, height, corner, corner, up, up, ! up, ! up);
+
+        ember::shadow (g, shape, ember::col::glow.withAlpha (0.55f), 4);
+        g.setColour (ember::heat (0.3f + 0.7f * magnitude));
+        g.fillPath (shape);
+    }
+}
+
+} // namespace proref::ui

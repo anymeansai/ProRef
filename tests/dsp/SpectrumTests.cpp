@@ -4,9 +4,16 @@
 #include "Signals.h"
 #include "TestFramework.h"
 
+#include "dsp/Fault.h"
 #include "dsp/Loudness.h"
 #include "dsp/Resampler.h"
 #include "dsp/Spectrum.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <vector>
 
 using namespace proref::dsp;
 
@@ -191,6 +198,104 @@ PROREF_TEST (silentFramesAreMarked)
                 CHECK (std::isfinite (value));
     });
     CHECK (silent < frames);
+}
+
+PROREF_TEST (framesThatHoldWhatCannotBeSoundAreLeftOut)
+{
+    // One sample that cannot be sound (not a number, or over +40 dBFS) takes the frames it lies
+    // in out of every average, and no others: the four of them, a sixth of a second each and a
+    // quarter of that apart. A sample of exactly +40 dBFS is the loudest that is still sound.
+    static constexpr int length = 96000;
+    static constexpr int frameLength = 8192, hop = 2048;
+    const auto clean = signals::noise (length, 21, 0.25);
+
+    const auto marks = [] (const signals::Stereo& s)
+    {
+        LongTermFramer framer;
+        framer.prepare (48000.0);
+        std::vector<bool> silent;
+
+        for (int start = 0; start < s.size(); start += 1000)
+            framer.process (s.left.data() + start, s.right.data() + start, std::min (1000, s.size() - start),
+                            [&silent] (const GridSpectrum&, bool isSilent) { silent.push_back (isSilent); });
+
+        return silent;
+    };
+
+    const auto cleanMarks = marks (clean);
+    CHECK (cleanMarks.size() == static_cast<size_t> ((length - frameLength) / hop + 1));
+    CHECK (std::count (cleanMarks.begin(), cleanMarks.end(), true) == 0);
+
+    const auto justOver = std::nextafter (faultPeak, 2.0f * faultPeak);
+    CHECK (justOver > faultPeak);
+
+    struct Fault { const char* what; float sample; bool left; int at; };
+
+    const Fault faults[] = {
+        { "not a number", std::numeric_limits<float>::quiet_NaN(), true, 30000 },
+        { "infinity", std::numeric_limits<float>::infinity(), false, 30000 },
+        { "minus 1e12", -1.0e12f, true, 30000 },
+        { "the first number over +40 dBFS", justOver, true, 30000 },
+        { "the same the other way up, in the right channel", -justOver, false, 30000 },
+        { "at a frame's first sample", justOver, true, 12 * hop },
+        { "at a frame's last sample", justOver, false, 12 * hop + frameLength - 1 },
+    };
+
+    for (const auto& fault : faults)
+    {
+        auto faulty = clean;
+        (fault.left ? faulty.left : faulty.right)[static_cast<size_t> (fault.at)] = fault.sample;
+        const auto got = marks (faulty);
+        CHECK (got.size() == cleanMarks.size());
+
+        // Frame k holds the samples from k hops on, a frame's length of them.
+        for (size_t k = 0; k < got.size(); ++k)
+        {
+            const auto first = static_cast<int> (k) * hop;
+            const auto holdsIt = first <= fault.at && fault.at < first + frameLength;
+            CHECK_MSG (got[k] == holdsIt, fault.what << ": frame " << k << (holdsIt ? " holds the sample and is counted" : " does not hold the sample and is left out"));
+        }
+
+        CHECK_MSG (std::count (got.begin(), got.end(), true) == 4, fault.what << ": " << std::count (got.begin(), got.end(), true) << " frames are left out");
+    }
+
+    // Exactly +40 dBFS, either way up: sound, and counted.
+    for (const auto sample : { faultPeak, -faultPeak })
+    {
+        auto loud = clean;
+        loud.right[30000] = sample;
+        const auto got = marks (loud);
+        CHECK (std::count (got.begin(), got.end(), true) == 0);
+    }
+
+    // Every frame beside those four is what it is without the fault, to the bit: nothing of the
+    // sample is carried from one frame into the next.
+    {
+        const auto framesOf = [] (const signals::Stereo& s)
+        {
+            LongTermFramer framer;
+            framer.prepare (48000.0);
+            std::vector<GridSpectrum> frames;
+            framer.process (s.left.data(), s.right.data(), s.size(), [&frames] (const GridSpectrum& frame, bool) { frames.push_back (frame); });
+            return frames;
+        };
+
+        auto faulty = clean;
+        faulty.left[30000] = 1.0e12f;
+        const auto with = framesOf (faulty);
+        const auto without = framesOf (clean);
+        CHECK (with.size() == without.size());
+
+        for (size_t k = 0; k < std::min (with.size(), without.size()); ++k)
+        {
+            const auto first = static_cast<int> (k) * hop;
+
+            if (first <= 30000 && 30000 < first + frameLength)
+                CHECK_MSG (with[k] == GridSpectrum {}, "frame " << k << " is left out, and holds something");
+            else
+                CHECK_MSG (with[k] == without[k], "frame " << k << " does not hold the fault, and is another frame for it");
+        }
+    }
 }
 
 PROREF_TEST (smoothingKeepsALevelSpectrumLevel)

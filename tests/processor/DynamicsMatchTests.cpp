@@ -2470,27 +2470,35 @@ PROREF_TEST (aFaultAheadOfThePlugInIsNoPartOfTheDynamicsMatch)
     }
 
     // With the EQ in, all the way up: the solver hears my mix through an EQ of its own, and
-    // that is given nothing of the fault either. (Of the five this is the fault that the EQ
-    // match's own measuring leaves out by itself, so that both presses have the same EQ.)
+    // that is given nothing of the fault either. The EQ match's own measuring leaves a fault out
+    // by the capture's rule (what is not a number, and what is over +40 dBFS), so both presses
+    // have the same EQ, whether the fault ends in what is no number or stays one all the way.
     {
         const auto cleanTone = pressed (toneMaterial().reference, true, mine);
-        const auto got = pressed (toneMaterial().reference, true, faults.front().played);
         CHECK (cleanTone.view.matched && cleanTone.view.note == Note::none);
-        CHECK (sameBits (got.captured, without (faults.front().played, faults.front().firstBlock, faults.front().blocks)));
-        CHECK_MSG (got.view.matched && ! got.view.solving && got.view.note == Note::none && got.view.noteSerial == 0,
-                   "with the EQ: matched " << got.view.matched << ", note " << static_cast<int> (got.view.note));
 
-        double eqApart = 0.0;
+        for (const size_t which : { size_t (0), size_t (2), size_t (3) })
+        {
+            const auto& fault = faults[which];
+            const auto got = pressed (toneMaterial().reference, true, fault.played);
+            CHECK_MSG (sameBits (got.captured, without (fault.played, fault.firstBlock, fault.blocks)), "with the EQ: " << fault.what);
+            CHECK_MSG (got.view.matched && ! got.view.solving && got.view.note == Note::none && got.view.noteSerial == 0,
+                       "with the EQ: " << fault.what << ": matched " << got.view.matched << ", note " << static_cast<int> (got.view.note));
 
-        for (size_t i = 0; i < got.eq.size(); ++i)
-            eqApart = std::max (eqApart, std::abs (static_cast<double> (got.eq[i]) - static_cast<double> (cleanTone.eq[i])));
+            double eqApart = 0.0;
 
-        for (size_t b = 0; b < got.data.bands.size(); ++b)
-            CHECK_MSG (got.data.valid && ! got.data.bands[b].thin, "with the EQ: band " << b + 1 << " is too short to match");
+            for (size_t i = 0; i < got.eq.size(); ++i)
+                eqApart = std::max (eqApart, std::abs (static_cast<double> (got.eq[i]) - static_cast<double> (cleanTone.eq[i])));
 
-        CHECK_MSG (anchorsApart (got.data, cleanTone.data) <= 0.05, "with the EQ: a band stands " << anchorsApart (got.data, cleanTone.data)
-                                                                     << " dB from where it stands without the fault (limit 0.05)");
-        std::printf ("    with the EQ at 100 %%: the EQ is within %.3f dB, the anchors within %.3f dB, the curves within %.2f dB of the press without the fault\n",
-                     eqApart, anchorsApart (got.data, cleanTone.data), curvesApart (got.data, cleanTone.data));
+            CHECK_MSG (eqApart <= 0.1, "with the EQ: " << fault.what << ": the EQ is up to " << eqApart << " dB from the one made without the fault (limit 0.1)");
+
+            for (size_t b = 0; b < got.data.bands.size(); ++b)
+                CHECK_MSG (got.data.valid && ! got.data.bands[b].thin, "with the EQ: " << fault.what << ": band " << b + 1 << " is too short to match");
+
+            CHECK_MSG (anchorsApart (got.data, cleanTone.data) <= 0.05, "with the EQ: " << fault.what << ": a band stands " << anchorsApart (got.data, cleanTone.data)
+                                                                         << " dB from where it stands without the fault (limit 0.05)");
+            std::printf ("    with the EQ at 100 %%, %s: the EQ is within %.3f dB, the anchors within %.3f dB, the curves within %.2f dB of the press without the fault\n",
+                         fault.what, eqApart, anchorsApart (got.data, cleanTone.data), curvesApart (got.data, cleanTone.data));
+        }
     }
 }

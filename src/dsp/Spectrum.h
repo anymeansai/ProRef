@@ -73,7 +73,9 @@ public:
     int hopLength() const noexcept { return hop; }
 
     /** Feeds audio. For every frame completed, calls onFrame (const GridSpectrum&, bool silent):
-        silent frames (under -90 dBFS RMS) are to be left out of averages.
+        silent frames are to be left out of averages. A frame is silent if it is under -90 dBFS
+        RMS, and also if it holds a sample that cannot be sound (not a number, or over
+        dsp::faultPeak): a fault ahead of the plug-in is no part of anybody's spectrum.
     */
     template <typename Callback>
     void process (const float* left, const float* right, int numSamples, Callback&& onFrame)

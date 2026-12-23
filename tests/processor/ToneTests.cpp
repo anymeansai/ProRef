@@ -12,6 +12,9 @@
 #include "PluginProcessor.h"
 #include "dsp/MatchCurve.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 
 using namespace proref;
@@ -672,6 +675,108 @@ PROREF_TEST (eqRecoversFromSamplesThatAreNotNumbers)
     // (The FIR is 8192 samples long, and its blocks hold a sample for up to 2048 more; the band
     // split after it passes what it is given 2047 samples later.)
     CHECK (identicalFrom (output, clean, 5002 + 8192 + 2048 + 2047));
+}
+
+PROREF_TEST (aFaultAheadOfThePlugInIsNoPartOfTheEqMatch)
+{
+    // Two seconds into my mix something ahead of the plug-in goes wrong for a moment, and what it
+    // puts out stays a number all the way: one sample a million million times full scale; a
+    // filter out of control for ten samples, up to 1e9; one sample just past what sound can be.
+    // Six clean seconds follow, and MATCH is pressed. The fault is no part of my mix: the EQ is
+    // the one the same press makes without it. (With the fault in the spectrum the EQ is made
+    // from, that one click is louder than all the music together, the spectrum of my mix is the
+    // click's, which is level, and the EQ is made for a mix that was never played.)
+    static constexpr int at = 2 * 48000;
+
+    struct Pressed
+    {
+        dsp::GridCurve target {}, applied {};
+        double seconds = 0.0;
+    };
+
+    const auto pressed = [] (const signals::Stereo& played)
+    {
+        Session session;
+        auto& p = session.processor;
+        setParameter (p, params::id::toneAmount, 100.0f);
+        run (p, toBuffer (played));
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+
+        const auto view = p.getTone().getView();
+        CHECK (view.matched && view.active);
+        return Pressed { view.target, view.applied, p.getAnalysis().getCapture().seconds };
+    };
+
+    const auto apart = [] (const dsp::GridCurve& a, const dsp::GridCurve& b)
+    {
+        double most = 0.0;
+
+        for (size_t i = 0; i < a.size(); ++i)
+            most = std::max (most, std::abs (static_cast<double> (a[i]) - static_cast<double> (b[i])));
+
+        return most;
+    };
+
+    const Session material;
+    const auto& mine = material.mine;
+    const auto clean = pressed (mine);
+
+    // The EQ has something to do here: without that, "the same EQ" would say nothing.
+    CHECK_GREATER (apart (clean.applied, dsp::GridCurve {}), 3.0);
+
+    auto oneSample = mine;
+    oneSample.left[static_cast<size_t> (at)] = 1.0e12f;
+    oneSample.right[static_cast<size_t> (at + 3)] = -1.0e12f;
+
+    auto runUp = mine;
+    {
+        double value = 1.0;
+
+        for (int i = 0; i < 10; ++i, value *= -9.5)
+        {
+            runUp.left[static_cast<size_t> (at + i)] = static_cast<float> (value);
+            runUp.right[static_cast<size_t> (at + i)] = static_cast<float> (value);
+        }
+    }
+
+    auto justOver = mine;
+    justOver.left[static_cast<size_t> (at)] = 101.0f;
+
+    struct Fault { const char* what; const signals::Stereo* played; };
+
+    const Fault faults[] = {
+        { "one sample of 1e12 in each channel", &oneSample },
+        { "grows to 1e9 in ten samples and is over, a number all the way", &runUp },
+        { "one sample of 101 times full scale, just past +40 dBFS", &justOver },
+    };
+
+    for (const auto& fault : faults)
+    {
+        const auto got = pressed (*fault.played);
+        const auto targetApart = apart (got.target, clean.target);
+        const auto appliedApart = apart (got.applied, clean.applied);
+
+        CHECK_MSG (appliedApart <= 0.1, fault.what << ": the EQ is up to " << appliedApart << " dB from the one made without the fault (limit 0.1)");
+        CHECK_MSG (targetApart <= 0.1, fault.what << ": the match's curve is up to " << targetApart << " dB from the one made without the fault (limit 0.1)");
+
+        // What is left out is the fault and no more than the frames it lies in: a third of a
+        // second at the most of the eight.
+        CHECK_MSG (got.seconds < clean.seconds && got.seconds > clean.seconds - 0.35,
+                   fault.what << ": " << got.seconds << " s of my mix are matched from, " << clean.seconds << " s without the fault");
+
+        std::printf ("    %s: the EQ is within %.3f dB of the one made without the fault (its curve within %.3f dB), from %.2f s of my mix (%.2f s)\n",
+                     fault.what, appliedApart, targetApart, got.seconds, clean.seconds);
+    }
+
+    // A sample of exactly a hundred times full scale is the loudest that still counts as sound:
+    // it is in the spectrum, as any loud click in my mix is.
+    {
+        auto loudest = mine;
+        loudest.left[static_cast<size_t> (at)] = 100.0f;
+        const auto got = pressed (loudest);
+        CHECK_NEAR (got.seconds, clean.seconds, 1.0e-9);
+        CHECK_GREATER (apart (got.applied, clean.applied), 0.1);
+    }
 }
 
 PROREF_TEST (lockedPlugInIsAsLateAsAnUnlockedOne)

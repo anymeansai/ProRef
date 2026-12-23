@@ -1,5 +1,6 @@
 #include "Spectrum.h"
 
+#include "Fault.h"
 #include "Loudness.h"
 
 #include <algorithm>
@@ -182,6 +183,7 @@ bool LongTermFramer::analyse() noexcept
 {
     const auto bins = size / 2 + 1;
     double meanSquare = 0.0;
+    auto sound = true;
 
     for (int c = 0; c < 2; ++c)
     {
@@ -191,6 +193,7 @@ bool LongTermFramer::analyse() noexcept
         for (int i = 0; i < size; ++i)
         {
             const auto x = in[static_cast<size_t> (i)];
+            sound = sound && canBeSound (x);
             squares += static_cast<double> (x) * x;
             windowed[static_cast<size_t> (i)] = x * window[static_cast<size_t> (i)];
         }
@@ -213,7 +216,13 @@ bool LongTermFramer::analyse() noexcept
 
     meanSquare /= 2.0 * size;
 
-    if (! std::isfinite (meanSquare) || meanSquare < 1.0e-9)       // under -90 dBFS RMS, or not audio at all
+    // Under -90 dBFS RMS, or not audio at all. And a frame that holds one sample that cannot be
+    // sound is left out whole, however little the window makes of that sample: a click a million
+    // million times full scale is louder than every other frame of the minute together, and the
+    // mean would be the click's spectrum, not the music's. (The frame is a sixth of a second,
+    // and the window is 87 dB down at its ends: what a fault does in the milliseconds before it
+    // passes the limit weighs next to nothing in the frames beside the ones that are left out.)
+    if (! sound || ! std::isfinite (meanSquare) || meanSquare < 1.0e-9)
     {
         frame.fill (0.0f);
         return true;

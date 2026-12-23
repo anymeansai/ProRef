@@ -52,8 +52,9 @@ public:
         of a second, counted in samples, so that what is kept does not depend on how the pieces
         were cut. A block in which nothing sounds is kept only while the pause is younger than
         half a second. A block that holds a sample that cannot be sound (not a number, or more
-        than 40 dB over full scale) is not kept at all, and neither are the block before it and
-        the block after it: the two sides are joined as the two sides of a pause are.
+        than 40 dB over full scale: dsp::canBeSound, the rule the EQ's measuring has too) is not
+        kept at all, and neither are the block before it and the block after it: the two sides
+        are joined as the two sides of a pause are.
     */
     void write (const float* left, const float* right, int numSamples);
 
@@ -82,11 +83,6 @@ private:
     static constexpr double fadeSeconds = 0.002;
     static constexpr float silentPeak = 1.0e-4f;    // -80 dBFS
     static constexpr int pauseBlocks = 25;          // half a second
-
-    // Over this a sample is not sound: +40 dBFS. The highest level a band can stand at in a
-    // match is +20 dBFS (dsp::DynamicsLayout::anchorMaxDb), and this leaves a peak 20 dB over
-    // that. Nothing a match could be made from is left out by it.
-    static constexpr float faultPeak = 100.0f;
 
     mutable juce::CriticalSection lock;         // a leaf: held for one copy, and nothing else is taken under it
     double rate = 0.0;

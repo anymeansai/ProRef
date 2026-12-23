@@ -1,5 +1,7 @@
 #include "CaptureBuffer.h"
 
+#include "dsp/Fault.h"
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -83,7 +85,7 @@ void CaptureBuffer::keepBlock()
         for (const auto sample : channel)
         {
             silent = silent && std::abs (sample) < silentPeak;
-            sound = sound && std::abs (sample) <= faultPeak;
+            sound = sound && dsp::canBeSound (sample);
         }
     }
 
