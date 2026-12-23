@@ -693,6 +693,60 @@ PROREF_TEST (bandEngineShowsTheGainsItGives)
     }
 }
 
+PROREF_TEST (bandEngineCountsTheBlocksItIsGiven)
+{
+    // The gains the engine shows are its last block's word, and stay that when the host stops
+    // calling. So that the window can tell a host that has stopped from a gain that stands
+    // still, the engine counts its blocks: one more for each, whatever its length, locked or
+    // not, and the same number for as long as nothing calls it.
+    const auto input = dynamic::steppedNoise (2.0, 6);
+
+    for (const auto lowLatency : { false, true })
+    {
+        Player player;
+        player.lowLatency = lowLatency;
+        const auto start = player.engine.getBlockCount();
+
+        player.play (input, 512);
+        CHECK (player.engine.getBlockCount() - start == 1u);
+        player.play (input, 5 * 512);
+        CHECK (player.engine.getBlockCount() - start == 6u);
+        player.play (input, 96, 32);
+        CHECK (player.engine.getBlockCount() - start == 9u);
+        player.play (input, 1, 1);
+        CHECK (player.engine.getBlockCount() - start == 10u);
+
+        // Nothing but a block moves it: not a program given or taken away, not a look at the gains.
+        player.give (plainGains ({ 3.0f, -2.0f, 1.0f, -4.0f }));
+        player.engine.collect();
+        CHECK (player.engine.getBlockCount() - start == 10u);
+        player.play (input, 9600);
+        const auto playing = player.engine.getBlockCount();
+        const auto gains = player.engine.getGainsDb();
+        CHECK (std::abs (gains[0] - 3.0f) <= 1.0e-4f);
+
+        for (int look = 0; look < 100; ++look)
+            CHECK (player.engine.getGainsDb() == gains);
+
+        player.clear();
+        CHECK (player.engine.getBlockCount() == playing);
+
+        // A locked plug-in's blocks are blocks too.
+        player.locked = true;
+        player.play (input, 1024);
+        CHECK (player.engine.getBlockCount() - playing == 2u);
+        player.locked = false;
+        player.play (input, 512);
+        CHECK (player.engine.getBlockCount() - playing == 3u);
+
+        // The audio stopping and starting somewhere else does not put it back: it is only ever
+        // compared with itself.
+        const auto before = player.engine.getBlockCount();
+        player.engine.reset();
+        CHECK (player.engine.getBlockCount() == before);
+    }
+}
+
 PROREF_TEST (noBandEngineControlEverClicks)
 {
     // Sines at 100 Hz and 1 kHz while everything an engine can be told is told it, over and

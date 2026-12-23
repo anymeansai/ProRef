@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <random>
@@ -152,8 +153,10 @@ namespace
             return file;
         }
 
-        /** Plays my mix through the plug-in, measuring as it goes. */
-        void play (const signals::Stereo& s)
+        /** My mix through the plug-in as a host gives it, measuring as it goes: the window is not
+            told.
+        */
+        void feed (const signals::Stereo& s)
         {
             juce::AudioBuffer<float> block (2, 512);
             juce::MidiBuffer midi;
@@ -165,10 +168,25 @@ namespace
                 processor.processBlock (block, midi);
                 processor.getAnalysis().drain();
             }
+        }
+
+        /** Plays my mix and has the window look at once. What the window shows when this returns
+            is what it read off the plug-in right after the last block, however long this machine
+            took over anything on the way: the window goes by its own clock for whether the host
+            is still calling, and a look that follows a block finds that it is.
+        */
+        void playAndLook (const signals::Stereo& s)
+        {
+            feed (s);
 
             if (auto* p = panel())
                 p->refreshNow();
+        }
 
+        /** The same, and then the window's own timer has a turn. */
+        void play (const signals::Stereo& s)
+        {
+            playAndLook (s);
             pump (10);
         }
 
@@ -307,6 +325,19 @@ namespace
 
         for (const auto gain : gains)
             most = std::max (most, std::abs (gain));
+
+        return most;
+    }
+
+    /** How far the bars are from the gains they are to show, in dB, at the most. (A bar under a
+        tenth of a dB is not lit, and reads as nothing.)
+    */
+    float apart (const std::array<float, ui::BandGainView::numBands>& shown, const std::array<float, ui::BandGainView::numBands>& gains)
+    {
+        auto most = 0.0f;
+
+        for (size_t b = 0; b < shown.size(); ++b)
+            most = std::max (most, std::abs (shown[b] - gains[b]));
 
         return most;
     }
@@ -730,6 +761,54 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
     }
 }
 
+PROREF_TEST (masteringSaysHowLateItIsAtTheSessionsRate)
+{
+    // The read-out beside the latency mode and what the Mastering segment says of itself (its
+    // tooltip, and what a screen reader is told) give one figure: how late the plug-in is at the
+    // rate the session runs at, which is what the host is told. 128 ms in the 48 kHz family of
+    // rates, 139 ms in the 44.1 kHz family.
+    struct Session { double sampleRate; int samples; const char* late; };
+
+    for (const auto& session : { Session { 48000.0, 6142, "128 ms" }, Session { 44100.0, 6142, "139 ms" }, Session { 176400.0, 24574, "139 ms" } })
+    {
+        Window w;
+        w.processor.setPlayConfigDetails (2, 2, session.sampleRate, 512);
+        w.processor.prepareToPlay (session.sampleRate, 512);
+        w.panel()->refreshNow();
+
+        auto* latency = dynamic_cast<ui::Segmented*> (w.get (Panel::latencyModeId));
+        CHECK (latency != nullptr);
+
+        if (latency == nullptr)
+            continue;
+
+        auto* mastering = latency->getSegment (0);
+        auto* lowLatency = latency->getSegment (1);
+        CHECK (mastering != nullptr && lowLatency != nullptr);
+
+        if (mastering == nullptr || lowLatency == nullptr)
+            continue;
+
+        CHECK (w.processor.getLatencySamples() == session.samples);
+        CHECK (juce::String (juce::roundToInt (1000.0 * session.samples / session.sampleRate)) + " ms" == session.late);
+        CHECK_MSG (w.panel()->getLatencyReadout() == session.late, session.sampleRate << " Hz: the read-out says " << w.panel()->getLatencyReadout());
+        CHECK_MSG (mastering->getTooltip().contains (juce::String ("is ") + session.late + " late"),
+                   session.sampleRate << " Hz: the read-out says " << session.late << ", the tooltip: " << mastering->getTooltip());
+        CHECK (mastering->getHelpText() == mastering->getTooltip());
+
+        // No figure of another rate is left in it.
+        for (const auto* other : { "128 ms", "139 ms" })
+            CHECK_MSG (juce::String (other) == session.late || ! mastering->getTooltip().contains (other), session.sampleRate << " Hz: " << mastering->getTooltip());
+
+        // In Low latency the read-out is the mode's, and Mastering still says what Mastering costs.
+        w.set (params::id::latencyMode, 1.0f);
+        w.panel()->refreshNow();
+        CHECK (w.panel()->getLatencyReadout() == "0 ms");
+        CHECK (mastering->getTooltip().contains (juce::String ("is ") + session.late + " late"));
+        CHECK (lowLatency->getTooltip().contains ("no delay") && lowLatency->getHelpText() == lowLatency->getTooltip());
+    }
+}
+
 PROREF_TEST (windowEqRegionHandlesMoveByDragAndByKeys)
 {
     Window w;
@@ -841,8 +920,19 @@ PROREF_TEST (dynamicsControlsUseTheSharedSkin)
     if (auto* match = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchId)))
         CHECK_MSG (match->getKeyBounds() == juce::Rectangle<int> (538, 532, 132, 46), match->getKeyBounds().toString());
 
-    if (auto* clear = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchClearId)))
-        CHECK_MSG (clear->getKeyBounds() == juce::Rectangle<int> (682, 539, 132, 32), clear->getKeyBounds().toString());
+    // CLEAR MATCH ends where everything in the main column ends: the slot's CLEAR key over it,
+    // the waveform, the analyzer.
+    auto* clear = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchClearId));
+    auto* slotClear = dynamic_cast<ui::KeyButton*> (w.get (Panel::clearId));
+    CHECK (clear != nullptr && slotClear != nullptr && w.waveform() != nullptr && w.analyzer() != nullptr);
+
+    if (clear != nullptr && slotClear != nullptr && w.waveform() != nullptr && w.analyzer() != nullptr)
+    {
+        CHECK_MSG (clear->getKeyBounds() == juce::Rectangle<int> (682, 539, 138, 32), clear->getKeyBounds().toString());
+        CHECK_MSG (clear->getKeyBounds().getRight() == slotClear->getKeyBounds().getRight(),
+                   "CLEAR MATCH ends at " << clear->getKeyBounds().getRight() << ", CLEAR at " << slotClear->getKeyBounds().getRight());
+        CHECK (clear->getKeyBounds().getRight() == w.waveform()->getRight() && clear->getKeyBounds().getRight() == w.analyzer()->getRight());
+    }
 
     // The bars' glass stands under its key, exactly as wide; only the glass takes the mouse, so
     // the knob beside it is not covered by the margin kept for the glass's rim.
@@ -850,6 +940,12 @@ PROREF_TEST (dynamicsControlsUseTheSharedSkin)
     CHECK (bars->hitTest (ember::keyMargin + 2, ember::keyMargin + 2));
     CHECK (! bars->hitTest (ember::keyMargin - 2, bars->getHeight() / 2));
     CHECK (! bars->hitTest (bars->getWidth() / 2, ember::keyMargin - 2));
+
+    // And the glass lies clear of the knob and of the key: the bars are drawn again up to thirty
+    // times a second, and what they ask to have drawn again is the glass (the test
+    // gainBarsAskToBeDrawnWhenWhatIsSeenChanges), so neither neighbour is drawn again with them.
+    CHECK_MSG (! bars->getGlassBounds().intersects (knob->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the knob " << knob->getBounds().toString());
+    CHECK_MSG (! bars->getGlassBounds().intersects (key->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the key " << key->getBounds().toString());
 
     // The key draws as the EQ's key does, to the pixel, in each of its states: on; off and
     // dimmed (nothing matched yet); and, further down, off with a match behind it.
@@ -1039,11 +1135,26 @@ PROREF_TEST (dynamicsGainBarsFollowTheEngine)
         return most;
     };
 
-    // My mix goes on, through the match: two ticks of the window's timer later, each bar is
-    // where the engine has its band. (And the engine is doing something to see.)
-    w.play (part (m.mine, 0.0, 2.0));
-    w.panel()->refreshNow();
-    w.panel()->refreshNow();
+    // My mix as the host goes on playing it, from wherever it has got to and round again.
+    static constexpr int second = 48000;
+    auto position = 0;
+
+    const auto more = [&m, &position] (int samples)
+    {
+        if (position + samples > m.mine.size())
+            position = 0;
+
+        signals::Stereo piece;
+        piece.left.assign (m.mine.left.begin() + position, m.mine.left.begin() + position + samples);
+        piece.right.assign (m.mine.right.begin() + position, m.mine.right.begin() + position + samples);
+        position += samples;
+        return piece;
+    };
+
+    // My mix goes on, through the match: two looks of the window later, each bar is where the
+    // engine has its band. (And the engine is doing something to see.)
+    w.playAndLook (more (2 * second));
+    w.playAndLook (more (512));
     auto engine = w.processor.getBands().getGainsDb();
     auto shown = bars->getShownGains();
 
@@ -1055,27 +1166,36 @@ PROREF_TEST (dynamicsGainBarsFollowTheEngine)
                  static_cast<double> (shown[0]), static_cast<double> (shown[1]), static_cast<double> (shown[2]), static_cast<double> (shown[3]));
     CHECK_MSG (largest (engine) > 1.0f, "the largest gain is " << largest (engine) << " dB: nothing to see");
 
-    // On through the programme, a quarter of a second at a time, with the window's own timer
-    // doing the looking: a bar that has to fall takes its time (20 dB a second), so each look is
-    // given as long as the largest gain there can be takes to fall, and some more.
+    // On through the programme, a quarter of a second at a time, and then with the window's own
+    // timer doing the looking while the host goes on calling, two blocks to each turn of the
+    // timer. A bar that has to fall takes its time (20 dB a second) and the music does not wait
+    // for it, so each look goes on until every bar is where its band is: for three seconds at
+    // the most, far longer than the largest gain there can be takes to fall.
     auto worst = 0.0f;
+    auto mostTurns = 0;
 
     for (int piece = 0; piece < 12; ++piece)
     {
-        w.play (part (m.mine, 2.0 + 0.25 * piece, 0.25));
+        w.play (more (second / 4));
+        auto turns = 0;
 
-        for (int tries = 0; tries < 150 && furthest() > 0.5f; ++tries)
-            pump (20);
+        for (; turns < 75 && furthest() > 0.5f; ++turns)
+        {
+            w.feed (more (1024));
+            pump (40);
+        }
 
         worst = std::max (worst, furthest());
-        CHECK_MSG (furthest() <= 0.5f, "piece " << piece << ": a bar is " << furthest() << " dB from its band");
+        mostTurns = std::max (mostTurns, turns);
+        CHECK_MSG (furthest() <= 0.5f, "piece " << piece << ": a bar is " << furthest() << " dB from its band after " << turns << " turns of the timer");
     }
 
-    std::printf ("    over twelve looks the bars were within %.2f dB of the engine (limit 0.5)\n", static_cast<double> (worst));
+    std::printf ("    over twelve looks the bars were within %.2f dB of the engine (limit 0.5), after %d turns of the timer at the most\n",
+                 static_cast<double> (worst), mostTurns);
 
     // Switched off, the engine gives every band its own level again, and the bars go dark.
     w.set (params::id::dynamicsOn, 0.0f);
-    w.play (part (m.mine, 6.0, 1.0));
+    w.play (more (second));
     engine = w.processor.getBands().getGainsDb();
     CHECK_MSG (! (largest (engine) > 0.0f), "switched off, the engine still says " << largest (engine) << " dB");
 
@@ -1084,10 +1204,9 @@ PROREF_TEST (dynamicsGainBarsFollowTheEngine)
 
     CHECK_MSG (! (largest (bars->getShownGains()) > 0.0f), "switched off, a bar still shows " << largest (bars->getShownGains()) << " dB");
 
-    // And on again: lit again.
+    // And on again: lit again, at once.
     w.set (params::id::dynamicsOn, 1.0f);
-    w.play (part (m.mine, 7.0, 2.0));
-    w.panel()->refreshNow();
+    w.playAndLook (more (2 * second));
     CHECK (largest (bars->getShownGains()) > 0.5f);
     CHECK (furthest() <= 0.5f);
 
@@ -1096,6 +1215,90 @@ PROREF_TEST (dynamicsGainBarsFollowTheEngine)
     w.panel()->refreshNow();
     CHECK (! bars->isMatched());
     CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+}
+
+PROREF_TEST (gainBarsFallBackWhenTheHostStopsCalling)
+{
+    // There are hosts that call the plug-in no more once they are stopped, and the engine's
+    // last word then stays what it was: several dB, if the music stopped in a loud passage.
+    // Nothing is being done to any band then. The bars fall back to the middle line, as the
+    // analyzer's live trace beside them falls away, and stand up again with the first block the
+    // host plays.
+    Window w;
+    auto* bars = w.bars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+    w.set (params::id::dynamicsAmount, 100.0f);
+    w.play (m.mine);
+    w.match();
+    CHECK (w.processor.getDynamics().getView().matched);
+
+    // Playing: each bar is where the engine has its band.
+    const auto before = juce::Time::getMillisecondCounter();
+    w.playAndLook (part (m.mine, 0.0, 2.0));
+    const auto engine = w.processor.getBands().getGainsDb();
+    const auto playing = bars->getShownGains();
+    CHECK_MSG (largest (engine) > 1.0f, "the largest gain is " << largest (engine) << " dB: nothing to see");
+    CHECK_MSG (apart (playing, engine) <= ui::BandGainView::stepDb, "playing, a bar is " << apart (playing, engine) << " dB from its band");
+
+    // The host stops calling. The bars stay for a quarter of a second (a host's blocks do not
+    // come evenly, and a bar must not flicker for that), then fall, and are dark well within the
+    // time the largest gain takes to fall at 20 dB a second. This follows the window's own clock,
+    // the one it goes by, until they are.
+    juce::uint32 letGoAfter = 0, darkAfter = 0;
+
+    for (int tries = 0; tries < 1500 && largest (bars->getShownGains()) > 0.0f; ++tries)
+    {
+        pump (4);
+
+        if (letGoAfter == 0 && bars->getShownGains() != playing)
+            letGoAfter = juce::Time::getMillisecondCounter() - before;
+    }
+
+    darkAfter = juce::Time::getMillisecondCounter() - before;
+    CHECK_MSG (! (largest (bars->getShownGains()) > 0.0f), "the host has stopped, and a bar still shows " << largest (bars->getShownGains()) << " dB after " << darkAfter << " ms");
+    CHECK_MSG (letGoAfter >= 250, "the bars were let go of " << letGoAfter << " ms after the last block");
+    CHECK_MSG (darkAfter < 4000, "the bars were dark " << darkAfter << " ms after the last block");
+    std::printf ("    the host stops with the engine at %+.2f %+.2f %+.2f %+.2f dB: the bars are let go of after %d ms and dark after %d ms\n",
+                 static_cast<double> (engine[0]), static_cast<double> (engine[1]), static_cast<double> (engine[2]), static_cast<double> (engine[3]),
+                 static_cast<int> (letGoAfter), static_cast<int> (darkAfter));
+
+    // It is the window that let go of them: the engine's last word is what it was.
+    CHECK (w.processor.getBands().getGainsDb() == engine);
+
+    // And they stay dark for as long as nothing plays.
+    pump (300);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    // The host plays again: with its first block the bars are where the engine has its bands.
+    w.playAndLook (part (m.mine, 2.0, 0.02));
+    CHECK (largest (w.processor.getBands().getGainsDb()) > 0.5f);
+    CHECK_MSG (apart (bars->getShownGains(), w.processor.getBands().getGainsDb()) <= ui::BandGainView::stepDb,
+               "with the first block a bar is " << apart (bars->getShownGains(), w.processor.getBands().getGainsDb()) << " dB from its band");
+
+    // A window opened on a plug-in whose host is stopped shows no gains either, whatever the
+    // engine last said; they are there with the first block.
+    w.close();
+    w.open();
+    bars = w.bars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    w.panel()->refreshNow();
+    CHECK (bars->isMatched());
+    CHECK (largest (w.processor.getBands().getGainsDb()) > 0.5f);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    w.playAndLook (part (m.mine, 2.02, 0.02));
+    CHECK_MSG (apart (bars->getShownGains(), w.processor.getBands().getGainsDb()) <= ui::BandGainView::stepDb,
+               "opened again, with the first block a bar is " << apart (bars->getShownGains(), w.processor.getBands().getGainsDb()) << " dB from its band");
 }
 
 PROREF_TEST (gainBarsJumpUpAndFallBack)
@@ -1176,6 +1379,41 @@ PROREF_TEST (gainBarsJumpUpAndFallBack)
     CHECK_MSG (brighter (3, middle - 4) > 0.3f, "band 4, +4.5 dB, over the middle: " << brighter (3, middle - 4));
     CHECK_MSG (std::abs (brighter (3, top + 3)) < 0.05f, "band 4, +4.5 dB, near its top: " << brighter (3, top + 3));
 
+    // Full at 9 dB, and not before: at +8 dB a bar is 18.67 of the 21 px it can be.
+    bars.setGains (Gains { 8.0f, 0.0f, 0.0f, 0.0f }, 5.0);
+    const auto eight = picture (bars);
+
+    const auto lift = [&eight, &dark, &glass] (int y)
+    {
+        const auto x = glass.getX() + 6 + 3;
+        return eight.getPixelAt (x, y).getBrightness() - dark.getPixelAt (x, y).getBrightness();
+    };
+
+    CHECK_MSG (lift (middle - 18) > 0.3f, "band 1, +8 dB, 18 px over the middle: " << lift (middle - 18));
+    CHECK_MSG (lift (top) < 0.15f, "band 1, +8 dB, at the top of its track: " << lift (top));
+
+    // The middle line is one row of pixels, whole, and the rows over and under it are the glass:
+    // drawn across two rows at half its strength it is a soft band where the smallest bars
+    // stand. Looked at between two tracks and on a track, with nothing lit.
+    bars.setGains (Gains { 0.0f, 0.0f, 0.0f, 0.0f }, 5.0);
+    const auto resting = picture (bars);
+
+    for (const auto x : { glass.getX() + 6 + 7 + 2, glass.getX() + 6 + 11 + 3 })
+    {
+        const auto over = [&resting, x, middle] (int y)
+        {
+            return resting.getPixelAt (x, y).getBrightness() - resting.getPixelAt (x, middle - 4).getBrightness();
+        };
+
+        // At its whole strength the line is 0.31 brighter than the glass between two tracks and
+        // 0.23 on a track; across two rows it was 0.15 and 0.11 on each.
+        CHECK_MSG (over (middle) > 0.18f, "x " << x << ": the middle line's own row is " << over (middle) << " brighter than the glass");
+        CHECK_MSG (std::abs (over (middle - 1)) < 0.02f, "x " << x << ": the row over the middle line is " << over (middle - 1) << " brighter than the glass");
+        CHECK_MSG (std::abs (over (middle + 1)) < 0.02f, "x " << x << ": the row under the middle line is " << over (middle + 1) << " brighter than the glass");
+    }
+
+    bars.setGains (Gains { 12.0f, -12.0f, 0.05f, 4.5f }, 0.033);
+
     // Nothing is drawn outside the glass and its rim.
     auto outside = 0;
 
@@ -1191,6 +1429,105 @@ PROREF_TEST (gainBarsJumpUpAndFallBack)
     CHECK (near (Gains { 0.0f, 0.0f, 0.0f, 0.0f }));
     CHECK_NEAR (bars.getAlpha(), 0.45, 0.001);
     CHECK (pixelsThatDiffer (picture (bars), dark) == 0);
+}
+
+PROREF_TEST (gainBarsAskToBeDrawnWhenWhatIsSeenChanges)
+{
+    using Gains = std::array<float, ui::BandGainView::numBands>;
+
+    // What the view asks to have drawn again. A component's repaint() goes to its cached image
+    // first, so this needs no window.
+    struct Asked final : public juce::CachedComponentImage
+    {
+        void paint (juce::Graphics&) override {}
+        bool invalidateAll() override                                 { ++times; whole = true; return false; }
+        bool invalidate (const juce::Rectangle<int>& area) override   { ++times; whole = false; last = area; return false; }
+        void releaseResources() override {}
+
+        int times = 0;
+        bool whole = false;
+        juce::Rectangle<int> last;
+    };
+
+    ui::BandGainView bars;
+    bars.setGlassBounds ({ 10, 10, 52, 54 });
+    bars.setVisible (true);
+    auto* asked = new Asked();
+    bars.setCachedComponentImage (asked);       // the view owns it
+    const auto glass = bars.getLocalBounds().reduced (ember::keyMargin);
+
+    // The screen draws the view: all of it, or only the top two rows of its margin (as when the
+    // key over it is drawn again).
+    const auto draw = [&bars] (bool all)
+    {
+        juce::Image image (juce::Image::ARGB, bars.getWidth(), bars.getHeight(), true);
+        juce::Graphics g (image);
+
+        if (! all)
+            g.reduceClipRegion (0, 0, bars.getWidth(), 2);
+
+        static_cast<juce::Component&> (bars).paint (g);
+    };
+
+    const auto askedSince = [asked] { const auto times = asked->times; asked->times = 0; return times; };
+
+    bars.setMatched (true);
+    CHECK (askedSince() >= 1);
+    draw (true);
+
+    // A change that can be seen: the glass is asked for, once, and no more than the glass. (Its
+    // rim never changes, and the margin round it lies over the knob and the key beside it, which
+    // would be drawn again with it.)
+    bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 1);
+    CHECK_MSG (! asked->whole && asked->last == glass, "asked for " << asked->last.toString() << ", the glass is " << glass.toString());
+
+    // Until it has been drawn it is still owed; once drawn, nothing is asked for while nothing moves.
+    bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 1);
+    draw (true);
+    bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 0);
+
+    // Steps too small to see are not asked for one by one, but they add up to one that is.
+    bars.setGains (Gains { 3.04f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 0);
+    bars.setGains (Gains { 3.08f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 0);
+    bars.setGains (Gains { 3.12f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 1);
+
+    // A corner of the margin drawn again is not the bars drawn again: the change is still owed.
+    draw (false);
+    bars.setGains (Gains { 3.12f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 1);
+    draw (true);
+    bars.setGains (Gains { 3.12f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 0);
+
+    // The glass alone drawn again, as the view itself asks for it, is the bars drawn again.
+    bars.setGains (Gains { 4.0f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 1);
+    {
+        juce::Image image (juce::Image::ARGB, bars.getWidth(), bars.getHeight(), true);
+        juce::Graphics g (image);
+        g.reduceClipRegion (glass);
+        static_cast<juce::Component&> (bars).paint (g);
+    }
+    bars.setGains (Gains { 4.0f, 0.0f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 0);
+
+    // A bar that goes dark is a change, however small the step that takes it there.
+    bars.setGains (Gains { 4.0f, 0.12f, 0.0f, 0.0f }, 0.033);
+    CHECK (askedSince() == 1);
+    draw (true);
+    bars.setGains (Gains { 4.0f, 0.06f, 0.0f, 0.0f }, 5.0);
+    CHECK (askedSince() == 1);
+    draw (true);
+
+    // The match gone: all of the view, dimmed.
+    bars.setMatched (false);
+    CHECK (askedSince() >= 1);
 }
 
 PROREF_TEST (stripTextsFitTheirRooms)
@@ -1405,6 +1742,71 @@ PROREF_TEST (windowSaysWhyTheDynamicsWereNotMatched)
     CHECK_MSG (! w.panel()->isMatchReadoutANote(), "the note is still there after " << shownFor << " ms");
     CHECK_MSG (shownFor > 3000.0 && shownFor < 6000.0, "the note was shown for " << shownFor << " ms");
     CHECK (w.panel()->getMatchReadout() != Panel::noteText (Note::needsReferenceAudio));
+}
+
+PROREF_TEST (aNoteIsShownForItsTimeAndNeverAgain)
+{
+    // The note under MATCH goes by the machine's count of milliseconds since it started, which
+    // is back at nothing after 49.7 days. A note set just before that is shown for its 3.5 s
+    // all the same, across the turn; and one that is over does not come back when the count
+    // stands, later, where it stood while the note was shown. (A deadline kept as "now + 3.5 s"
+    // does both wrong: the first is over before it is shown, the second is back for weeks.)
+    static constexpr juce::uint32 shownFor = 3500;
+
+    /** The count so many milliseconds after it stood at `start`, round the turn if need be. */
+    const auto after = [] (juce::uint32 start, std::uint64_t milliseconds)
+    {
+        return static_cast<juce::uint32> ((static_cast<std::uint64_t> (start) + milliseconds) & 0xffffffffu);
+    };
+
+    static constexpr std::uint64_t wholeCount = 0x100000000u;       // once round the count: 49.7 days
+
+    // Set two seconds before the turn.
+    {
+        const juce::uint32 set = 0xffffffffu - 1999u;
+        CHECK (after (set, 2000) == 0u);
+
+        ui::TimedNote note;
+        CHECK (note.showing (set, shownFor).isEmpty());
+        note.set ("DYNAMICS NEED 10 s OF MIX", set);
+        CHECK (note.showing (set, shownFor) == "DYNAMICS NEED 10 s OF MIX");
+        CHECK (note.showing (after (set, 1999), shownFor).isNotEmpty());        // the last millisecond before the turn
+        CHECK (note.showing (after (set, 2000), shownFor).isNotEmpty());        // the count is at nothing
+        CHECK (note.showing (after (set, 3499), shownFor).isNotEmpty());
+        CHECK (note.showing (after (set, 3500), shownFor).isEmpty());
+        CHECK (note.showing (after (set, 3533), shownFor).isEmpty());
+
+        // Over is over: a round of the count later, at the very moments it was shown.
+        CHECK (note.showing (after (set, wholeCount), shownFor).isEmpty());
+        CHECK (note.showing (after (set, wholeCount + 1000), shownFor).isEmpty());
+        CHECK (note.showing (after (set, wholeCount + 3499), shownFor).isEmpty());
+    }
+
+    // Set long before the turn, and over long before it: the count passing the turn sixteen
+    // minutes later brings nothing back.
+    {
+        const juce::uint32 set = 4294000000u;
+        ui::TimedNote note;
+        note.set ("DYNAMICS NEED THE FILE", set);
+        CHECK (note.showing (after (set, 3499), shownFor) == "DYNAMICS NEED THE FILE");
+        CHECK (note.showing (after (set, 3501), shownFor).isEmpty());
+
+        for (const auto later : { std::uint64_t { 967296 }, std::uint64_t { 967296 + 3594000 }, wholeCount - 1, wholeCount, wholeCount + 100 })
+            CHECK_MSG (note.showing (after (set, later), shownFor).isEmpty(), later << " ms after it was set");
+    }
+
+    // Set anew, a note has its whole time again; cleared, it is gone at once.
+    {
+        ui::TimedNote note;
+        note.set ("LOAD A REFERENCE FIRST", 1000u);
+        CHECK (note.showing (4400u, shownFor).isNotEmpty());
+        note.set ("PLAY YOUR MIX FIRST", 4400u);
+        CHECK (note.showing (7899u, shownFor) == "PLAY YOUR MIX FIRST");
+        note.clear();
+        CHECK (note.showing (7899u, shownFor).isEmpty());
+        note.set ("PLAY YOUR MIX FIRST", 8000u);
+        CHECK (note.showing (11500u, shownFor).isEmpty());
+    }
 }
 
 PROREF_TEST (windowTakesDroppedFilesAndSlotKeys)

@@ -66,6 +66,11 @@ namespace
     // How long the read-out says why MATCH could not match.
     constexpr juce::uint32 noteMilliseconds = 3500;
 
+    // How long the engine may go without a block before the window takes it that the host has
+    // stopped calling, and lets the gain bars fall: the quarter of a second after which the
+    // measuring takes a reference to have stopped playing (engine/Analysis.cpp).
+    constexpr juce::uint32 hostStoppedMilliseconds = 250;
+
     // The read-out under MATCH: its label on the left, its text on the right.
     constexpr float readoutPadX = 12.0f;
     constexpr float readoutGap = 14.0f;             // the least between the label and the text
@@ -119,6 +124,24 @@ namespace
         const auto left = layout::padX + reference::ReferenceLibrary::numSlots * (layout::slotWidth + layout::slotGap) + 6;
         return { left, layout::slotsTop, layout::mainRight - left, layout::keyHeight };
     }
+
+    /** How late the plug-in is in a latency mode at a sample rate, in whole milliseconds: the
+        EQ's filter and the band split together, as the host is told.
+    */
+    int latencyMilliseconds (double rate, bool lowLatency)
+    {
+        return juce::roundToInt (1000.0 * (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency)) / rate);
+    }
+
+    /** What the Mastering segment of the latency mode says of itself. Its lateness depends on the
+        session's sample rate (128 ms in the 48 kHz family, 139 ms in the 44.1 kHz family), and
+        the figure here is the one the read-out beside the switch shows.
+    */
+    juce::String masteringWords (int milliseconds)
+    {
+        return "Linear phase: the EQ and the band split change what they are asked to and nothing else. The plug-in is "
+             + juce::String (milliseconds) + " ms late, which the host makes up for.";
+    }
 }
 
 ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
@@ -155,7 +178,7 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
       matchEqKey (skinToUse, "MATCH"),
       matchClearKey (skinToUse, "CLEAR MATCH"),
       latencySelector (skinToUse, "Latency mode", upperCase (params::latencyChoices()),
-                       { "Linear phase: the EQ and the band split change what they are asked to and nothing else. The plug-in is 128 ms late, which the host makes up for.",
+                       { masteringWords (latencyMilliseconds (48000.0, false)),      // until the session's rate is read, in refreshTone()
                          "Minimum phase: no delay at all, for tracking and mixing. The EQ and the band split shift phase as analogue filters would." })
 {
     setTitle ("ProRef");
@@ -328,8 +351,10 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
 
     add (gainView, dynamicsGainId);
 
-    // A note of the dynamics from before the window was opened is not news any more.
+    // A note of the dynamics from before the window was opened is not news any more. Nor is
+    // what the engine last gave its bands: whether the host is calling shows with its next block.
     dynamicsNoteSerial = processor.getDynamics().getView().noteSerial;
+    blocksSeen = processor.getBands().getBlockCount();
 
     //==============================================================================
     // MATCH, which makes both, and the latency mode, which both follow.
@@ -448,9 +473,10 @@ void ReferencingPanel::resized()
     dynamicsKey.setKeyBounds ({ dynamicsKeyLeft, stripTop, moduleKeyWidth, keyHeight });
     gainView.setGlassBounds ({ dynamicsKeyLeft, gainViewTop, moduleKeyWidth, gainViewHeight });
 
-    // CLEAR MATCH beside MATCH, on its middle line.
+    // CLEAR MATCH beside MATCH, on its middle line, and out to where the main column ends: the
+    // read-out under it and the slot's CLEAR key over it end there too.
     matchEqKey.setKeyBounds ({ matchLeft, stripTop, matchWidth, matchHeight });
-    matchClearKey.setKeyBounds ({ clearLeft, stripTop + (matchHeight - keyHeight) / 2, matchWidth, keyHeight });
+    matchClearKey.setKeyBounds ({ clearLeft, stripTop + (matchHeight - keyHeight) / 2, mainRight - clearLeft, keyHeight });
     latencySelector.setBounds (sideLeft, latencyTop, latencyWidth, keyHeight);
 }
 
@@ -688,14 +714,14 @@ void ReferencingPanel::refreshLevelReadout()
 
 void ReferencingPanel::pressMatch()
 {
+    const auto now = juce::Time::getMillisecondCounter();
+
     switch (processor.matchNow())
     {
         case Processor::MatchOutcome::matched:          matchNote.clear(); break;
-        case Processor::MatchOutcome::needsReference:   matchNote = "LOAD A REFERENCE FIRST"; break;
-        case Processor::MatchOutcome::needsAudio:       matchNote = "PLAY YOUR MIX FIRST"; break;
+        case Processor::MatchOutcome::needsReference:   matchNote.set ("LOAD A REFERENCE FIRST", now); break;
+        case Processor::MatchOutcome::needsAudio:       matchNote.set ("PLAY YOUR MIX FIRST", now); break;
     }
-
-    matchNoteUntil = juce::Time::getMillisecondCounter() + noteMilliseconds;
 
     // The EQ is made by now. The dynamics follow in a moment, or have already said why not.
     refreshDynamics();
@@ -728,13 +754,32 @@ void ReferencingPanel::refreshDynamics()
         const auto text = noteText (view.note);
 
         if (text.isNotEmpty())
-        {
-            matchNote = text;
-            matchNoteUntil = juce::Time::getMillisecondCounter() + noteMilliseconds;
-        }
+            matchNote.set (text, juce::Time::getMillisecondCounter());
     }
 
-    gainView.setGains (processor.getBands().getGainsDb());
+    // What each band is being given, for as long as the host is calling. What the engine says is
+    // its last block's word, and a host that stops calling the plug-in when its transport is
+    // stopped leaves that standing: gains of several dB, with nothing playing. The engine counts its
+    // blocks; once the count has stood still for a quarter of a second the bars are given
+    // nothing, and fall back at their own rate, as the analyzer's live trace beside them falls
+    // away. With the next block they are the engine's again.
+    {
+        const auto blocks = processor.getBands().getBlockCount();
+        const auto now = juce::Time::getMillisecondCounter();
+
+        if (blocks != blocksSeen)
+        {
+            blocksSeen = blocks;
+            blocksSeenAt = now;
+            hostCalling = true;
+        }
+        else if (hostCalling && now - blocksSeenAt >= hostStoppedMilliseconds)
+        {
+            hostCalling = false;
+        }
+
+        gainView.setGains (hostCalling ? processor.getBands().getGainsDb() : std::array<float, BandGainView::numBands> {});
+    }
 }
 
 void ReferencingPanel::refreshTone()
@@ -758,30 +803,44 @@ void ReferencingPanel::refreshTone()
         captureShown = -1.0;
     }
 
-    // How late the plug-in is in this latency mode.
+    // How late the plug-in is in this latency mode, and how late Mastering says it is: both at
+    // the session's sample rate.
     {
         const auto lowLatency = juce::roundToInt (processor.getState().getRawParameterValue (params::id::latencyMode)->load()) == 1;
         const auto rate = processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 48000.0;
-        const auto ms = 1000.0 * (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency)) / rate;
-        const auto text = juce::String (juce::roundToInt (ms)) + " ms";
+        const auto text = juce::String (latencyMilliseconds (rate, lowLatency)) + " ms";
 
         if (text != latencyText)
         {
             latencyText = text;
             repaint (latencyReadoutArea());
         }
+
+        const auto mastering = latencyMilliseconds (rate, false);
+
+        if (mastering != masteringShown)
+        {
+            masteringShown = mastering;
+
+            if (auto* segment = latencySelector.getSegment (0))
+            {
+                segment->setTooltip (masteringWords (mastering));
+                segment->setHelpText (segment->getTooltip());
+            }
+        }
     }
 
     // What the read-out says: why MATCH did nothing, or did not match the dynamics, for a moment;
     // else what was matched to; else how much of my mix there is to match with. Its label says
     // "MATCHING" for as long as the dynamics are being solved.
-    const auto noteShowing = matchNote.isNotEmpty() && juce::Time::getMillisecondCounter() < matchNoteUntil;
+    const auto note = matchNote.showing (juce::Time::getMillisecondCounter(), noteMilliseconds);
+    const auto noteShowing = note.isNotEmpty();
     const juce::String label (noteShowing ? "MATCH" : dynamicsSolving ? "MATCHING" : matched ? "MATCHED TO" : "MATCH");
     juce::String text;
 
     if (noteShowing)
     {
-        text = matchNote;
+        text = note;
     }
     else if (matched)
     {

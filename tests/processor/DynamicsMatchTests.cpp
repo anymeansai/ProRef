@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -2236,6 +2237,190 @@ PROREF_TEST (tenSecondsOfMyMixThroughTheEqAreEnoughForTheDynamics)
                      static_cast<double> (data.bands[1].distanceBefore), static_cast<double> (data.bands[1].distanceAfter),
                      static_cast<double> (data.bands[2].distanceBefore), static_cast<double> (data.bands[2].distanceAfter),
                      static_cast<double> (data.bands[3].distanceBefore), static_cast<double> (data.bands[3].distanceAfter));
+    }
+}
+
+PROREF_TEST (tenSecondsOfMyMixWithAFaultInThemAreNotTenSeconds)
+{
+    // A block of the capture (20 ms) with something in it that cannot be sound goes, and the
+    // block before it and the block after it go with it. So a capture of exactly ten seconds
+    // with one such sample in it holds 9.94 seconds, MATCH says that the dynamics need more of
+    // my mix, and three blocks more make it ten. (9.96 s when the fault is in the first block,
+    // which has no block before it, or in the last one played, whose block after has not come
+    // yet; it goes when it comes.) These are the figures the plan's "M3 as built" gives.
+    static constexpr int perBlock = 960;
+    static constexpr int tenSeconds = 500 * perBlock;
+    const auto& m = material();
+
+    const files::TempFolder temp;
+    const auto file = temp.file ("reference.wav");
+    CHECK (files::write (file, m.reference, rate));
+
+    struct Place { const char* where; int sample; double kept; };
+
+    for (const auto& place : { Place { "five seconds in", 250 * perBlock + 100, 9.94 },
+                               Place { "in the third block", 2 * perBlock + 5, 9.94 },
+                               Place { "in the last block but one", 498 * perBlock + 3, 9.94 },
+                               Place { "in the first sample", 0, 9.96 },
+                               Place { "in the last sample", tenSeconds - 1, 9.96 } })
+    {
+        Processor p;
+        setParameter (p, params::id::toneOn, 0.0f);
+        setParameter (p, params::id::dynamicsAmount, 100.0f);
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+        p.getReferences().load (0, file);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+
+        auto mine = part (m.mine, 0, tenSeconds);
+        mine.left[static_cast<size_t> (place.sample)] = 1.0e12f;          // 240 dB over full scale
+        heard (p, mine);
+
+        const auto kept = p.getAnalysis().getRawCapture().getSeconds();
+        CHECK_MSG (std::abs (kept - place.kept) < 1.0e-9, "the fault " << place.where << ": " << kept << " s of 10.00 are kept, not " << place.kept);
+
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        settle (p);
+        auto view = p.getDynamics().getView();
+        CHECK_MSG (! view.matched && ! view.solving && view.note == Note::needsMyMix, "the fault " << place.where << ": " << kept << " s");
+
+        // As much more of my mix as went with the fault, and there are ten seconds: matched.
+        // The last block's neighbour goes as it comes, so that case needs one block more.
+        const auto missing = juce::roundToInt ((10.0 - kept) * 50.0) + (place.sample == tenSeconds - 1 ? 1 : 0);
+        heard (p, part (m.mine, tenSeconds, (missing - 1) * perBlock));
+        CHECK_MSG (p.getAnalysis().getRawCapture().getSeconds() < 10.0 - 1.0e-9, "the fault " << place.where << ": one block short of what is missing");
+        heard (p, part (m.mine, tenSeconds + (missing - 1) * perBlock, perBlock));
+        CHECK_MSG (std::abs (p.getAnalysis().getRawCapture().getSeconds() - 10.0) < 1.0e-9,
+                   "the fault " << place.where << ": " << missing << " blocks more make " << p.getAnalysis().getRawCapture().getSeconds() << " s");
+
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        settle (p);
+        view = p.getDynamics().getView();
+        CHECK_MSG (view.matched && view.note == Note::none, "the fault " << place.where << ": ten seconds are there, and the dynamics are not matched");
+        std::printf ("    the fault %s: %.2f s of 10.00 kept, the note; %d blocks more, and matched\n", place.where, kept, missing);
+    }
+
+    // Ten clean seconds, and then the fault: the last of the ten goes with it.
+    {
+        Processor p;
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+
+        auto mine = part (m.mine, 0, tenSeconds + perBlock);
+        mine.left[static_cast<size_t> (tenSeconds + 7)] = 1.0e12f;
+        heard (p, part (mine, 0, tenSeconds));
+        CHECK_NEAR (p.getAnalysis().getRawCapture().getSeconds(), 10.0, 1.0e-9);
+        heard (p, part (mine, tenSeconds, perBlock));
+        CHECK_NEAR (p.getAnalysis().getRawCapture().getSeconds(), 9.98, 1.0e-9);
+    }
+}
+
+PROREF_TEST (aWholeSongAsTheRegionMovesMyQuietPassagesEitherWay)
+{
+    // What the README says of a whole song as the region: its range from quiet verse to loud
+    // chorus becomes the target, and the quiet passages of my mix are then turned down or up,
+    // by up to 12 dB at 100 %. Both ways, on the plug-in:
+    //   down: my quiet passage is 12 dB under my loud part, the song's is 20 dB under and most
+    //         of the song, so mine has too little range;
+    //   up:   my quiet passage is 30 dB under, a quarter of my mix; the song is mostly quiet and
+    //         its loud part is short, so against its target my quiet passage lies too low.
+    // No band is ever given more than 12 dB either way.
+    struct Case
+    {
+        const char* what;
+        bool stepped;
+        std::uint32_t seed;
+        double mineQuietDb, songLoudSeconds, songQuietDb;
+        bool up;
+    };
+
+    const auto make = [] (bool stepped, double seconds, std::uint32_t seed)
+    {
+        return stepped ? dynamic::steppedNoise (seconds, seed) : dynamic::dynamicProgram (seconds, seed);
+    };
+
+    static constexpr int second = 48000;
+
+    for (const auto& c : { Case { "turned down", false, 11, -12.0, 20.0, -20.0, false },
+                           Case { "turned up", true, 51, -30.0, 12.0, -38.0, true } })
+    {
+        // My mix: 30 s and a quiet passage of 10 s. The song: a minute, loud and then quiet.
+        auto mine = make (c.stepped, 30.0, c.seed);
+        auto mineQuiet = make (c.stepped, 10.0, c.seed + 2);
+        signals::scale (mineQuiet, signals::dbToGain (c.mineQuietDb));
+        mine.append (mineQuiet);
+
+        auto song = make (c.stepped, c.songLoudSeconds, c.seed + 5);
+        auto songQuiet = make (c.stepped, 60.0 - c.songLoudSeconds, c.seed + 7);
+        signals::scale (songQuiet, signals::dbToGain (c.songQuietDb));
+        song.append (songQuiet);
+
+        Session session (song);
+        auto& p = session.processor;
+        setParameter (p, params::id::dynamicsAmount, 100.0f);
+        p.getReferences().setRegion (0, reference::Region {});      // the whole song
+        p.getDynamics().measureReference();
+        session.play (mine);
+        session.match();
+
+        const auto view = p.getDynamics().getView();
+        CHECK_MSG (view.matched && view.note == Note::none, c.what << ": the dynamics are not matched");
+
+        if (! view.matched)
+            continue;
+
+        // My mix again, from the top, through the match; the gains as they are given, 32
+        // samples at a time, from a second into the quiet passage to its end.
+        p.reset();
+        const auto latency = p.getLatencySamples();
+        auto audio = joined (mine, silence (latency + 32));
+        const auto quietFrom = 31 * second + latency, quietTo = 40 * second + latency;
+        std::array<float, numBands> lowest, highest;
+        lowest.fill (1000.0f);
+        highest.fill (-1000.0f);
+        auto furthest = 0.0f;
+        juce::MidiBuffer midi;
+
+        for (int start = 0; start + 32 <= audio.size(); start += 32)
+        {
+            float* channels[2] = { audio.left.data() + start, audio.right.data() + start };
+            juce::AudioBuffer<float> block (channels, 2, 32);
+            p.processBlock (block, midi);
+            const auto gains = p.getBands().getGainsDb();
+
+            for (size_t b = 0; b < gains.size(); ++b)
+            {
+                furthest = std::max (furthest, std::abs (gains[b]));
+
+                if (start >= quietFrom && start < quietTo)
+                {
+                    lowest[b] = std::min (lowest[b], gains[b]);
+                    highest[b] = std::max (highest[b], gains[b]);
+                }
+            }
+        }
+
+        // What it did to the quiet passage, band by band: its level out against its level in.
+        const auto out = part (audio, latency, mine.size());
+        const auto before = dynamic::maskBands (part (mine, 31 * second, 9 * second), rate);
+        const auto after = dynamic::maskBands (part (out, 31 * second, 9 * second), rate);
+        std::array<double, numBands> moved {};
+
+        for (size_t b = 0; b < moved.size(); ++b)
+        {
+            moved[b] = 10.0 * std::log10 (meanSquare (after[b]) / meanSquare (before[b]));
+            CHECK_MSG (c.up ? moved[b] >= 3.0 : moved[b] <= -3.0, c.what << ": band " << b + 1 << "'s quiet passage is moved by " << moved[b] << " dB");
+            CHECK_MSG (c.up ? highest[b] >= 6.0f : lowest[b] <= -6.0f,
+                       c.what << ": band " << b + 1 << " is given from " << lowest[b] << " to " << highest[b] << " dB in the quiet passage");
+        }
+
+        CHECK_MSG (furthest <= 12.0f + 1.0e-3f, c.what << ": a band is given " << furthest << " dB");
+
+        std::printf ("    %s: the quiet passage's level moves by %+.2f %+.2f %+.2f %+.2f dB; its gains go from %+.2f %+.2f %+.2f %+.2f to %+.2f %+.2f %+.2f %+.2f dB; no band is ever given more than %.2f dB\n",
+                     c.what, moved[0], moved[1], moved[2], moved[3],
+                     static_cast<double> (lowest[0]), static_cast<double> (lowest[1]), static_cast<double> (lowest[2]), static_cast<double> (lowest[3]),
+                     static_cast<double> (highest[0]), static_cast<double> (highest[1]), static_cast<double> (highest[2]), static_cast<double> (highest[3]),
+                     static_cast<double> (furthest));
     }
 }
 

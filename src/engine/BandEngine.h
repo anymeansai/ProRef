@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -66,9 +67,16 @@ public:
     void collect();
 
     /** What the bands are getting now, in dB, low band first: for the window. Nothing while the
-        dynamics are not heard.
+        dynamics are not heard. It is the last block's word, and stays that when the host stops
+        calling: see getBlockCount().
     */
     std::array<float, dsp::BandLayout::numBands> getGainsDb() const noexcept;
+
+    /** How many blocks the audio thread has been given, counted round and round: one more for
+        each, and the same for as long as the host does not call. For the window, which tells
+        from it whether anything is playing at all.
+    */
+    std::uint32_t getBlockCount() const noexcept    { return blockCount.load (std::memory_order_relaxed); }
 
     //==============================================================================
     // The audio thread.
@@ -153,6 +161,7 @@ private:
     juce::CriticalSection giveLock;             // never taken by the audio thread
     Handoff handoff;
     std::array<std::atomic<float>, numBands> shownDb;
+    std::atomic<std::uint32_t> blockCount { 0 };
 
     // The audio thread's own.
     double rate = 0.0;                          // 0 until prepared

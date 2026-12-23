@@ -20,7 +20,7 @@ With both knobs at nothing, or both modules switched off, your mix passes throug
 
 Three things to know about the dynamics match:
 
-- For dynamics, pick the part of the reference that matches what you played. A whole song as the region puts its quiet passages into the match, and the quiet passages of your mix can then be turned down, by up to 12 dB with the Dynamics knob at 100 %. FIND LOUDEST puts the region on the loudest twenty seconds.
+- For dynamics, pick the part of the reference that matches what you played. A whole song as the region puts its quiet passages into the match, and the quiet passages of your mix can then be turned down or up, by up to 12 dB with the Dynamics knob at 100 %. FIND LOUDEST puts the region on the loudest twenty seconds.
 - Press MATCH again after changing the level that goes into the plug-in. Each band's curve is tied to the level your mix had when MATCH was pressed: 3 dB more into the plug-in is about 0.6 dB less out of a band that is compressed 2:1, with the knob at 40 %.
 - A click or a glitch in the last minute of your mix changes the dynamics match: press MATCH again after a clean minute. (Anything over +40 dBFS, or that is not a number at all, is left out by the plug-in itself.)
 

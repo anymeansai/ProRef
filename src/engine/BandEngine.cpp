@@ -403,6 +403,7 @@ void BandEngine::process (float* left, float* right, int numSamples, bool lowLat
     }
 
     publish();
+    blockCount.fetch_add (1, std::memory_order_relaxed);
     handBackRetired();
 }
 
@@ -715,6 +716,7 @@ void BandEngine::processLocked (float* left, float* right, int numSamples, bool 
     if (! lowLatency)
         fir.processDelayOnly (left, right, numSamples, left, right);
 
+    blockCount.fetch_add (1, std::memory_order_relaxed);
     handBackRetired();
 }
 

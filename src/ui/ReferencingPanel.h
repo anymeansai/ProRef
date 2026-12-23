@@ -9,6 +9,7 @@
 #include "engine/DynamicsMatch.h"
 
 #include <array>
+#include <cstdint>
 #include <memory>
 
 namespace proref
@@ -18,6 +19,42 @@ class Processor;
 
 namespace proref::ui
 {
+
+/** Words that are shown for a few seconds and then let go of: why the last press of MATCH did
+    less than was asked.
+
+    The time it goes by is the machine's count of milliseconds since it started, which is 32 bits
+    wide and is back at nothing every 49.7 days. So the note keeps when it was set and not when it
+    ends (the difference of two such counts is right across the turn, where a sum is not), and it
+    is emptied when its time is over: a note that is over stays over, wherever the count stands
+    later.
+*/
+class TimedNote final
+{
+public:
+    void set (const juce::String& words, juce::uint32 nowMilliseconds)
+    {
+        text = words;
+        since = nowMilliseconds;
+    }
+
+    void clear()                                { text.clear(); }
+
+    /** The words, for as long as they are to be shown; nothing from then on. Ask at least once
+        within 49 days of setting it (the window asks thirty times a second).
+    */
+    juce::String showing (juce::uint32 nowMilliseconds, juce::uint32 forMilliseconds)
+    {
+        if (text.isNotEmpty() && nowMilliseconds - since >= forMilliseconds)
+            text.clear();
+
+        return text;
+    }
+
+private:
+    juce::String text;
+    juce::uint32 since = 0;
+};
 
 /** Everything under the header: the A/B switch and the level match, the analyzer, the reference
     slots with the waveform and region of the active one, the meters, and along the foot the
@@ -165,9 +202,12 @@ private:
     bool dynamicsMatched = false, dynamicsSolving = false;
     int dynamicsRevision = -1;
     int dynamicsNoteSerial = 0;             // of the last note of the dynamics that was shown, or was there when the window opened
+    std::uint32_t blocksSeen = 0;           // the engine's count of blocks when it was last seen to have moved
+    juce::uint32 blocksSeenAt = 0;          // and when that was
+    bool hostCalling = false;               // audio is running: the count has moved within the last quarter of a second
+    int masteringShown = -1;                // the lateness the Mastering segment says it has, in ms
     double captureShown = -1.0;
-    juce::String matchNote;                 // why MATCH could not match, for a few seconds
-    juce::uint32 matchNoteUntil = 0;
+    TimedNote matchNote;                    // why MATCH could not match, for a few seconds
     bool dropping = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ReferencingPanel)

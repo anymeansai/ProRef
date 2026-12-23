@@ -81,10 +81,11 @@ void BandGainView::setGains (const std::array<float, numBands>& gainsDb, double 
         changed = changed || std::abs (bar - drawn[b]) >= stepDb || isLit (bar) != isLit (drawn[b]);
     }
 
-    // The glass and its rim, not the margin: the knob and the key beside it are not drawn again
-    // thirty times a second for the bars' sake.
+    // The glass and no more. Its rim, outside it, never changes, and the margin kept for the rim
+    // lies over the knob and the key beside it: one column of it asked for, and the whole knob
+    // would be drawn again thirty times a second for the bars' sake.
     if (changed)
-        repaint (glass().expanded (1));
+        repaint (glass());
 }
 
 std::array<float, BandGainView::numBands> BandGainView::getShownGains() const noexcept
@@ -115,8 +116,11 @@ void BandGainView::paint (juce::Graphics& g)
     for (int b = 0; b < numBands; ++b)
         g.fillRoundedRectangle (left + static_cast<float> (b) * (trackWidth + trackGap), inner.getY(), trackWidth, inner.getHeight(), trackRadius);
 
+    // The middle line, on one whole row of pixels: across two it is a soft band at half its
+    // strength wherever a pixel is a point, and it is what the smallest bars are read against.
+    // A bar that goes up stands on it, a bar that goes down starts on it.
     g.setColour (ember::col::screenFaint.withAlpha (0.6f));
-    g.fillRect (inner.getX(), middle - 0.5f, inner.getWidth(), 1.0f);
+    g.fillRect (inner.getX(), std::floor (middle), inner.getWidth(), 1.0f);
 
     // Only a paint of the whole glass counts as the bars drawn anew. The knob and the key beside
     // it have a corner of the margin painted again now and then, which leaves the bars as they
