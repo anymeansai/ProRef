@@ -1,8 +1,9 @@
 // The capture a dynamics match is made from: the last minute of my input that sounded, as audio.
-// Pauses are cut to half a second, nothing is written while a reader holds it, a hold from before a
-// prepare can do no harm, what is kept does not depend on how it was fed, the plug-in fills it
-// with its input as it arrived, and where the queue from the audio thread had to drop samples the
-// two sides are joined by a fade at that very place (docs/BUILD_PLAN.md, 1.5).
+// Pauses are cut to half a second, what cannot be sound (a fault ahead of the plug-in) is left
+// out, nothing is written while a reader holds it, a hold from before a prepare can do no harm,
+// what is kept does not depend on how it was fed, the plug-in fills it with its input as it
+// arrived, and where the queue from the audio thread had to drop samples the two sides are joined
+// by a fade at that very place (docs/BUILD_PLAN.md, 1.5).
 
 #include "Allocations.h"
 #include "TestFramework.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 using namespace proref;
@@ -428,6 +430,377 @@ PROREF_TEST (captureCutsOnlyWhatIsUnderMinus80)
         write (capture, loud);
         CHECK_MSG (std::abs (capture.getSeconds() - c.seconds) < 1.0e-9, "with " << c.left << " and " << c.right << " between two seconds of sound, "
                                                                            << capture.getSeconds() << " s are kept");
+    }
+}
+
+PROREF_TEST (captureLeavesOutWhatCannotBeSound)
+{
+    // Something ahead of the plug-in goes wrong for a moment: a sample that is not a number, or
+    // one a million times full scale. That is no part of my mix. Its block is not kept, nor is
+    // the block before it or the block after it (a fault does not keep to the capture's blocks),
+    // and the sound on the two sides is joined as it is where a pause was cut short: two
+    // milliseconds down to nothing, two milliseconds up from it. (Kept, one such sample is
+    // louder than the whole minute of music beside it, and a dynamics match made from that
+    // minute is a match to the fault.)
+    const auto input = codedSignal (0, 30 * block, [] (std::int64_t) { return true; });
+
+    const auto read = [] (CaptureBuffer& capture)
+    {
+        const auto hold = capture.freeze();
+        auto kept = readAll (capture, hold);
+        capture.release (hold);
+        CHECK (static_cast<std::int64_t> (kept.size()) == hold.count);
+        CHECK_NEAR (capture.getSeconds(), static_cast<double> (hold.count) / rate, 1.0e-12);
+        return kept;
+    };
+
+    const auto captured = [&read] (const signals::Stereo& written)
+    {
+        CaptureBuffer capture;
+        capture.prepare (rate);
+        write (capture, written);
+        return read (capture);
+    };
+
+    /** How many samples of what was kept are not what was written with `count` blocks left out
+        from block `from` on, and the two sides of the join faded. -1 if it is not as long as that.
+    */
+    const auto wrongSamples = [] (const signals::Stereo& kept, const signals::Stereo& written, int from, int count)
+    {
+        if (kept.size() != written.size() - count * block)
+            return -1;
+
+        const auto join = from * block;
+        int wrong = 0;
+
+        for (int n = 0; n < kept.size(); ++n)
+        {
+            const auto source = static_cast<size_t> (n < join ? n : n + count * block);
+            const auto at = static_cast<size_t> (n);
+            auto gain = 1.0f;
+
+            if (n >= join - fade && n < join)
+                gain = static_cast<float> (join - 1 - n) / static_cast<float> (fade);
+            else if (n >= join && n < join + fade)
+                gain = static_cast<float> (n - join) / static_cast<float> (fade);
+
+            // (Written so that a sample that is not a number is a wrong one.)
+            if (! (std::abs (kept.left[at] - written.left[source] * gain) <= 1.0e-7f && std::abs (kept.right[at] - written.right[source] * gain) <= 1.0e-7f))
+                ++wrong;
+        }
+
+        return wrong;
+    };
+
+    const auto notANumber = std::numeric_limits<float>::quiet_NaN();
+    const auto infinity = std::numeric_limits<float>::infinity();
+    const auto justOver = std::nextafter (100.0f, 200.0f);
+    const auto place = static_cast<size_t> (10 * block + 500);
+
+    // One sample of each kind in block 10, in one channel or in both: blocks 9, 10 and 11 go,
+    // and nothing else.
+    struct Fault { const char* what; float left, right; };
+
+    for (const auto& fault : { Fault { "a sample that is not a number", notANumber, notANumber },
+                               Fault { "one that is not a number on the right alone", 0.3f, notANumber },
+                               Fault { "infinity on the left alone", infinity, -0.3f },
+                               Fault { "minus infinity", -infinity, -infinity },
+                               Fault { "the largest number there is", 3.4e38f, -3.4e38f },
+                               Fault { "a million times full scale on the right alone", 0.3f, -1.0e6f },
+                               Fault { "a sample just over +40 dBFS on the left alone", justOver, -0.3f },
+                               Fault { "a sample just over +40 dBFS the other way up, on the right alone", 0.3f, -justOver } })
+    {
+        auto written = input;
+        written.left[place] = fault.left;
+        written.right[place] = fault.right;
+
+        const auto kept = captured (written);
+        CHECK_MSG (kept.size() == 27 * block, fault.what << ": " << kept.size() << " samples are kept of " << written.size());
+        CHECK_MSG (wrongSamples (kept, written, 9, 3) == 0, fault.what << ": " << wrongSamples (kept, written, 9, 3)
+                                                             << " samples are not the sound on its two sides, joined by a fade");
+    }
+
+    // +40 dBFS itself is as loud as sound can be here, and is sound: nothing is left out and
+    // nothing is faded.
+    {
+        auto written = input;
+        written.left[place] = 100.0f;
+        written.right[place] = -100.0f;
+        CHECK (sameBits (captured (written), written));
+    }
+
+    // A fault that lasts a tenth of a second, blocks 10 to 14: they go with one block on each
+    // side, at one join.
+    {
+        auto written = input;
+
+        for (int n = 10 * block; n < 15 * block; ++n)
+        {
+            written.left[static_cast<size_t> (n)] = 1.0e20f;
+            written.right[static_cast<size_t> (n)] = notANumber;
+        }
+
+        const auto kept = captured (written);
+        CHECK (kept.size() == 23 * block);
+        CHECK_MSG (wrongSamples (kept, written, 9, 7) == 0, wrongSamples (kept, written, 9, 7) << " samples are wrong");
+    }
+
+    // Why the block before goes too. A filter on its way out of control, one hundredth further
+    // out with each sample: from the level of the sound to +40 dBFS it takes 584 samples, twelve
+    // milliseconds in which it is up to 52 dB louder than the sound and yet under the limit.
+    // Here the first sample over the limit is the first of block 10, so all of those lie in
+    // block 9. Nothing of it is kept: no sample of the capture is larger than the sound's own.
+    {
+        auto written = input;
+        std::vector<float> runUp;
+
+        for (double value = 0.3; std::abs (value) <= 100.0; value *= -1.01)
+            runUp.push_back (static_cast<float> (value));
+
+        CHECK (runUp.size() == 584);
+        const auto begins = 10 * block - static_cast<int> (runUp.size());
+
+        for (size_t i = 0; i < runUp.size(); ++i)
+        {
+            written.left[static_cast<size_t> (begins) + i] = runUp[i];
+            written.right[static_cast<size_t> (begins) + i] = runUp[i];
+        }
+
+        for (int n = 10 * block; n < 11 * block; ++n)
+        {
+            written.left[static_cast<size_t> (n)] = n % 2 == 0 ? 1.0e6f : -1.0e6f;
+            written.right[static_cast<size_t> (n)] = written.left[static_cast<size_t> (n)];
+        }
+
+        const auto kept = captured (written);
+        CHECK (kept.size() == 27 * block);
+        CHECK_MSG (wrongSamples (kept, written, 9, 3) == 0, wrongSamples (kept, written, 9, 3) << " samples are wrong");
+
+        auto largest = 0.0f, loudestSound = 0.0f;
+
+        for (size_t n = 0; n < kept.left.size(); ++n)
+            largest = std::max ({ largest, std::abs (kept.left[n]), std::abs (kept.right[n]) });
+
+        for (const auto sample : input.left)
+            loudestSound = std::max (loudestSound, std::abs (sample));
+
+        CHECK_MSG (largest <= loudestSound, "the largest sample kept is " << largest << ", the largest of the sound " << loudestSound);
+    }
+
+    // A fault in the very first block: there is nothing before it to take out. The block after
+    // it goes, and what is kept begins by coming up from nothing.
+    {
+        auto written = input;
+        written.left[500] = notANumber;
+
+        const auto kept = captured (written);
+        CHECK (kept.size() == 28 * block);
+        CHECK_MSG (wrongSamples (kept, written, 0, 2) == 0, wrongSamples (kept, written, 0, 2) << " samples are wrong");
+    }
+
+    // A fault in the middle of a long pause is neither sound nor silence: the pause is still cut
+    // to its half second, counted as if the fault's three blocks had never been. Sound, 0.2 s of
+    // nothing, the fault, 0.6 s of nothing, sound again.
+    {
+        const auto sounds = [] (std::int64_t index) { return index < 10 * block || index >= 51 * block; };
+        auto written = codedSignal (0, 61 * block, sounds);
+        written.right[static_cast<size_t> (20 * block + 7)] = notANumber;
+
+        const auto kept = captured (written);
+        CHECK_MSG (kept.size() == 45 * block, kept.size() / block << " blocks are kept (45: 10 of sound, 25 of the pause, 10 of sound)");
+
+        const auto found = look (kept);
+        CHECK (found.pauses.size() == 1 && found.pauses.front() >= 25 * block && found.pauses.front() <= 25 * block + fade);
+        CHECK (found.outOfOrder == 0 && found.notMirrored == 0);
+        CHECK (found.firstIndex == 0 && found.lastIndex == 61 * block - 1);
+    }
+
+    // The block before a fault is taken out only if it is the block before it: here the fault
+    // comes after a pause whose end was left out already, and the half second kept of that
+    // pause, which lies 0.3 s back, stays whole.
+    {
+        const auto sounds = [] (std::int64_t index) { return index < 10 * block || index >= 51 * block; };
+        auto written = codedSignal (0, 61 * block, sounds);
+        written.left[static_cast<size_t> (50 * block + 7)] = 1.0e9f;
+
+        const auto kept = captured (written);
+        CHECK_MSG (kept.size() == 44 * block, kept.size() / block << " blocks are kept (44: 10 of sound, 25 of the pause, 9 of sound)");
+
+        const auto found = look (kept);
+        CHECK (found.pauses.size() == 1 && found.pauses.front() >= 25 * block && found.pauses.front() <= 25 * block + fade);
+        CHECK (found.outOfOrder == 0 && found.notMirrored == 0);
+        CHECK (found.firstIndex == 0 && found.lastIndex == 61 * block - 1);
+    }
+
+    // While a reader holds the capture nothing changes under it, a fault or no fault: what it
+    // froze is all there, and reads as it was, for as long as any reader is left. The block
+    // before the fault goes when the last of them lets go.
+    {
+        auto written = input;
+        written.left[place] = infinity;
+
+        const auto isTheFirstTenBlocks = [&input] (const signals::Stereo& held)
+        {
+            return held.size() == 10 * block && std::memcmp (held.left.data(), input.left.data(), sizeof (float) * static_cast<size_t> (10 * block)) == 0
+                                             && std::memcmp (held.right.data(), input.right.data(), sizeof (float) * static_cast<size_t> (10 * block)) == 0;
+        };
+
+        CaptureBuffer capture;
+        capture.prepare (rate);
+        capture.write (written.left.data(), written.right.data(), 10 * block);
+
+        const auto hold = capture.freeze();
+        const auto second = capture.freeze();
+        capture.write (written.left.data() + 10 * block, written.right.data() + 10 * block, 3 * block);
+        CHECK (hold.count == 10 * block && isTheFirstTenBlocks (readAll (capture, hold)));
+
+        capture.release (hold);
+        CHECK (second.count == 10 * block && isTheFirstTenBlocks (readAll (capture, second)));
+        CHECK_NEAR (capture.getSeconds(), 10.0 * static_cast<double> (block) / rate, 1.0e-12);
+
+        capture.release (second);
+        CHECK_NEAR (capture.getSeconds(), 9.0 * static_cast<double> (block) / rate, 1.0e-12);
+
+        capture.write (written.left.data() + 13 * block, written.right.data() + 13 * block, 17 * block);
+        const auto kept = read (capture);
+        CHECK (kept.size() == 26 * block);
+        CHECK_MSG (wrongSamples (kept, written, 9, 4) == 0, wrongSamples (kept, written, 9, 4) << " samples are wrong");
+    }
+
+    // A fault that is not the first thing to come while a reader holds the capture: the block
+    // before it was never kept, and the last block that was kept is not next to it. That stays.
+    {
+        auto written = input;
+        written.left[static_cast<size_t> (11 * block + 500)] = infinity;
+
+        CaptureBuffer capture;
+        capture.prepare (rate);
+        capture.write (written.left.data(), written.right.data(), 10 * block);
+
+        const auto hold = capture.freeze();
+        capture.write (written.left.data() + 10 * block, written.right.data() + 10 * block, 3 * block);
+        capture.release (hold);
+        CHECK_NEAR (capture.getSeconds(), 10.0 * static_cast<double> (block) / rate, 1.0e-12);
+
+        capture.write (written.left.data() + 13 * block, written.right.data() + 13 * block, 17 * block);
+        const auto kept = read (capture);
+        CHECK (kept.size() == 27 * block);
+        CHECK_MSG (wrongSamples (kept, written, 10, 3) == 0, wrongSamples (kept, written, 10, 3) << " samples are wrong");
+    }
+
+    // A reader that let go of a buffer which was prepared again meanwhile takes nothing out of
+    // the new one.
+    {
+        auto written = input;
+        written.left[place] = infinity;
+
+        CaptureBuffer capture;
+        capture.prepare (rate);
+        capture.write (written.left.data(), written.right.data(), 10 * block);
+
+        const auto hold = capture.freeze();
+        capture.write (written.left.data() + 10 * block, written.right.data() + 10 * block, block);
+        capture.prepare (rate);
+        write (capture, input);
+        capture.release (hold);
+        CHECK (sameBits (read (capture), input));
+
+        // (Nor does the first reader of the new one, when it lets go.)
+        CHECK (sameBits (read (capture), input));
+    }
+
+    // Two faults with one block of sound between them: that block is the one after the first
+    // fault and the one before the second, and is left out once. Blocks 9 to 13 go.
+    {
+        auto written = input;
+        written.left[place] = notANumber;
+        written.right[static_cast<size_t> (12 * block + 3)] = -1.0e6f;
+
+        const auto kept = captured (written);
+        CHECK (kept.size() == 25 * block);
+        CHECK_MSG (wrongSamples (kept, written, 9, 5) == 0, wrongSamples (kept, written, 9, 5) << " samples are wrong");
+    }
+
+    // Two faults with two blocks of sound between them. The first of the two is the block after
+    // the first fault. The second is kept, joined to what lies before the first fault, and then
+    // taken out again as the block before the second fault. What is kept in the end has one
+    // join. The end before it was brought down twice, once for each time something was joined
+    // to it: it is quieter than one fade makes it, and comes to nothing as smoothly.
+    {
+        auto written = input;
+        written.left[place] = notANumber;
+        written.right[static_cast<size_t> (13 * block + 3)] = -1.0e6f;
+
+        const auto kept = captured (written);
+        CHECK (kept.size() == 24 * block);
+
+        const auto join = 9 * block;
+        int wrong = 0;
+
+        for (int n = 0; n < kept.size(); ++n)
+        {
+            const auto source = static_cast<size_t> (n < join ? n : n + 6 * block);
+            const auto at = static_cast<size_t> (n);
+            auto gain = 1.0f;
+
+            if (n >= join - fade && n < join)
+                gain = static_cast<float> (join - 1 - n) / static_cast<float> (fade) * (static_cast<float> (join - 1 - n) / static_cast<float> (fade));
+            else if (n >= join && n < join + fade)
+                gain = static_cast<float> (n - join) / static_cast<float> (fade);
+
+            if (! (std::abs (kept.left[at] - written.left[source] * gain) <= 1.0e-7f && std::abs (kept.right[at] - written.right[source] * gain) <= 1.0e-7f))
+                ++wrong;
+        }
+
+        CHECK_MSG (wrong == 0, wrong << " samples are wrong");
+    }
+
+    // With the minute full, the block taken out again is the newest, and the oldest sample kept
+    // is the one it was. 61 s of sound (blocks 0 to 3049; the minute holds 3000), then the fault.
+    {
+        static constexpr int minute = 3000;
+        const auto sound = codedSignal (0, 3101 * block, [] (std::int64_t) { return true; });
+        auto fault = codedSignal (static_cast<std::int64_t> (3050) * block, block, [] (std::int64_t) { return true; });
+        fault.right[3] = -1000.0f;
+
+        CaptureBuffer capture;
+        capture.prepare (rate);
+        capture.write (sound.left.data(), sound.right.data(), 3050 * block);
+        capture.write (fault.left.data(), fault.right.data(), block);
+
+        {
+            const auto hold = capture.freeze();
+            const auto kept = readAll (capture, hold);
+            capture.release (hold);
+
+            // Blocks 50 to 3048: the fault's block was never put in, and block 3049 is out again.
+            CHECK (hold.first == static_cast<std::int64_t> (50) * block && hold.count == static_cast<std::int64_t> (minute - 1) * block);
+            const auto found = look (kept);
+            CHECK (found.firstIndex == static_cast<std::int64_t> (50) * block && found.lastIndex == static_cast<std::int64_t> (3049) * block - 1);
+            CHECK (found.outOfOrder == 0 && found.jumps == 0 && found.pauses.empty() && found.notMirrored == 0);
+        }
+
+        // Block 3051 goes as the block after the fault. 3052 to 3100 are kept: a minute again,
+        // blocks 98 to 3048 and 3052 to 3100, with the one join.
+        capture.write (sound.left.data() + 3051 * block, sound.right.data() + 3051 * block, 50 * block);
+
+        const auto hold = capture.freeze();
+        const auto kept = readAll (capture, hold);
+        capture.release (hold);
+
+        CHECK (hold.count == static_cast<std::int64_t> (minute) * block);
+        const auto found = look (kept);
+        CHECK (found.firstIndex == static_cast<std::int64_t> (98) * block && found.lastIndex == static_cast<std::int64_t> (3101) * block - 1);
+        CHECK (found.outOfOrder == 0 && found.jumps == 1 && found.pauses.empty() && found.notMirrored == 0);
+        CHECK (decoded (kept.left[static_cast<size_t> (2951 * block - fade - 1)]) == static_cast<std::int64_t> (3049) * block - fade - 1);
+        CHECK (decoded (kept.left[static_cast<size_t> (2951 * block + fade)]) == static_cast<std::int64_t> (3052) * block + fade);
+
+        // A prepare forgets all of it, a fault just before it as well: what is written next is
+        // kept from its first sample, as it was written.
+        capture.write (fault.left.data(), fault.right.data(), block);
+        capture.prepare (rate);
+        write (capture, input);
+        CHECK (sameBits (read (capture), input));
     }
 }
 

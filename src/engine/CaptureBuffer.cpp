@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace proref::engine
 {
@@ -34,9 +35,12 @@ void CaptureBuffer::prepare (double sampleRate)
         channel.assign (static_cast<size_t> (blockSize), 0.0f);
 
     written = 0;
+    oldest = 0;
     filled = 0;
     silentBlocks = 0;
     broken = false;
+    afterFault = false;
+    lastToGo = false;
 
     // Whoever held the buffer held the one before this: it can read nothing more, and its
     // release is not counted against those who freeze this one.
@@ -69,13 +73,55 @@ void CaptureBuffer::write (const float* left, const float* right, int numSamples
 
 void CaptureBuffer::keepBlock()
 {
-    // Silent: nothing in it reaches -80 dBFS. (Written so that a sample that is not a number
-    // counts as sound: it is not for this buffer to hide it.)
-    auto silent = true;
+    // Silent: nothing in it reaches -80 dBFS. Sound: nothing in it is beyond what sound can be.
+    // (Both are written so that a sample that is not a number fails them: its block is neither
+    // a pause nor music.)
+    auto silent = true, sound = true;
 
     for (const auto& channel : block)
+    {
         for (const auto sample : channel)
+        {
             silent = silent && std::abs (sample) < silentPeak;
+            sound = sound && std::abs (sample) <= faultPeak;
+        }
+    }
+
+    const auto size = static_cast<std::int64_t> (blockSize);
+
+    // A fault ahead of the plug-in (a filter gone unstable, memory nobody wrote to) is not my
+    // mix, and its block is left out as the rest of a long pause is. The solver hangs its gates
+    // on the mean of what it is given: with one sample of a million in the minute every bar of
+    // music lies under them, and MATCH says that there is too little of my mix.
+    if (! sound)
+    {
+        // A fault does not begin at a block's first sample. A filter on its way out of control
+        // is far louder than the music for some milliseconds before it is past +40 dBFS, and
+        // that part lies in the block before: if that block is the last one kept, it is taken
+        // out again. (Where it was itself joined to what lies before it, that end is faded a
+        // second time at the next join: quieter than one fade makes it, and as smooth.)
+        if (! broken && kept() >= size)
+        {
+            // (If it was a block of a pause, the pause is as long as it was before it.)
+            silentBlocks = std::max (0, silentBlocks - 1);
+
+            // Nothing changes under a reader: while anyone reads, it goes when the last of
+            // them lets go. (Nothing is kept until then, so it is still the last block.)
+            if (holds == 0)
+                written -= size;
+            else
+                lastToGo = true;
+        }
+
+        afterFault = true;
+        broken = true;
+        return;
+    }
+
+    // Nor does a fault end at a block's last sample: the block after it goes as well. (What is
+    // kept next is joined to what was kept before the fault: that was marked with the fault.)
+    if (std::exchange (afterFault, false))
+        return;
 
     // The first half second of a pause is kept, as the music's own breath. The rest is left out.
     if (silent && silentBlocks >= pauseBlocks)
@@ -92,8 +138,6 @@ void CaptureBuffer::keepBlock()
         broken = true;
         return;
     }
-
-    const auto size = static_cast<std::int64_t> (blockSize);
 
     if (broken)
     {
@@ -131,6 +175,7 @@ void CaptureBuffer::keepBlock()
     }
 
     written += size;
+    oldest = std::max (oldest, written - capacity);
 }
 
 void CaptureBuffer::splice()
@@ -150,7 +195,7 @@ CaptureBuffer::Hold CaptureBuffer::freeze()
     ++holds;
 
     Hold hold;
-    hold.first = written - kept();
+    hold.first = oldest;
     hold.count = kept();
     hold.generation = generation;
     return hold;
@@ -165,6 +210,10 @@ void CaptureBuffer::release (const Hold& hold)
         return;
 
     holds = std::max (0, holds - 1);
+
+    // The block before a fault that came while the buffer was held: see keepBlock().
+    if (holds == 0 && std::exchange (lastToGo, false))
+        written -= static_cast<std::int64_t> (blockSize);
 }
 
 bool CaptureBuffer::read (const Hold& hold, std::int64_t offset, float* left, float* right, int numSamples) const
@@ -173,7 +222,7 @@ bool CaptureBuffer::read (const Hold& hold, std::int64_t offset, float* left, fl
 
     // Only what was frozen may be read: by a hold of this buffer as it is now, while it is still
     // frozen, and inside what the hold says there is.
-    if (capacity <= 0 || hold.generation != generation || holds <= 0 || hold.first != written - kept() || hold.count != kept())
+    if (capacity <= 0 || hold.generation != generation || holds <= 0 || hold.first != oldest || hold.count != kept())
         return false;
 
     if (numSamples < 0 || numSamples > maxRead || offset < 0 || offset > hold.count - numSamples)

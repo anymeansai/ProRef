@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -1265,6 +1266,22 @@ PROREF_TEST (damagedDynamicsInAStateIsNoDynamicsMatch)
     longer.append ("\0\0", 2);
     shorter.setSize (shorter.getSize() - 2);
 
+    // A band there was too little of, as the solver leaves it: marked thin, and exactly as it
+    // came (no curve, no make-up in either table, an exponent of one). That is in order. With
+    // any one of the three not as it came, it is not: each is tried by itself below.
+    std::vector<Change> leftAlone { { 0, exponent, 1000 }, { 0, thin, 1 } };
+
+    for (int i = 0; i < 22; ++i)
+        leftAlone.push_back ({ 0, makeUpFir + i, 0 });
+
+    CHECK (DynamicsMatch::unpack (changed (leftAlone)).valid);
+
+    const auto with = [] (std::vector<Change> changes, Change one)
+    {
+        changes.push_back (one);
+        return changes;
+    };
+
     struct Damage { const char* what; juce::String pack; };
 
     const std::vector<Damage> damaged {
@@ -1293,6 +1310,12 @@ PROREF_TEST (damagedDynamicsInAStateIsNoDynamicsMatch)
         { "a distance under nothing", changed ({ { 3, distance + 1, -1 } }) },
         { "a thin flag of 2", changed ({ { 1, thin, 2 } }) },
         { "a thin band that is not left alone", changed ({ { 1, thin, 1 } }) },
+        { "a distance before the match under nothing", changed ({ { 3, distance, -1 } }) },
+        { "a distance after the match of 61 dB", changed ({ { 3, distance + 1, 6100 } }) },
+        { "a thin band with a curve (0.2 dB down at one point)", changed (with (leftAlone, { 0, curve + 60, -20 })) },
+        { "a thin band with a make-up (0.1 dB in the linear-phase split's table)", changed (with (leftAlone, { 0, makeUpFir + 5, 10 })) },
+        { "a thin band with a make-up (0.1 dB in the tree's table)", changed (with (leftAlone, { 0, makeUpTree + 5, 10 })) },
+        { "a thin band with an exponent of 1.1", changed (with (leftAlone, { 0, exponent, 1100 })) },
     };
 
     for (const auto& damage : damaged)
@@ -1508,7 +1531,14 @@ PROREF_TEST (aGoneFileNeverMeasuredShowsTheNote)
 
     heard (*p, part (m.mine, 25 * 48000, 12 * 48000));
     CHECK (p->matchNow() == Processor::MatchOutcome::matched);
-    CHECK (p->getDynamics().getView().solving);
+
+    // The press is in the solver's hands, or the solver's thread has had it already: there is
+    // nothing to solve here, so it is done with it some hundredths of a millisecond after it
+    // wakes, which on a busy machine is before this thread gets to look. Either way round.
+    {
+        const auto atOnce = p->getDynamics().getView();
+        CHECK (atOnce.solving || (atOnce.note == Note::needsReferenceAudio && atOnce.noteSerial == 1));
+    }
 
     const auto before = juce::Time::getMillisecondCounterHiRes();
     settle (*p);
@@ -2222,12 +2252,20 @@ PROREF_TEST (theDynamicsAreSolvedForTheMomentMatchWasPressed)
     setParameter (p, params::id::dynamicsAmount, 100.0f);
     session.play (m.mine);
 
+    // The module's own thread is stopped first. The press then waits until update() takes it
+    // up, after the EQ has moved and more of my mix has played, whatever this machine is busy
+    // with: were my mix or the EQ only read when the solver gets to the press, it would show
+    // here every time. (With the thread running it takes the press up some milliseconds after
+    // it, before anything else has happened, and such a fault would mostly pass.)
+    p.getDynamics().shutdown();
+
     CHECK (p.matchNow() == Processor::MatchOutcome::matched);
     CHECK (p.getDynamics().getView().solving);
 
     setParameter (p, params::id::toneAmount, 100.0f);
     p.getTone().update();
     session.play (dynamic::steppedNoise (2.0, 77));
+    CHECK (p.getDynamics().getView().solving);
     p.getDynamics().update();
 
     const auto view = p.getDynamics().getView();
@@ -2240,4 +2278,219 @@ PROREF_TEST (theDynamicsAreSolvedForTheMomentMatchWasPressed)
     // Pressed again now, it is another match: the EQ is another, and so is my mix.
     session.match();
     CHECK (! sameData (p.getDynamics().getData(), toneMatched().data));
+}
+
+PROREF_TEST (aFaultAheadOfThePlugInIsNoPartOfTheDynamicsMatch)
+{
+    // Two seconds into my mix something ahead of the plug-in goes wrong: a filter gone unstable,
+    // whose output is 9.5 times as far out from each sample to the next, through 1e38 to
+    // infinity, and then is not a number at all, a tenth of a second in all. Fifteen clean
+    // seconds follow, and MATCH is pressed. The fault is no part of my mix: the dynamics are
+    // matched from the seconds that are music, as the same press matches them without the fault.
+    // (With the fault in what the solver is given, one sample of it is louder than all the music
+    // together, every bar of music lies under the solver's gates, and MATCH says that the
+    // dynamics need ten seconds of mix, with seventeen there.)
+    const auto& m = material();
+    const auto mine = part (m.mine, 0, 17 * 48000);
+
+    static constexpr int perBlock = 960;            // the capture keeps blocks of 20 ms
+    static constexpr int faultBlock = 100;          // two seconds in
+    static constexpr int at = faultBlock * perBlock;
+    const auto infinity = std::numeric_limits<float>::infinity();
+    const auto notANumber = std::numeric_limits<float>::quiet_NaN();
+
+    /** My mix with the filter gone unstable in it from one sample on: so many samples of its
+        growing from 1, then infinity, then nothing that is a number, to the end of the fault.
+    */
+    const auto blownUp = [&mine, infinity, notANumber] (int from, int growing, int lasting)
+    {
+        auto faulty = mine;
+        double value = 1.0;
+
+        for (int i = 0; i < lasting; ++i)
+        {
+            const auto sample = i < growing ? static_cast<float> (value) : (i < growing + 21 ? infinity : notANumber);
+            faulty.left[static_cast<size_t> (from + i)] = sample;
+            faulty.right[static_cast<size_t> (from + i)] = sample;
+
+            if (i < growing)
+                value *= -9.5;
+        }
+
+        return faulty;
+    };
+
+    /** What is to be kept of what was played with a fault in it: all but so many blocks of the
+        capture, the two milliseconds before them faded out and the two after them faded in.
+    */
+    const auto without = [] (const signals::Stereo& played, int firstBlock, int numBlocks)
+    {
+        static constexpr int fade = 96;
+        const auto join = firstBlock * perBlock;
+        const auto after = join + numBlocks * perBlock;
+        auto kept = joined (part (played, 0, join), part (played, after, played.size() - after));
+
+        for (int k = 0; k < fade; ++k)
+        {
+            const auto down = static_cast<float> (fade - 1 - k) / static_cast<float> (fade);
+            const auto up = static_cast<float> (k) / static_cast<float> (fade);
+            kept.left[static_cast<size_t> (join - fade + k)] *= down;
+            kept.right[static_cast<size_t> (join - fade + k)] *= down;
+            kept.left[static_cast<size_t> (join + k)] *= up;
+            kept.right[static_cast<size_t> (join + k)] *= up;
+        }
+
+        return kept;
+    };
+
+    struct Pressed
+    {
+        signals::Stereo captured;
+        DynamicsData data;
+        DynamicsView view;
+        dsp::GridCurve eq {};
+    };
+
+    const auto pressed = [] (const signals::Stereo& reference, bool toneOn, const signals::Stereo& played)
+    {
+        Session session (reference, false, toneOn);
+        auto& p = session.processor;
+        setParameter (p, params::id::toneAmount, 100.0f);
+        session.play (played);
+
+        Pressed result;
+        result.captured = capturedBy (p);
+        session.match();
+        result.data = p.getDynamics().getData();
+        result.view = p.getDynamics().getView();
+        result.eq = p.getTone().getView().applied;
+        return result;
+    };
+
+    const auto anchorsApart = [] (const DynamicsData& a, const DynamicsData& b)
+    {
+        double apart = 0.0;
+
+        for (size_t band = 0; band < a.bands.size(); ++band)
+            for (size_t split = 0; split < 2; ++split)
+                apart = std::max (apart, std::abs (static_cast<double> (a.bands[band].program.anchorDb[split]) - static_cast<double> (b.bands[band].program.anchorDb[split])));
+
+        return apart;
+    };
+
+    const auto curvesApart = [] (const DynamicsData& a, const DynamicsData& b)
+    {
+        double apart = 0.0;
+
+        for (size_t band = 0; band < a.bands.size(); ++band)
+            for (size_t i = 0; i < a.bands[band].program.curve.size(); ++i)
+                apart = std::max (apart, std::abs (static_cast<double> (a.bands[band].program.curve[i]) - static_cast<double> (b.bands[band].program.curve[i])));
+
+        return apart;
+    };
+
+    // The same press with nothing wrong.
+    const auto clean = pressed (m.reference, false, mine);
+    CHECK (clean.view.matched && clean.view.note == Note::none);
+    CHECK (sameBits (clean.captured, mine));
+
+    auto oneSample = mine;
+    oneSample.left[static_cast<size_t> (at)] = 1000.0f;
+    oneSample.right[static_cast<size_t> (at)] = 1000.0f;
+
+    // A filter that goes out of control slowly, a hundredth further out with each sample and
+    // the other way up each time, on top of my mix. Its first sample over +40 dBFS is the first
+    // of a block of the capture, so the twelve milliseconds in which it is louder than the
+    // music and still under that limit all lie in the block before. It stays a number.
+    auto slowly = mine;
+    {
+        double value = 100.5;
+
+        for (int i = 0; i < 5 * perBlock; ++i, value *= -1.01)
+        {
+            slowly.left[static_cast<size_t> (at + i)] = static_cast<float> (value);
+            slowly.right[static_cast<size_t> (at + i)] = static_cast<float> (value);
+        }
+
+        value = -99.0;
+
+        for (int i = 1; std::abs (value) >= 1.0e-3; ++i, value /= -1.01)
+        {
+            slowly.left[static_cast<size_t> (at - i)] += static_cast<float> (value);
+            slowly.right[static_cast<size_t> (at - i)] += static_cast<float> (value);
+        }
+    }
+
+    // What goes with each fault: its own blocks of the capture, the block before and the block after.
+    struct Fault { const char* what; signals::Stereo played; int firstBlock, blocks; };
+
+    const std::vector<Fault> faults {
+        { "grows to 1e38, then infinity, then not a number, 100 ms in all", blownUp (at, 39, 5 * perBlock), faultBlock - 1, 7 },
+        { "the same, begun three samples before a block of the capture ends", blownUp (at - 3, 39, 5 * perBlock), faultBlock - 1, 7 },
+        { "grows to 1e9 in ten samples and is over, a number all the way", blownUp (at, 10, 10), faultBlock - 1, 3 },
+        { "one sample of a thousand times full scale", oneSample, faultBlock - 1, 3 },
+        { "grows by a hundredth a sample for 100 ms, 12 ms of it under +40 dBFS in the block before", slowly, faultBlock - 1, 7 },
+    };
+
+    for (const auto& fault : faults)
+    {
+        const auto expected = without (fault.played, fault.firstBlock, fault.blocks);
+        const auto seconds = static_cast<double> (expected.size()) / rate;
+        const auto got = pressed (m.reference, false, fault.played);
+
+        // The capture is my mix with the fault's blocks left out of it, and nothing else.
+        CHECK_MSG (sameBits (got.captured, expected), fault.what << ": " << got.captured.size() << " samples are captured, " << expected.size() << " are music");
+        CHECK_MSG (allFinite (got.captured), fault.what);
+
+        CHECK_MSG (got.view.matched && ! got.view.solving && got.view.note == Note::none && got.view.noteSerial == 0,
+                   fault.what << ": matched " << got.view.matched << ", note " << static_cast<int> (got.view.note));
+        CHECK_NEAR (got.data.mineSeconds, seconds, 1.0e-9);
+
+        for (size_t b = 0; b < got.data.bands.size(); ++b)
+            CHECK_MSG (got.data.valid && ! got.data.bands[b].thin, fault.what << ": band " << b + 1 << " is too short to match");
+
+        CHECK_MSG (anchorsApart (got.data, clean.data) <= 0.05, fault.what << ": a band stands " << anchorsApart (got.data, clean.data)
+                                                                 << " dB from where it stands without the fault (limit 0.05)");
+
+        // And the match is, to the bit, the one that those seconds of music give when they are
+        // all that was ever played: nothing of the fault is in it.
+        if (&fault == &faults.front() || &fault == &faults.back())
+        {
+            const auto music = pressed (m.reference, false, expected);
+            CHECK (sameBits (music.captured, expected));
+            CHECK_MSG (sameData (got.data, music.data), fault.what);
+        }
+
+        std::printf ("    %s: %.2f s of music matched; anchors within %.3f dB, curves within %.2f dB of the press without the fault; exponents %.3f %.3f %.3f %.3f (%.3f %.3f %.3f %.3f)\n",
+                     fault.what, got.data.mineSeconds, anchorsApart (got.data, clean.data), curvesApart (got.data, clean.data),
+                     static_cast<double> (got.data.bands[0].program.exponent), static_cast<double> (got.data.bands[1].program.exponent),
+                     static_cast<double> (got.data.bands[2].program.exponent), static_cast<double> (got.data.bands[3].program.exponent),
+                     static_cast<double> (clean.data.bands[0].program.exponent), static_cast<double> (clean.data.bands[1].program.exponent),
+                     static_cast<double> (clean.data.bands[2].program.exponent), static_cast<double> (clean.data.bands[3].program.exponent));
+    }
+
+    // With the EQ in, all the way up: the solver hears my mix through an EQ of its own, and
+    // that is given nothing of the fault either. (Of the five this is the fault that the EQ
+    // match's own measuring leaves out by itself, so that both presses have the same EQ.)
+    {
+        const auto cleanTone = pressed (toneMaterial().reference, true, mine);
+        const auto got = pressed (toneMaterial().reference, true, faults.front().played);
+        CHECK (cleanTone.view.matched && cleanTone.view.note == Note::none);
+        CHECK (sameBits (got.captured, without (faults.front().played, faults.front().firstBlock, faults.front().blocks)));
+        CHECK_MSG (got.view.matched && ! got.view.solving && got.view.note == Note::none && got.view.noteSerial == 0,
+                   "with the EQ: matched " << got.view.matched << ", note " << static_cast<int> (got.view.note));
+
+        double eqApart = 0.0;
+
+        for (size_t i = 0; i < got.eq.size(); ++i)
+            eqApart = std::max (eqApart, std::abs (static_cast<double> (got.eq[i]) - static_cast<double> (cleanTone.eq[i])));
+
+        for (size_t b = 0; b < got.data.bands.size(); ++b)
+            CHECK_MSG (got.data.valid && ! got.data.bands[b].thin, "with the EQ: band " << b + 1 << " is too short to match");
+
+        CHECK_MSG (anchorsApart (got.data, cleanTone.data) <= 0.05, "with the EQ: a band stands " << anchorsApart (got.data, cleanTone.data)
+                                                                     << " dB from where it stands without the fault (limit 0.05)");
+        std::printf ("    with the EQ at 100 %%: the EQ is within %.3f dB, the anchors within %.3f dB, the curves within %.2f dB of the press without the fault\n",
+                     eqApart, anchorsApart (got.data, cleanTone.data), curvesApart (got.data, cleanTone.data));
+    }
 }
