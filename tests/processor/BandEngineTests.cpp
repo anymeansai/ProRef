@@ -532,7 +532,7 @@ PROREF_TEST (bandEnginePowerKeyDoesNotHollowTheBassInLowLatency)
     // crossover. Crossed with my signal itself, the two cancel there for the middle of the
     // fade. The power key is pressed often, so it must not do that: it takes the gains to
     // nothing and leaves the bands playing.
-    constexpr int window = 240;             // 5 ms
+    static constexpr int window = 240;             // 5 ms
 
     /** How far the quietest 5 ms of a stretch is under `steadyDb`, in dB. */
     const auto deepestDip = [] (const std::vector<float>& x, int from, int to, double steadyDb)

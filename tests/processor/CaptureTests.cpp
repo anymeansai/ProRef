@@ -206,8 +206,8 @@ PROREF_TEST (captureKeepsTheLastMinuteThatSounded)
     // Seven stretches of ten seconds of sound with five seconds of silence between them: a
     // hundred seconds in all, seventy of them sound. Once on the capture's own blocks, and once
     // 100 samples off them.
-    constexpr int soundSamples = 480000, silenceSamples = 240000, period = soundSamples + silenceSamples;
-    constexpr int total = 7 * soundSamples + 6 * silenceSamples;
+    static constexpr int soundSamples = 480000, silenceSamples = 240000, period = soundSamples + silenceSamples;
+    static constexpr int total = 7 * soundSamples + 6 * silenceSamples;
 
     for (const auto shift : { 0, 100 })
     {
