@@ -979,8 +979,13 @@ void ReferencingPanel::changeRegion (reference::Region region)
     if (references.getSlot (activeIndex).status == Status::empty)
         return;
 
+    // (The region as the slot keeps it, before and after: asked for again as it is, or for
+    // more than the file holds, it is the same region, and the session saves what it did.)
+    const auto before = references.getSlot (activeIndex).region;
     references.setRegion (activeIndex, region);
-    processor.noteStateChange();
+
+    if (references.getSlot (activeIndex).region != before)
+        processor.noteStateChange();
 }
 
 void ReferencingPanel::findLoudest()
@@ -991,8 +996,13 @@ void ReferencingPanel::findLoudest()
     if (references.getActiveAudio() == nullptr)
         return;
 
+    // (Pressed again, it finds the same twenty seconds: nothing has changed then.)
+    const auto slot = references.getActive();
+    const auto before = references.getSlot (slot).region;
     references.findLoudest();
-    processor.noteStateChange();
+
+    if (references.getSlot (slot).region != before)
+        processor.noteStateChange();
 }
 
 void ReferencingPanel::clearSlot()

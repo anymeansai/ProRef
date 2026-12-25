@@ -169,7 +169,20 @@ engine::BandControls Processor::readBandControls() const noexcept
 
 void Processor::updateLatency()
 {
-    // (Read once: a host may be preparing for another rate on a thread of its own.)
+    // One thread at a time: a host may be preparing on a thread of its own while the message
+    // thread reports a latency mode that changed, and the host's wrapper keeps the latency in
+    // a plain number. Whoever finds the other at it does not wait (the other may be in the
+    // middle of telling the host, and a host may hold up a thread there for as long as it
+    // likes): the message thread comes back for it, and reads the rate and the mode as they
+    // stand then.
+    const juce::ScopedTryLock sl (latencyLock);
+
+    if (! sl.isLocked())
+    {
+        triggerAsyncUpdate();
+        return;
+    }
+
     const auto rate = preparedRate.load();
 
     if (rate <= 0.0)
@@ -286,9 +299,9 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     references.setSessionRate (sampleRate);     // reads the active reference again if the rate is new
 
-    // A host may prepare on a thread of its own. An update that the message thread was in the
-    // middle of may then have read the rate from before and report its latency after this has
-    // reported the new one: the message thread reports once more, for the rate that stands.
+    // A host may prepare on a thread of its own. Whatever latency has been set meanwhile from
+    // anywhere else, for the rate from before: the message thread reports once more, for the
+    // rate that stands.
     if (! onMessageThread())
         triggerAsyncUpdate();
 }
@@ -429,11 +442,20 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
 {
     // MATCH was pressed and its dynamics are still being solved: the EQ is the new reference's
     // already, and the dynamics held are the old one's or none. What is saved is what was
-    // pressed, so the solve is waited for, as a bounce waits for it: the second or so that is
-    // left of it. (A solve whose reference is still being read from its file is not waited
-    // for: nobody knows how long that takes. See getDataForState.)
+    // pressed, so the solve is waited for, but no longer than a host's message thread may be
+    // kept (saveWaitMs): a solve of a minute of my mix takes a second at 48 kHz, three at
+    // 192 kHz, and more on a busy machine. Past that the EQ is saved alone, and the host is
+    // told again when the dynamics are there (onDataChange), as after any press. A bounce
+    // waits for the whole solve in any case, and so does a save made during one. (A solve
+    // whose reference is still being read from its file is not waited for: nobody knows how
+    // long that takes. See getDataForState.)
     if (dynamics.getView().solving)
-        dynamics.update();
+    {
+        if (isNonRealtime())
+            dynamics.update();
+        else
+            dynamics.waitForAnswer (saveWaitMs);
+    }
 
     if (const auto xml = state.copyState().createXml())
     {

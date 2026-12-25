@@ -1954,6 +1954,42 @@ PROREF_TEST (windowTellsTheHostWhenTheReferencesChange)
     CHECK (settled());
     CHECK (notices.take() == 0);
 
+    // The same asked for again changes nothing, and nothing is told: LOUDEST pressed once more
+    // finds the same twenty seconds, Home with the whole file chosen already leaves it so, and
+    // a step to the left has nowhere to go. What the session saves is the same, byte for byte.
+    const auto savedNow = [&w]
+    {
+        juce::MemoryBlock state;
+        w.processor.getStateInformation (state);
+        return state;
+    };
+
+    const auto asFound = savedNow();
+    const auto found = w.region();
+    w.click (Panel::findLoudestId);
+    CHECK (w.region() == found);
+    CHECK_MSG (notices.take() == 0, "LOUDEST pressed again told the host that the session had changed");
+    CHECK (savedNow() == asFound);
+
+    CHECK (wave->keyPressed (juce::KeyPress (juce::KeyPress::homeKey)));
+    pump (30);
+    const auto atStart = w.region();
+    const auto asMoved = savedNow();
+    CHECK (! (atStart == found));
+    CHECK (notices.take() == 1);
+
+    for (const auto key : { juce::KeyPress::homeKey, juce::KeyPress::leftKey })
+    {
+        wave->keyPressed (juce::KeyPress (key));
+        pump (30);
+        CHECK (w.region() == atStart);
+        CHECK_MSG (notices.take() == 0, "a key that left the region where it was told the host that the session had changed");
+        CHECK (savedNow() == asMoved);
+    }
+
+    CHECK (settled());
+    CHECK (notices.take() == 0);
+
     // The host prepares for another rate, and the file is read again: nothing of the session
     // has changed.
     const auto before = w.processor.getReferences().getSlot (0).region;

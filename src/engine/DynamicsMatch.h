@@ -109,15 +109,18 @@ public:
 
     /** Called when the match itself has become another without anybody having called in for
         it: a solve has ended and its answer is kept, or it has ended without one and the
-        dynamics of another reference went with it. On whichever thread did the solving, with
-        none of the module's locks held. (What a caller does to the match with startMatch,
-        cannotMatch, clearMatch or setData, the caller knows of.)
+        dynamics of another reference went with it, or prepare() has stopped it and they went
+        then. On whichever thread did the solving or the preparing, with none of the module's
+        locks held. (What a caller does to the match with startMatch, cannotMatch, clearMatch
+        or setData, the caller knows of.)
     */
     std::function<void()> onDataChange;
 
     /** Before audio starts, and whenever the sample rate changes. The match is kept; a solve
         that was running is not (my mix as it was captured is gone with the old rate), and the
-        program is made again at the next update().
+        program is made again at the next update(). The press that solve was for is answered
+        here, as one for which too little of my mix had sounded: dynamics that were matched to
+        another reference or region go, since the EQ belongs to that press already.
     */
     void prepare (double sampleRate);
 
@@ -147,10 +150,21 @@ public:
     /** The match as a session is to save it. While a press of MATCH for another reference or
         region has still to be answered, the EQ is that reference's already and the dynamics
         held here are not: saved together, the two would come back as a pair that was never
-        pressed. Then this gives none. (Call update() first: a solve that can be finished is,
-        and what is left waiting is one whose reference is still being read from its file.)
+        pressed. Then this gives none. (Call waitForAnswer() first: a solve that ends in time
+        is waited for, and what is left is one that takes longer than a save may, or whose
+        reference is still being read from its file.)
     */
     DynamicsData getDataForState() const;
+
+    /** Waits until the press of MATCH has its answer, `milliseconds` at the longest. True if
+        no press is waiting for one when this returns. False if the time ran out with the solve
+        still under way, and false at once if the press waits for its reference to be read
+        from its file: nobody knows how long that takes. For a session being saved, which may
+        keep the host's message thread only so long: a solve takes a second at 48 kHz, three
+        at 192 kHz, and more on a machine that is busy. The module's own thread does the
+        solving meanwhile, and needs nothing from the thread that waits.
+    */
+    bool waitForAnswer (int milliseconds);
 
     /** Finishes whatever is pending, on the calling thread: a solve that MATCH started, and the
         program for the band engine. The module's own thread does both by itself; this is for
@@ -242,6 +256,7 @@ private:
     DynamicsData data;
     DynamicsView view;
     Job pending;
+    bool parked = false;                        // the pending job has been put back to wait for its reference's file
     juce::String askedHash;                     // what MATCH was last pressed for: while the view says
     reference::Region askedRegion;              //   `solving`, that press has still to be answered
     int dataSerial = 0;                         // goes up whenever the program has to be made again

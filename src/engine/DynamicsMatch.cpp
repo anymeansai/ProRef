@@ -309,10 +309,19 @@ void DynamicsMatch::shutdown()
 void DynamicsMatch::prepare (double newSampleRate)
 {
     Job dropped;
+    auto gone = false;
 
     {
         const juce::ScopedLock sl (dataLock);
+
+        // A press of MATCH that has still to be answered gets its answer here: my mix as it
+        // was captured is gone, so there are no dynamics to be had for it, as when too little
+        // of it had sounded. The EQ is that press's already: dynamics of another reference or
+        // region do not stay beside it, to be played and saved as a pair that nobody pressed.
+        const auto unanswered = view.solving;
         cancel (dropped);
+        gone = unanswered && forget (Note::needsMyMix, askedHash, askedRegion);
+
         sampleRate = newSampleRate;
         ++dataSerial;       // the band engine has given up its program: it is made again
     }
@@ -324,6 +333,9 @@ void DynamicsMatch::prepare (double newSampleRate)
         startThread (juce::Thread::Priority::low);
 
     notify();
+
+    if (gone && onDataChange != nullptr)
+        onDataChange();
 }
 
 //==============================================================================
@@ -332,6 +344,7 @@ void DynamicsMatch::cancel (Job& dropped)
     // Whoever is at work on a job sees that the number has moved on, and lets go of it.
     ++cancelSerial;
     dropped = std::exchange (pending, Job {});
+    parked = false;
 
     if (std::exchange (view.solving, false))
         ++view.revision;
@@ -465,6 +478,36 @@ DynamicsView DynamicsMatch::getView() const
 {
     const juce::ScopedLock sl (dataLock);
     return view;
+}
+
+bool DynamicsMatch::waitForAnswer (int milliseconds)
+{
+    // Before the first prepare() the module's thread does not run, and nobody would answer:
+    // the caller does what there is to do (at no sample rate that is not a solve).
+    if (! isThreadRunning())
+        update();
+
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + static_cast<double> (milliseconds);
+
+    for (;;)
+    {
+        {
+            const juce::ScopedLock sl (dataLock);
+
+            if (! view.solving)
+                return true;
+
+            // (Between two looks at its file the job is in the thread's hands for a moment:
+            // then this looks once more, and finds it put back.)
+            if (parked)
+                return false;
+        }
+
+        if (juce::Time::getMillisecondCounterHiRes() >= deadline)
+            return false;
+
+        juce::Thread::sleep (2);
+    }
 }
 
 //==============================================================================
@@ -687,6 +730,7 @@ bool DynamicsMatch::runJob()
             return false;
 
         job = std::exchange (pending, Job {});
+        parked = false;
         rate = sampleRate;
     }
 
@@ -739,6 +783,7 @@ bool DynamicsMatch::runJob()
                 if (! isCancelled (job) && ! pending.active)
                 {
                     pending = job;
+                    parked = true;      // whoever waits for the answer is told not to
                     waits = true;
                 }
             }
@@ -761,9 +806,12 @@ bool DynamicsMatch::runJob()
     auto fir = std::make_unique<dsp::SeriesWriter>();
     auto tree = std::make_unique<dsp::SeriesWriter>();
 
+    // If it cannot be read, it was let go by a host preparing again, and whoever did that is
+    // on the way to cancel the job. The press is answered here already, as prepare() answers
+    // it: no dynamics for want of my mix, and none of another reference left beside its EQ.
     if (rate <= 0.0 || ! readMine (job, rate, *fir, *tree))
     {
-        abandon (job);
+        fail (job, Note::needsMyMix);
         return true;
     }
 
@@ -851,8 +899,7 @@ void DynamicsMatch::abandon (const Job& job)
 {
     const juce::ScopedLock sl (dataLock);
 
-    // Whoever cancelled it has seen to the view. If nobody did (my mix could not be read: it
-    // was let go by a new sample rate, and the cancelling is on its way), it only stops.
+    // Whoever cancelled it has seen to the view. If nobody did, it only stops.
     if (! isCancelled (job) && std::exchange (view.solving, false))
         ++view.revision;
 }

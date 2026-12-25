@@ -147,12 +147,23 @@ public:
 
     /** Tells the host that what a session saves is no longer what it was, by something that is
         not a parameter: a match made or cleared, a reference loaded, cleared, chosen or given
-        another region. A host that asks whether to save before it closes a project goes by
-        this. For what the user does; never for a session being restored, which is the host's
-        own doing. From the message thread it is told at once, from any other thread through
-        the message thread.
+        another region. A VST3 host that asks whether to save before it closes a project goes
+        by this (the wrapper marks the plug-in as changed). An Audio Unit host is not told:
+        JUCE's AU wrapper passes on a change of latency, of parameters or of program, and
+        nothing for this one. For what the user does; never for a session being restored,
+        which is the host's own doing. From the message thread it is told at once, from any
+        other thread through the message thread.
     */
     void noteStateChange();
+
+    /** How long a session being saved waits for the dynamics of a press of MATCH that are
+        still being solved, in milliseconds. A host saves from its message thread, and its
+        window stands still for as long. The solve of a minute of my mix at 44.1 or 48 kHz
+        ends within this on the machines the plug-in is measured on; a longer one (a higher
+        rate, a busy machine) is saved as the EQ alone, and the host is told once more when
+        the dynamics are there.
+    */
+    static constexpr int saveWaitMs = 1500;
 
     /** How much of my mix has to have played before a match can be made, in seconds. */
     static constexpr double minimumCaptureSeconds = 3.0;
@@ -201,6 +212,10 @@ private:
     // set, and while the two are read to be saved, so that a session never keeps one press's
     // EQ with another's dynamics.
     juce::CriticalSection matchLock;
+
+    // The latency is told to the host by one thread at a time. Only ever tried, never waited
+    // for: it is held while the host is told.
+    juce::CriticalSection latencyLock;
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time
     int chunkSize = 512;

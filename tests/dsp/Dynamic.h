@@ -495,6 +495,50 @@ inline signals::Stereo bedWithHats (double seconds, std::uint32_t seed, double r
     return signal;
 }
 
+/** A drum loop by itself, with nothing between its hits: under 150 Hz a kick every 0.6 s that
+    dies away by 60 dB in 0.4 s, over 150 Hz a snare between the kicks that dies away in 0.25 s,
+    and above 7 kHz a hat every 0.15 s that is gone in 0.1 s. Each goes on dying away to
+    nothing, so the loop's windows of 50 ms lie anywhere from its hits down to silence, and
+    which of them count is what the gates decide. Its peak is at -6 dBFS.
+*/
+inline signals::Stereo drumLoop (double seconds, std::uint32_t seed, double rate = 48000.0)
+{
+    const auto count = static_cast<int> (std::lround (seconds * rate));
+    const auto kicks = WholeSpectrum (measure::programNoise (count, seed), rate).filtered ([] (double hz) { return hz < 150.0 ? 1.0 : 0.0; });
+    const auto snares = WholeSpectrum (measure::programNoise (count, seed + 1), rate).filtered ([] (double hz) { return hz < 150.0 ? 0.0 : 1.0; });
+    const auto hats = WholeSpectrum (signals::noise (count, seed + 2, 1.0), rate).filtered ([] (double hz) { return hz < 7000.0 ? 0.0 : 1.0; });
+
+    const auto bar = static_cast<int> (std::lround (0.6 * rate));
+    const auto half = bar / 2, quarter = bar / 4, eighth = bar / 8;
+
+    // How far a hit that began `since` samples ago has died away, 60 dB in `seconds`.
+    const auto diedAway = [rate] (int since, double secondsTo60)
+    {
+        return signals::dbToGain (-60.0 * static_cast<double> (since) / (secondsTo60 * rate));
+    };
+
+    signals::Stereo signal;
+    signal.left.assign (static_cast<size_t> (count), 0.0f);
+    signal.right.assign (static_cast<size_t> (count), 0.0f);
+    double peak = 0.0;
+
+    for (int n = 0; n < count; ++n)
+    {
+        const auto index = static_cast<size_t> (n);
+        const auto kick = 6.0 * diedAway (n % bar, 0.4);
+        const auto snare = n < half ? 0.0 : diedAway ((n - half) % bar, 0.25);
+        const auto hat = n < eighth ? 0.0 : 0.12 * diedAway ((n - eighth) % quarter, 0.1);
+        const auto left = kick * kicks.left[index] + snare * snares.left[index] + hat * hats.left[index];
+        const auto right = kick * kicks.right[index] + snare * snares.right[index] + hat * hats.right[index];
+        signal.left[index] = static_cast<float> (left);
+        signal.right[index] = static_cast<float> (right);
+        peak = std::max ({ peak, std::abs (left), std::abs (right) });
+    }
+
+    signals::scale (signal, signals::dbToGain (-6.0) / std::max (1.0e-9, peak));
+    return signal;
+}
+
 /** Music whose kick and bass lie across the 120 Hz crossover, which is where most music has
     them: the plan's signal (dynamicProgram: a low note, and noise from 150 Hz up, stepping
     within 24 dB) at half its level, its note given four overtones (82 to 310 Hz with the four

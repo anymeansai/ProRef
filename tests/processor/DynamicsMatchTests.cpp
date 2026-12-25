@@ -2317,8 +2317,23 @@ PROREF_TEST (aSessionSavedWhileTheDynamicsAreSolvedHoldsOnePressOfMatch)
 
         const auto stillSolving = p.getDynamics().getView().solving;
         const auto before = juce::Time::getMillisecondCounterHiRes();
-        const auto state = saved (p);
+        auto state = saved (p);
         const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+
+        // The save waits for the answer, but keeps the host's message thread no longer than
+        // Processor::saveWaitMs. The solve of these fifteen seconds takes a fraction of that.
+        // Should the machine be so busy that it does not end in time, the save has waited its
+        // whole time and holds the EQ with no dynamics (never those of the other reference);
+        // the pair is what is saved once the answer is there.
+        if (p.getDynamics().getView().solving)
+        {
+            CHECK_MSG (took >= static_cast<double> (Processor::saveWaitMs) - 1.0, "the save came back after " << took << " ms without the answer");
+            const auto early = restored (state);
+            CHECK (early->getTone().getMatch().valid && early->getTone().getMatch().referenceName == nameOf (active));
+            CHECK (! early->getDynamics().getData().valid);
+            CHECK (p.getDynamics().waitForAnswer (60000));
+            state = saved (p);
+        }
 
         // The plug-in that was saved has its answer by now, and that is what was saved.
         const auto view = p.getDynamics().getView();
@@ -2383,6 +2398,57 @@ PROREF_TEST (aSessionSavedWhileTheDynamicsAreSolvedHoldsOnePressOfMatch)
     CHECK (p.getReferences().waitUntilLoaded (30000));
     settle (p);
     CHECK (p.getDynamics().getData().valid && p.getDynamics().getData().referenceHash == hashOf (1));
+
+    // The host prepares the plug-in while a press is being solved (another buffer size, a
+    // bounce about to start). My mix as it was captured goes with that, and the solve with it.
+    // The press is answered then and there, as one for which too little of my mix had sounded:
+    // the EQ is the second reference's, and the dynamics of the first do not stay beside it,
+    // neither to play nor to be saved, and the host is told that they went. (Should the
+    // solver ever have its answer before the prepare comes, that go shows nothing, and there
+    // is another.)
+    HostNotices notices (p);
+    auto caught = false;
+
+    for (int attempt = 0; attempt < 10 && ! caught; ++attempt)
+    {
+        session.play (part (m.mine, 0, 15 * 48000));
+        p.getReferences().setActive (0);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        session.match();
+        CHECK (p.getDynamics().getData().referenceHash == hashOf (0));
+        CHECK (deliverMessages());
+        notices.take();
+
+        p.getReferences().setActive (1);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        p.prepareToPlay (rate, attempt % 2 == 0 ? 256 : 512);
+
+        const auto kept = p.getDynamics().getData();
+        caught = ! (kept.valid && kept.referenceHash == hashOf (1));
+
+        if (! caught)
+            continue;
+
+        const auto view = p.getDynamics().getView();
+        CHECK (! view.solving && ! view.matched && view.note == Note::needsMyMix);
+        CHECK_MSG (! kept.valid, "after the prepare the plug-in plays the dynamics of \"" << kept.referenceName << "\" under an EQ matched to \"" << nameOf (1) << "\"");
+
+        const auto opened = restored (saved (p));
+        const auto eq = opened->getTone().getMatch();
+        const auto beside = opened->getDynamics().getData();
+        CHECK (eq.valid && eq.referenceName == nameOf (1));
+        CHECK_MSG (! beside.valid, "the dynamics that were saved after the prepare are those of \"" << beside.referenceName
+                                     << "\", beside an EQ matched to \"" << eq.referenceName << "\"");
+
+        // The press was told, and so is what the prepare took away.
+        CHECK (deliverMessages());
+        CHECK (notices.take() == 2);
+        std::printf ("    prepared with the solve under way: the session holds the EQ of \"%s\" and no dynamics\n", eq.referenceName.toRawUTF8());
+    }
+
+    CHECK_MSG (caught, "ten times the solver had its answer before the host prepared");
+    CHECK (notices.fromOtherThreads.load() == 0);
 }
 
 PROREF_TEST (aPressWaitingForItsFileSavesNoDynamicsOfAnotherReference)
@@ -2471,6 +2537,234 @@ PROREF_TEST (aPressWaitingForItsFileSavesNoDynamicsOfAnotherReference)
     CHECK (module.getView().solving && ! module.getDataForState().valid && ! module.getData().valid);
     module.clearMatch();
     CHECK (! module.getView().solving);
+}
+
+PROREF_TEST (waitingForTheAnswerOfAPressHasAnEnd)
+{
+    // A session being saved waits for the dynamics of a press that are still being solved, so
+    // that what it saves is the press. It waits on the host's message thread, though, and a
+    // solve takes as long as the sample rate and the machine make it: so the wait has an end
+    // that the caller sets. The module by itself here, with a reference that this test hands
+    // out, and with the solver's thread stopped in the middle of a press for as long as the
+    // test likes: nothing depends on how fast the machine is.
+    const auto& held = matched().data;
+    CHECK (held.valid && held.referenceHash.isNotEmpty());
+
+    engine::BandEngine bands;
+    engine::CaptureBuffer capture;
+    juce::CriticalSection takeLock;
+    engine::ReferenceTake take;
+    juce::WaitableEvent goOn (true);
+    std::atomic<bool> stopped { false };
+    std::atomic<int> changes { 0 };
+
+    bands.prepare (rate, 512);
+    capture.prepare (rate);
+
+    const auto mine = part (material().mine, 0, 20 * 48000);
+    const auto play = [&capture, &mine]
+    {
+        for (int start = 0; start < mine.size(); start += 4800)
+            capture.write (mine.left.data() + start, mine.right.data() + start, 4800);
+    };
+
+    play();
+
+    DynamicsMatch module (bands, capture,
+                          [] { return engine::ToneState {}; },
+                          [&takeLock, &take, &goOn, &stopped]
+                          {
+                              // Whoever asks while the test says so is kept here: the press it
+                              // is at work on has no answer until it is let go.
+                              if (stopped.load())
+                                  goOn.wait (60000);
+
+                              const juce::ScopedLock sl (takeLock);
+                              return take;
+                          },
+                          [] (const engine::ReferenceTake&, const dsp::ReferenceDynamics&) {});
+    module.onDataChange = [&changes] { ++changes; };
+    module.prepare (rate);
+
+    const juce::String otherHash ("the hash of another file");
+    const reference::Region region {};
+    const auto measured = dsp::measureReference (dynamic::seriesOf (material().reference, dsp::SeriesWriter::Split::fir));
+    CHECK (measured.valid);
+
+    const auto thereIs = [&takeLock, &take, &otherHash, region] (bool loading, const dsp::ReferenceDynamics& dynamics)
+    {
+        const juce::ScopedLock sl (takeLock);
+        take = {};
+        take.slot = 1;
+        take.loading = loading;
+        take.name = "another";
+        take.hash = otherHash;
+        take.region = region;
+        take.dynamics = dynamics;
+    };
+
+    const auto letGo = [&goOn, &stopped]
+    {
+        stopped.store (false);
+        goOn.signal();
+    };
+
+    // 1. A press whose solve does not end: the wait comes back when its time is up, not before
+    // and not much after, and says that there is no answer. A session saved now holds no
+    // dynamics (those held are another reference's); what plays goes on playing.
+    module.setData (held);
+    module.update();
+    thereIs (false, measured);
+    goOn.reset();
+    stopped.store (true);
+    module.startMatch ("another", otherHash, region);
+
+    auto before = juce::Time::getMillisecondCounterHiRes();
+    CHECK (! module.waitForAnswer (40));
+    auto took = juce::Time::getMillisecondCounterHiRes() - before;
+    CHECK_MSG (took >= 39.0 && took < 20000.0, "a wait of 40 ms at the most came back after " << took << " ms");
+    CHECK (module.getView().solving && ! module.getDataForState().valid && sameData (module.getData(), held));
+    std::printf ("    a solve that does not end: the wait of 40 ms came back after %.1f ms\n", took);
+
+    // 2. The host prepares meanwhile, and my mix as it was captured goes first. The solver,
+    // let go, finds nothing to read: the press is answered without dynamics for want of my
+    // mix, those of the other reference go, and whoever listens is told.
+    changes.store (0);
+    capture.prepare (rate);
+    letGo();
+    CHECK (module.waitForAnswer (60000));
+
+    auto view = module.getView();
+    CHECK (! view.solving && ! view.matched && view.note == Note::needsMyMix);
+    CHECK_MSG (! module.getData().valid, "with my mix gone the module still plays the dynamics of \"" << module.getData().referenceName << "\"");
+    CHECK (changes.load() == 1);
+
+    // 3. A press whose reference is still being read from its file: nobody knows how long that
+    // takes, and the wait does not last its ten seconds. It comes back as soon as the solver's
+    // thread has seen how things stand.
+    play();
+    module.setData (held);
+    module.update();
+    thereIs (true, {});
+    module.startMatch ("another", otherHash, region);
+
+    before = juce::Time::getMillisecondCounterHiRes();
+    CHECK (! module.waitForAnswer (10000));
+    took = juce::Time::getMillisecondCounterHiRes() - before;
+    CHECK_MSG (took < 5000.0, "the wait for a press whose file is still being read came back after " << took << " ms");
+    CHECK (module.getView().solving && ! module.getDataForState().valid && sameData (module.getData(), held));
+    std::printf ("    a press whose file is still being read: the wait of ten seconds came back after %.1f ms\n", took);
+
+    // 4. The file is in. As soon as the solver's thread has seen that (asked until it has,
+    // never for a set time), the wait lasts until the solve ends, and says so.
+    changes.store (0);
+    thereIs (false, measured);
+    auto answered = false;
+
+    for (const auto deadline = juce::Time::getMillisecondCounter() + 60000u; ! answered && juce::Time::getMillisecondCounter() < deadline;)
+        answered = module.waitForAnswer (60000);
+
+    CHECK (answered);
+
+    view = module.getView();
+    const auto data = module.getData();
+    CHECK (! view.solving && view.matched && view.note == Note::none);
+    CHECK (data.valid && data.referenceHash == otherHash && sameData (module.getDataForState(), data));
+    CHECK (changes.load() == 1);
+
+    // And with no press to answer there is nothing to wait for.
+    before = juce::Time::getMillisecondCounterHiRes();
+    CHECK (module.waitForAnswer (60000));
+    CHECK (juce::Time::getMillisecondCounterHiRes() - before < 30000.0);
+
+    letGo();
+}
+
+PROREF_TEST (aSaveNeverKeepsTheHostForAWholeLongSolve)
+{
+    // The same from the host's side, where the solve is longest: a minute of my mix at
+    // 192 kHz, which the solver's thread is at for about three seconds. MATCH, and the host
+    // saves at once (an undo step, an autosave, or because the plug-in has just told it that
+    // the session changed). The save keeps the host's message thread for Processor::saveWaitMs
+    // at the most. If the dynamics are there by then, the session holds the press whole. If
+    // not, it holds the press's EQ and no dynamics, the host is told again when they arrive,
+    // and a save then holds the two. (A fast machine may solve within the time: then the
+    // first is what this shows. The time itself is taken up to three times and the best
+    // counts, so that a moment in which this thread did not run is not taken for a long wait.)
+    constexpr double fast = 192000.0;
+    const auto& m = material();
+
+    Session session (m.reference);
+    auto& p = session.processor;
+    p.setPlayConfigDetails (2, 2, fast, 512);
+    p.prepareToPlay (fast, 512);
+    CHECK (p.getReferences().waitUntilLoaded (60000));
+
+    const auto mine = dynamic::steppedNoise (20.0, 7, fast);
+
+    for (int turn = 0; turn < 3; ++turn)
+        session.play (mine);
+
+    CHECK_GREATER (p.getAnalysis().getRawCapture().getSeconds(), 59.0);
+
+    HostNotices notices (p);
+    const auto name = p.getReferences().getSlot (0).name;
+    const auto limit = static_cast<double> (Processor::saveWaitMs) + 500.0;
+    auto best = std::numeric_limits<double>::max();
+
+    for (int attempt = 0; attempt < 3 && best > limit; ++attempt)
+    {
+        // (A region of the reference that has not been measured yet: the press has that to
+        // do as well, as the first press on a reference just loaded has.)
+        p.clearMatch();
+        p.getReferences().setRegion (0, { 0.0, 39.0 - attempt });
+        CHECK (deliverMessages());
+        notices.take();
+
+        const auto pressed = juce::Time::getMillisecondCounterHiRes();
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (notices.take() == 1);
+
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        const auto state = saved (p);
+        const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+        best = std::min (best, took);
+
+        // What was saved: the press's EQ in any case, and its dynamics, or none if the save
+        // had waited its whole time for them.
+        auto whole = false;
+
+        {
+            const auto xml = xmlOf (state);
+            CHECK (xml != nullptr);
+
+            if (xml != nullptr)
+            {
+                const auto* match = xml->getChildByName ("Match");
+                const auto* dynamics = dynamicsIn (*xml);
+                whole = dynamics != nullptr;
+                CHECK (match != nullptr && match->getStringAttribute ("name") == name);
+                CHECK (dynamics == nullptr || dynamics->getStringAttribute ("reference") == name);
+                CHECK_MSG (whole || took >= static_cast<double> (Processor::saveWaitMs) - 1.0, "the save came back after " << took << " ms without the dynamics");
+            }
+        }
+
+        // The answer, when it comes, is told to the host as after any press, and is saved then.
+        CHECK (p.getDynamics().waitForAnswer (120000));
+        const auto solved = juce::Time::getMillisecondCounterHiRes() - pressed;
+        CHECK (p.getDynamics().getData().valid);
+        CHECK (deliverMessages());
+        CHECK (notices.take() == 1);
+
+        const auto xml = xmlOf (saved (p));
+        CHECK (xml != nullptr && dynamicsIn (*xml) != nullptr);
+
+        std::printf ("    192 kHz, a minute of my mix: the solve took %.0f ms; the save right after the press took %.0f ms and holds the EQ and %s\n",
+                     solved, took, whole ? "the dynamics" : "no dynamics, which the host was told of when they came");
+    }
+
+    CHECK_MSG (best <= limit, "the save kept the host for " << best << " ms (limit " << limit << ")");
+    CHECK (notices.fromOtherThreads.load() == 0);
 }
 
 PROREF_TEST (hostIsToldWhenTheMatchChanges)
@@ -2638,6 +2932,77 @@ PROREF_TEST (latencyIsRightWhenTheHostPreparesOnAThreadOfItsOwn)
     p.setLatencySamples (late);
     CHECK (deliverMessages());
     CHECK_MSG (p.getLatencySamples() == 12286, "at 96 kHz the host is left with a latency of " << p.getLatencySamples());
+}
+
+PROREF_TEST (latencyIsToldByOneThreadAtATime)
+{
+    // The host's wrapper keeps the latency in a plain number, and tells the host from whichever
+    // thread sets it. With a host that prepares on a thread of its own, that thread and the
+    // message thread (a latency mode that changed) must not be at it together. Here the host's
+    // thread is kept in the middle of telling for as long as the test likes, and the message
+    // thread comes to report meanwhile: it does not join in and does not wait, and reports
+    // when its turn comes, for the rate and the mode that stand then.
+    struct Told final : juce::AudioProcessorListener
+    {
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& details) override
+        {
+            if (! details.latencyChanged)
+                return;
+
+            if (inside.fetch_add (1) > 0)
+                ++together;
+
+            if (! juce::MessageManager::getInstance()->isThisTheMessageThread())
+            {
+                reached.signal();
+                goOn.wait (60000);
+            }
+
+            --inside;
+        }
+
+        std::atomic<int> inside { 0 }, together { 0 };
+        juce::WaitableEvent reached { true }, goOn { true };
+    };
+
+    Processor p;
+    p.setPlayConfigDetails (2, 2, 48000.0, 512);
+    p.prepareToPlay (48000.0, 512);
+    CHECK (p.getLatencySamples() == late);
+
+    Told told;
+    p.addListener (&told);
+
+    std::thread host ([&p]
+    {
+        p.setPlayConfigDetails (2, 2, 96000.0, 512);
+        p.prepareToPlay (96000.0, 512);
+    });
+
+    CHECK (told.reached.wait (60000));
+    CHECK (p.getLatencySamples() == 12286);
+
+    // The latency mode changes now, and the message thread comes to report it.
+    setParameter (p, params::id::latencyMode, 1.0f);
+    const auto before = juce::Time::getMillisecondCounterHiRes();
+    p.updateLatency();
+    const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+    CHECK_MSG (told.together.load() == 0, "two threads were telling the host its latency at once");
+    CHECK_MSG (took < 30000.0, "the message thread waited " << took << " ms for the host's thread");
+    CHECK (p.getLatencySamples() == 12286);
+
+    told.goOn.signal();
+    host.join();
+
+    // Its turn: Low latency at 96 kHz.
+    const auto wanted = engine::ToneMatch::latencyFor (96000.0, true) + engine::BandEngine::latencyFor (96000.0, true);
+    CHECK (wanted != 12286);
+    CHECK (deliverMessages());
+    CHECK_MSG (p.getLatencySamples() == wanted, "in Low latency at 96 kHz the host is left with a latency of " << p.getLatencySamples() << ", not " << wanted);
+    CHECK (told.together.load() == 0);
+    p.removeListener (&told);
 }
 
 PROREF_TEST (dynamicsFollowAToneChangeWithoutANewMatch)

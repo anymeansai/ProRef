@@ -24,7 +24,7 @@ Three things to know about the dynamics match:
 - Press MATCH again after changing the level that goes into the plug-in. Each band's curve is tied to the level your mix had when MATCH was pressed: 3 dB more into the plug-in is about 0.4 dB less out of a band that is compressed 2:1 (and 3 dB less is about 0.5 dB more), with the knob at 40 %.
 - A click or a glitch in the last minute of your mix changes the dynamics match: press MATCH again after a clean minute. (Anything over +40 dBFS, or that is not a number at all, is left out by the plug-in itself.)
 
-It saves all of that with the session, both halves of the match included, checks a licence key against the AnyMeans store, and checks for updates. The other modules of the processing chain are not in the build yet: each arrives in its own milestone, finished, or not at all.
+It saves all of that with the session, both halves of the match included. Two things to know about saving: an Audio Unit host (Logic, GarageBand, MainStage) cannot be told that a match or a reference has changed the project, so save it yourself before you close it there (a VST3 host is told); and a save made while the read-out still says MATCHING waits a second and a half for the dynamics, then holds the EQ alone, so at high sample rates save once MATCHING has gone. It checks a licence key against the AnyMeans store, and checks for updates. The other modules of the processing chain are not in the build yet: each arrives in its own milestone, finished, or not at all.
 
 The build plan, with the architecture, the DSP choices, the test plan and the milestones, is in [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md).
 
