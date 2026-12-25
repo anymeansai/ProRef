@@ -183,6 +183,7 @@ private:
     void render (juce::AudioBuffer<float>&, bool forceBypass) noexcept;
     engine::ToneSettings readToneSettings() const noexcept;
     engine::BandControls readBandControls() const noexcept;
+    void checkLatencyMode();
     void handleAsyncUpdate() override;
 
     const std::shared_ptr<licensing::Activation> activation;   // before the state: there for as long as anything else
@@ -224,6 +225,14 @@ private:
     // latencyOwed, and whoever holds it looks there when it lets go.
     juce::CriticalSection latencyLock;
     std::atomic<bool> latencyOwed { false };
+
+    // The latency mode the host was last told a latency for (0: Mastering, 1: Low latency;
+    // -1: it has been told none yet). The EQ's thread goes by it at every look. toldLock is
+    // held for a few instructions and never while the host is told: under it "nothing is
+    // owed any more, and this is the mode now told" is one step, and so is the look that
+    // finds another mode told than the one that stands, and leaves word.
+    juce::CriticalSection toldLock;
+    int modeTold = -1;
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time
     int chunkSize = 512;

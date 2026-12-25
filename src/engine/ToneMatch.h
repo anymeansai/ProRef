@@ -87,8 +87,8 @@ public:
     explicit ToneMatch (std::function<ToneSettings()> readSettings);
     ~ToneMatch() override;
 
-    /** Stops the module's thread: nothing is made any more, and onLatencyModeChange is not
-        called again. For its owner's destructor.
+    /** Stops the module's thread: nothing is made any more, and neither onLatencyModeChange
+        nor onLook is called by it again. For its owner's destructor.
     */
     void shutdown();
 
@@ -96,6 +96,13 @@ public:
         the one before: the module is as late as the new mode says from then on.
     */
     std::function<void()> onLatencyModeChange;
+
+    /** Called at the end of every update(), on whichever thread that is, when the FIR is the
+        one for the settings as they are. The module's own thread comes by here every 15 ms
+        or so: for what its owner has to look at that often, and that a change of the settings
+        does not bring up by itself. It must not call back into the module.
+    */
+    std::function<void()> onLook;
 
     /** Before audio starts, and whenever the sample rate changes. Never while audio runs. The
         FIR for the settings as they are is ready when this returns.

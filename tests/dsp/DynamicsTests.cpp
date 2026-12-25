@@ -1721,7 +1721,8 @@ PROREF_TEST (musicWithGapsIsGivenTheSameMatchAtEveryLevel)
     // between its notes too: a drum loop, a stem of hats alone, hits with digital silence
     // between them. Their windows lie anywhere from the hits down to nothing, so which of them
     // make the level of the whole signal, which the first gate stands 50 dB under, has to go
-    // by the signal and not by full scale: those no more than 60 dB under its loudest window.
+    // by the signal and not by full scale: those no more than 60 dB under its loud level, the
+    // level that one window in a hundred is over.
     // (While it was the windows above -70 dBFS, a loop's dying tails fell under that one after
     // the other as the loop was turned down, the gate rose against the music, and the curves
     // of the same loop 24 dB lower came out 0.3 dB apart, and those of the hats 1.4 dB.)

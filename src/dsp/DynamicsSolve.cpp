@@ -44,7 +44,11 @@ namespace
     // of a whole song, said which of its quiet passages were part of its level: 10 dB over a
     // song with a passage 45 dB under the rest, it moved the low end of a band's curve by
     // 8.75 dB more than a click had done before. One window in a hundred is half a second of
-    // a minute: more than a click or two, and less than the loud part of any music. For a mix
+    // a minute: more than a click or two there (five clicks of 50 ms, or one burst of half a
+    // second, move that level by 2 dB at the most), and less than the loud part of any music.
+    // Of the shortest capture there is a match from, 10 to 12 s, it is four windows, and a
+    // click of 50 ms reaches five: there one click can still move the level (by up to 4.4 dB
+    // when it is 20 dB over the music's loudest window), and a second one sets it. For a mix
     // at -20 dBFS that never stops the gate is where it always was.
     constexpr double silenceGate = 1.0e-7;
     constexpr double underTheLoudest = 1.0e-6;
@@ -220,11 +224,12 @@ namespace
                 powers.push_back (power);
         }
 
-        // The level that one window in a hundred is over: a click or two are among the
-        // hundredth, the music's loud part is not. With fewer than a hundred windows it is the
-        // loudest one. So it is when the hundredth lies at nothing (a file that is digital
-        // silence but for a hundredth of it): the floor would be nothing too, and windows of
-        // exact zeros would count as the signal's level.
+        // The level that one window in a hundred is over: in a minute a click or two are
+        // among the hundredth, the music's loud part is not (in ten seconds the hundredth is
+        // four windows, and one click can reach past it). With fewer than a hundred windows
+        // it is the loudest one. So it is when the hundredth lies at nothing (a file that is
+        // digital silence but for a hundredth of it): the floor would be nothing too, and
+        // windows of exact zeros would count as the signal's level.
         auto high = loudest;
 
         if (! powers.empty())

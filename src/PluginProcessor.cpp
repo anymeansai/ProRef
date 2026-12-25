@@ -127,6 +127,10 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
     // The host is told of a new latency from the message thread, whichever thread saw the change.
     tone.onLatencyModeChange = [this] { triggerAsyncUpdate(); };
 
+    // And of one that nobody saw change: the EQ's thread asks at every look whether the host
+    // has been told a latency for the mode that stands.
+    tone.onLook = [this] { checkLatencyMode(); };
+
     // And of dynamics that arrive a second after MATCH was pressed (or go, when the solve ends
     // without any): the session saves another thing from then on. Always by way of the message
     // thread's queue, never from inside the call that finished the solve: that may be the
@@ -187,20 +191,60 @@ void Processor::updateLatency()
             return;
 
         // What is read from here on is newer than everything that has been asked for so far.
-        latencyOwed.store (false);
-        const auto rate = preparedRate.load();
+        // In one step for the EQ's thread, which looks at both: nothing is owed any more, and
+        // this is the mode the host is told a latency for.
+        auto rate = 0.0;
+        auto lowLatency = false;
 
-        if (rate > 0.0)
         {
-            // The EQ and the band split after it, each as late as the latency mode makes it.
-            const auto lowLatency = readToneSettings().lowLatency;
-            setLatencySamples (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency));
+            const juce::ScopedLock told (toldLock);
+            latencyOwed.store (false);
+            rate = preparedRate.load();
+            lowLatency = readToneSettings().lowLatency;
+
+            if (rate > 0.0)
+                modeTold = lowLatency ? 1 : 0;
         }
+
+        // The EQ and the band split after it, each as late as the latency mode makes it.
+        if (rate > 0.0)
+            setLatencySamples (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency));
     }
 
     // Somebody came by meanwhile and went away again: the message thread reports once more,
     // with the lock free, for the rate and the mode as they stand then.
     if (latencyOwed.load())
+        triggerAsyncUpdate();
+}
+
+void Processor::checkLatencyMode()
+{
+    // The EQ's thread, at every look (and whoever does its look for it). It asks for the
+    // latency to be reported when the mode is not the one it last made its filter for, and
+    // that misses two things. A mode that goes to the other value and back between two looks
+    // (automation, a control surface), with the message thread coming by in between for
+    // something else: the host is told the latency of that moment, the EQ's thread finds the
+    // mode it has its filter for, and the host kept the other mode's latency for good (told
+    // 0 samples at 96 kHz with the plug-in 12286 late). And a mode that changes in a prepare
+    // between the host being told and the EQ being prepared, which the EQ takes in without
+    // its thread seeing a change. So the look asks this as well: has the host been told a
+    // latency for the mode that stands? If not, and nothing is owed already, it leaves word
+    // as anyone who comes by does, and sends for the message thread. Once: with word left
+    // the looks that follow send nothing, however long a host keeps a thread in the middle
+    // of being told, and whoever is at it sends for the message thread when it lets go.
+    auto ask = false;
+
+    {
+        const juce::ScopedLock told (toldLock);
+
+        if (preparedRate.load() > 0.0 && ! latencyOwed.load() && modeTold != (readToneSettings().lowLatency ? 1 : 0))
+        {
+            latencyOwed.store (true);
+            ask = true;
+        }
+    }
+
+    if (ask)
         triggerAsyncUpdate();
 }
 
@@ -310,10 +354,16 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     references.setSessionRate (sampleRate);     // reads the active reference again if the rate is new
 
-    // A host may prepare on a thread of its own. Whatever latency has been set meanwhile from
-    // anywhere else, for the rate from before: the message thread reports once more, for the
-    // rate that stands.
-    if (! onMessageThread())
+    // The latency was reported at the top, and the EQ has been prepared since, for the latency
+    // mode as it was by then: a mode that changed in between is no change that its thread
+    // will see. On the message thread it is reported once more here, and is right when this
+    // returns (an offline bounce may follow at once, before the message loop has a turn).
+    // A host may also prepare on a thread of its own. Whatever latency has been set meanwhile
+    // from anywhere else, for the rate from before: the message thread reports once more,
+    // for the rate and the mode that stand.
+    if (onMessageThread())
+        updateLatency();
+    else
         triggerAsyncUpdate();
 }
 

@@ -147,10 +147,11 @@ void ToneMatch::update()
     handoff.collect();
     const auto settings = readSettings();
 
-    if (! dirty.exchange (false) && anythingDesigned && settings == designed)
-        return;
+    if (dirty.exchange (false) || ! anythingDesigned || settings != designed)
+        design (settings, false);
 
-    design (settings, false);
+    if (onLook != nullptr)
+        onLook();
 }
 
 void ToneMatch::run()

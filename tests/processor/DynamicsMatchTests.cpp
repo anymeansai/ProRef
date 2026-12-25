@@ -3197,6 +3197,10 @@ PROREF_TEST (latencyIsRightWhenTheModeChangesInTheMiddleOfAPrepare)
                    "the host was told " << p.getLatencySamples() << " samples, and the plug-in is not as late as that");
     }
 
+    // Nothing is left to be told. (The EQ's thread may have looked before the prepare had
+    // reported again, and sent for the message thread: its look is done here once more, so
+    // that one of its own is not still on its way when the message loop has had its turn.)
+    p.getTone().update();
     CHECK (deliverMessages());
     CHECK (p.getLatencySamples() == wanted);
     CHECK (! p.hasMessagePending());
@@ -3217,6 +3221,7 @@ PROREF_TEST (latencyIsRightWhenTheModeChangesInTheMiddleOfAPrepare)
     CHECK (wanted != late);
     CHECK_MSG (p.getLatencySamples() == wanted, "a later prepare, at 48 kHz, leaves the host with a latency of " << p.getLatencySamples()
                                                     << " in Low latency, not " << wanted);
+    p.getTone().update();
     CHECK (deliverMessages());
     CHECK (p.getLatencySamples() == wanted);
     CHECK (! p.hasMessagePending());
