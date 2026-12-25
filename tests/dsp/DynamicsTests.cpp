@@ -1693,12 +1693,13 @@ PROREF_TEST (silenceIsLeftOutOfTheLevels)
         CHECK (isAtUnity (match.solution.bands[b].program));
     }
 
-    // The second gate. 20 s of sound and then 10 s of the same 56 dB lower. The sound is turned
-    // up first (36 dB: its bands then stand near +10 dBFS), so that all of the low part is still
-    // over -70 dBFS and it is not the first gate that leaves it out. It is more than 40 dB under
-    // the band's mean, though: those 10 s do not count. And the band's own level is the mean of
-    // what does count, worked out once more after the gate, or every level would stand too high
-    // by the weight of what was left out (10 s in 30: 1.8 dB).
+    // A part that is far under the rest. 20 s of sound and then 10 s of the same 56 dB lower.
+    // The sound is turned up first (36 dB: its bands then stand near +10 dBFS), so that all of
+    // the low part is still over -70 dBFS: none of it is silence. It is more than 50 dB under
+    // the four bands together, though, or more than 40 dB under the band's own mean: those 10 s
+    // do not count, by the one gate or the other. And the band's own level is the mean of what
+    // does count, or every level would stand too high by the weight of what was left out (10 s
+    // in 30: 1.8 dB).
     auto loud = dynamic::steppedNoise (20.0, 4);
     signals::scale (loud, signals::dbToGain (36.0));
     auto low = part (loud, 0, loud.size() / 2);
@@ -1714,7 +1715,7 @@ PROREF_TEST (silenceIsLeftOutOfTheLevels)
 
     for (size_t b = 0; b < numBands; ++b)
     {
-        // Every window of the low part passes the first gate: its quietest is over -70 dBFS.
+        // No window of the low part is silence: its quietest is over -70 dBFS.
         const auto lowLevels = dynamic::levelsOf (lowBands[b], rate);
         CHECK_GREATER (10.0 * std::log10 (lowLevels.mean) + lowLevels.sorted.front(), -68.0);
         CHECK_NEAR (lowLevels.seconds, 10.0, 0.1);
@@ -1725,6 +1726,61 @@ PROREF_TEST (silenceIsLeftOutOfTheLevels)
                    "band " << b + 1 << " with the low part after it is " << toTheLoudAlone.solution.bands[b].distanceBefore << " dB from the same without (limit 0.25)");
         CHECK_NEAR (toTheLoudAlone.solution.bands[b].program.anchorDb[0],
                     10.0 * std::log10 (cellPower (loudCells, static_cast<int> (b)) / static_cast<double> (loudCells.up[b].size())), 0.1);
+    }
+
+    // The second gate on its own. The first lies 50 dB under the four bands together, so the
+    // second (40 dB under the band's own mean) is the one at work only in a band that carries
+    // most of the signal. Each band has its turn at that: steady noise that lies in that band
+    // alone, 20 s of it and then 10 s of the same 47 dB lower. The low part is over the first
+    // gate and under the second, and those 10 s do not count. The band's own level is the mean
+    // of what does count, worked out once more after the gate: without that it would stand
+    // 1.8 dB too low. (With the second gate taken out of the solver, every other test passed.)
+    const auto steadyBands = dynamic::maskBands (signals::noise (static_cast<int> (20.0 * rate), 5), rate);
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        auto steady = steadyBands[b];
+        signals::scale (steady, std::sqrt (0.125 / meanSquare (steady)));       // both channels at -12 dBFS
+        auto lower = part (steady, 0, steady.size() / 2);
+        signals::scale (lower, signals::dbToGain (-47.0));
+        auto withLower = steady;
+        withLower.append (lower);
+
+        const auto steadyCells = seriesOf (steady, SeriesWriter::Split::fir);
+        const Match toTheSteadyAlone (withLower, steady);
+        const auto& cells = toTheSteadyAlone.mineFir;
+        const auto leftOut = measureReference (cells);
+
+        // Where the low part lies, from the cells themselves: its own power in this band (from
+        // half a second into it), the four bands together over all 30 s, and this band over all
+        // 30 s. It is over the first gate by 2 dB at least and under the second by 4 dB at least.
+        const auto count = cells.up[b].size();
+        const auto lowFrom = static_cast<size_t> (20.5 * cells.cellRate);
+        double lowPower = 0.0, wholePower = 0.0;
+
+        for (size_t k = lowFrom; k < count; ++k)
+            lowPower += static_cast<double> (cells.up[b][k]) + static_cast<double> (cells.down[b][k]);
+
+        for (int other = 0; other < numBands; ++other)
+            wholePower += cellPower (cells, other);
+
+        const auto lowDb = 10.0 * std::log10 (lowPower / static_cast<double> (count - lowFrom));
+        const auto wholeDb = 10.0 * std::log10 (wholePower / static_cast<double> (count));
+        const auto bandDb = 10.0 * std::log10 (cellPower (cells, static_cast<int> (b)) / static_cast<double> (count));
+        CHECK_MSG (lowDb >= wholeDb - 50.0 + 2.0, "band " << b + 1 << ": the low part is " << wholeDb - lowDb << " dB under the four bands together (48 at the most: over the first gate)");
+        CHECK_MSG (lowDb <= bandDb - 40.0 - 4.0, "band " << b + 1 << ": the low part is " << bandDb - lowDb << " dB under the band's mean (44 at the least: under the second gate)");
+
+        CHECK_MSG (! leftOut.bands[b].thin && std::abs (leftOut.bands[b].seconds - 20.0f) <= 0.2f,
+                   "band " << b + 1 << " counts " << leftOut.bands[b].seconds << " s of 20 s of noise and 10 s that are 47 dB lower");
+        CHECK_MSG (! toTheSteadyAlone.solution.bands[b].thin && toTheSteadyAlone.solution.bands[b].distanceBefore <= 0.25f,
+                   "band " << b + 1 << " with the lower part after it is " << toTheSteadyAlone.solution.bands[b].distanceBefore << " dB from the same without (limit 0.25)");
+        CHECK_NEAR (toTheSteadyAlone.solution.bands[b].program.anchorDb[0],
+                    10.0 * std::log10 (cellPower (steadyCells, static_cast<int> (b)) / static_cast<double> (steadyCells.up[b].size())), 0.1);
+
+        std::printf ("    band %d alone, its last 10 s 47 dB lower: the low part is %.1f dB under the four bands together and %.1f dB under the band's mean; %.2f s count; the band's level is %.2f dBFS (%.2f without the low part)\n",
+                     static_cast<int> (b) + 1, wholeDb - lowDb, bandDb - lowDb, static_cast<double> (leftOut.bands[b].seconds),
+                     static_cast<double> (toTheSteadyAlone.solution.bands[b].program.anchorDb[0]),
+                     10.0 * std::log10 (cellPower (steadyCells, static_cast<int> (b)) / static_cast<double> (steadyCells.up[b].size())));
     }
 
     // Nothing but the hiss: nothing counts, in any band.

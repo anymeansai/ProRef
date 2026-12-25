@@ -608,6 +608,56 @@ PROREF_TEST (bandsWithInstrumentsAcrossACrossoverStayWithinADecibel)
     }
 }
 
+PROREF_TEST (aLevelChangeAfterMatchMovesEachBandAsTheReadmeSays)
+{
+    // Each band's curve is tied to the level my mix had when MATCH was pressed, and the README
+    // tells the customer what a change of level ahead of the plug-in then does, with the knob
+    // where it opens: my mix matched to itself through a 2:1 compressor, 3 dB more into the
+    // plug-in is about 0.4 dB less out of every band, and 3 dB less is about 0.5 dB more. (The
+    // README said 0.6 dB less once. That is the curve's slope alone, 40 % of half of 3 dB, and
+    // holds for a band's middle levels only: the curve ends at the loudest levels my mix had
+    // and runs level from there, so the loud moments, which carry most of a band's power, are
+    // turned down by less than that once they are louder still.)
+    struct Change { double inDb, leastDb, mostDb; };
+    const auto& mine = material().mine;
+
+    Session session (dynamic::knownCompressor (mine, 2.0));
+    auto& p = session.processor;
+    setParameter (p, params::id::dynamicsAmount, 40.0f);
+    session.play (mine);
+    session.match();
+
+    const auto data = p.getDynamics().getData();
+    CHECK (p.getDynamics().getView().matched && data.valid);
+
+    for (size_t b = 0; b < data.bands.size(); ++b)
+        CHECK_MSG (! data.bands[b].thin && data.bands[b].distanceBefore > 1.0, "band " << b + 1 << " was given nothing to do");
+
+    for (const auto change : { Change { 0.0, -0.05, 0.05 }, Change { 3.0, -0.5, -0.25 }, Change { -3.0, 0.4, 0.65 } })
+    {
+        auto input = mine;
+        signals::scale (input, signals::dbToGain (change.inDb));
+        const auto before = Heard::powersOf (input);
+
+        p.prepareToPlay (rate, 512);
+        heard (p, part (input, input.size() - 5 * 48000, 5 * 48000));
+
+        const auto after = Heard::powersOf (heardInStep (p, input));
+        std::array<double, numBands> louderDb {};
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            louderDb[b] = 10.0 * std::log10 (after[b] / before[b]);
+            CHECK_MSG (louderDb[b] >= change.leastDb && louderDb[b] <= change.mostDb, change.inDb << " dB more into the plug-in, band " << b + 1 << " comes out "
+                                                                                          << louderDb[b] << " dB louder than it went in (" << change.leastDb << " to "
+                                                                                          << change.mostDb << " allowed)");
+        }
+
+        std::printf ("    %+.0f dB into the plug-in after MATCH, knob at 40 %%: the bands come out %+.3f %+.3f %+.3f %+.3f dB against what went in (%+.2f to %+.2f allowed)\n",
+                     change.inDb, louderDb[0], louderDb[1], louderDb[2], louderDb[3], change.leastDb, change.mostDb);
+    }
+}
+
 PROREF_TEST (lowLatencyDynamicsDoTheSameJob)
 {
     // The same in Low latency, where the bands are the tree's: MATCH pressed in that mode, and

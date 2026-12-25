@@ -604,6 +604,55 @@ PROREF_TEST (bandEnginePowerKeyDoesNotHollowTheBassInLowLatency)
     }
 }
 
+PROREF_TEST (bandEngineFadeDipsWhereTheReadmeSays)
+{
+    // The cross that the power key avoids is still made on four rare actions in Low latency (a
+    // match arriving, CLEAR MATCH, the host's bypass, a change of latency mode), and the README
+    // tells the customer where it can be heard: near 105 Hz, 790 Hz and 5.8 kHz, the three
+    // places where the bands' sum is half a turn out of step with my signal. The third is not
+    // at the 5 kHz crossover nor under it (the README said 4.5 kHz once): the sum gets there
+    // only above the crossing. Held here with the host's bypass, a sine at a time: at each
+    // frequency the README names the deepest 5 ms of the fade is a hole, a third of an octave
+    // to either side of it there is far less of one, and at 4.5 kHz there is hardly any.
+    static constexpr int window = 240;             // 5 ms
+    static constexpr double third = 1.2599;        // a third of an octave
+
+    /** How far the quietest 5 ms of the bypass fade is under the steady level at `hz`, in dB. */
+    const auto dipAt = [] (double hz)
+    {
+        const auto input = signals::sine (rate, hz, -12.0, 2.0);
+        const auto steadyDb = -12.0 - 3.0103;
+
+        Player player;
+        player.lowLatency = true;
+        player.give (plainGains ({ 0.0f, 0.0f, 0.0f, 0.0f }));
+        player.play (input, 48000);
+        player.bypass = true;
+        player.play (input, 9600);
+
+        double deepest = 0.0;
+
+        for (int start = 48000; start + window <= 48000 + fade + window; start += 24)
+            deepest = std::max (deepest, steadyDb - rmsDb (player.output.left, start, window));
+
+        return deepest;
+    };
+
+    for (const auto named : { 105.0, 790.0, 5800.0 })
+    {
+        const auto at = dipAt (named), under = dipAt (named / third), over = dipAt (named * third);
+        CHECK_MSG (at >= 15.0, named << " Hz: the fade dips by " << at << " dB there (15 at least, for a place the README names)");
+        CHECK_MSG (under <= at - 6.0 && over <= at - 6.0, named << " Hz: the fade dips by " << at << " dB there, and by " << under << " and " << over
+                                                              << " dB a third of an octave to either side (each 6 dB less at least)");
+        std::printf ("    the bypass fade at %4.0f Hz: the deepest 5 ms is %.1f dB under the steady level (%.1f and %.1f dB a third of an octave under and over)\n",
+                     named, at, under, over);
+    }
+
+    const auto atTheOldFigure = dipAt (4500.0);
+    CHECK_MSG (atTheOldFigure <= 10.0, "4500 Hz: the fade dips by " << atTheOldFigure << " dB (10 at the most: the hole is at 5.8 kHz)");
+    std::printf ("    and at 4500 Hz: %.1f dB\n", atTheOldFigure);
+}
+
 PROREF_TEST (bandEngineShowsTheGainsItGives)
 {
     const auto input = dynamic::steppedNoise (4.0, 6);
