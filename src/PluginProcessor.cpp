@@ -173,24 +173,35 @@ void Processor::updateLatency()
     // thread reports a latency mode that changed, and the host's wrapper keeps the latency in
     // a plain number. Whoever finds the other at it does not wait (the other may be in the
     // middle of telling the host, and a host may hold up a thread there for as long as it
-    // likes): the message thread comes back for it, and reads the rate and the mode as they
-    // stand then.
-    const juce::ScopedTryLock sl (latencyLock);
+    // likes), and does not come back by itself either: it leaves word, and the one who was
+    // at it sends for the message thread once, when it has let go. (The message thread sent
+    // for itself once, found the other still at it, and sent for itself again, round and
+    // round without a pause: a host that kept its thread there for a second had its message
+    // thread do nothing else for that second.)
+    latencyOwed.store (true);       // before the try: whoever holds the lock sees it on letting go
 
-    if (! sl.isLocked())
     {
-        triggerAsyncUpdate();
-        return;
+        const juce::ScopedTryLock sl (latencyLock);
+
+        if (! sl.isLocked())
+            return;
+
+        // What is read from here on is newer than everything that has been asked for so far.
+        latencyOwed.store (false);
+        const auto rate = preparedRate.load();
+
+        if (rate > 0.0)
+        {
+            // The EQ and the band split after it, each as late as the latency mode makes it.
+            const auto lowLatency = readToneSettings().lowLatency;
+            setLatencySamples (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency));
+        }
     }
 
-    const auto rate = preparedRate.load();
-
-    if (rate <= 0.0)
-        return;
-
-    // The EQ and the band split after it, each as late as the latency mode makes it.
-    const auto lowLatency = readToneSettings().lowLatency;
-    setLatencySamples (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency));
+    // Somebody came by meanwhile and went away again: the message thread reports once more,
+    // with the lock free, for the rate and the mode as they stand then.
+    if (latencyOwed.load())
+        triggerAsyncUpdate();
 }
 
 void Processor::handleAsyncUpdate()

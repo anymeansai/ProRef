@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -28,12 +29,20 @@ namespace
     // about how the music moves.
     //
     // The first gate goes with the signal: 50 dB under the mean power of its four bands
-    // together, taken over the windows of that which are over -70 dBFS (digital silence is no
-    // part of anybody's level). It was a fixed -70 dBFS once, and then the same music 12 dB
-    // up, or the same reference bounced 6 dB down, kept other windows in every band that lies
-    // more than 30 dB under full scale, and was given another match (a top band's curve moved
-    // by 6 dB). For a mix at -20 dBFS it is where it was.
+    // together. Which windows of the four together make that mean goes with the signal too:
+    // those no more than 60 dB under the loudest of them, and none at all if the loudest is
+    // under -70 dBFS (that is nobody's music; the gate is then -70 dBFS, and nothing passes).
+    // So nothing here is counted from full scale: the same music at another level, or the
+    // same reference bounced lower, keeps the same windows in every band and is given the
+    // same match.
+    //
+    // It was a fixed -70 dBFS once, and a top band's curve moved by 6 dB between a mix and the
+    // same 12 dB up. Then the mean was taken over the windows above -70 dBFS: right for music
+    // that never stops, but a drum loop's dying tails fell under that one after the other as
+    // it was turned down, and its curves still moved by 0.3 dB over 24 dB (1.4 dB for hats
+    // alone). For a mix at -20 dBFS that never stops the gate is where it always was.
     constexpr double silenceGate = 1.0e-7;
+    constexpr double underTheLoudest = 1.0e-6;
     constexpr double underAllBands = 1.0e-5;
     constexpr double relativeGate = 1.0e-4;
 
@@ -161,8 +170,9 @@ namespace
         return std::max (2, static_cast<int> (std::lround (windowSeconds * cellRate)));
     }
 
-    /** The first gate for one side, my mix or a reference: see above. Every band of that side is
-        measured with it, through either split.
+    /** The first gate for one side, my mix or a reference: 50 dB under the level of its four
+        bands together, which is the mean power of their windows no more than 60 dB under the
+        loudest (see above). Every band of that side is measured with it, through either split.
     */
     double firstGateOf (const LevelSeries& series)
     {
@@ -186,6 +196,14 @@ namespace
 
         const auto window = static_cast<size_t> (windowCells (series.cellRate));
         const auto hop = window / 2;
+        double loudest = 0.0;
+
+        for (size_t start = 0; start + window <= cells; start += hop)
+            loudest = std::max (loudest, (total[start + window] - total[start]) / static_cast<double> (window));
+
+        // Which windows make the signal's level goes by the signal too: those no more than
+        // 60 dB under its loudest one. If even that one is under -70 dBFS, none does.
+        const auto floor = loudest >= silenceGate ? underTheLoudest * loudest : std::numeric_limits<double>::infinity();
         double sum = 0.0;
         size_t count = 0;
 
@@ -193,7 +211,7 @@ namespace
         {
             const auto power = (total[start + window] - total[start]) / static_cast<double> (window);
 
-            if (power >= silenceGate)
+            if (power >= floor)
             {
                 sum += power;
                 ++count;

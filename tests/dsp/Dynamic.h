@@ -539,6 +539,53 @@ inline signals::Stereo drumLoop (double seconds, std::uint32_t seed, double rate
     return signal;
 }
 
+/** Hats by themselves, as a stem of them is bounced: nothing under 7 kHz, a hat every 0.15 s
+    that comes in over 2 ms, dies away by 60 dB in 0.1 s and goes on dying to nothing, the
+    first of every four at full level, the third 4 dB under it and the two between 8 dB under.
+    The top band has it, the band under that a skirt of it (the two share what lies between
+    2.5 and 10 kHz), and the lower two nothing to speak of. Its peak is at -12 dBFS.
+*/
+inline signals::Stereo hatLoop (double seconds, std::uint32_t seed, double rate = 48000.0)
+{
+    const auto count = static_cast<int> (std::lround (seconds * rate));
+    auto signal = WholeSpectrum (signals::noise (count, seed, 1.0), rate).filtered ([] (double hz) { return hz < 7000.0 ? 0.0 : 1.0; });
+
+    static constexpr std::array<double, 4> accentDb { 0.0, -8.0, -4.0, -8.0 };
+    const auto every = static_cast<int> (std::lround (0.15 * rate));
+    const auto rise = static_cast<int> (std::lround (0.002 * rate));
+    double peak = 0.0;
+
+    for (int n = 0; n < count; ++n)
+    {
+        const auto index = static_cast<size_t> (n);
+        const auto since = n % every;
+        const auto comingIn = since < rise ? 0.5 - 0.5 * std::cos (signals::pi * since / rise) : 1.0;
+        const auto hat = comingIn * signals::dbToGain (accentDb[static_cast<size_t> ((n / every) % 4)] - 60.0 * static_cast<double> (since) / (0.1 * rate));
+        const auto left = hat * signal.left[index], right = hat * signal.right[index];
+        signal.left[index] = static_cast<float> (left);
+        signal.right[index] = static_cast<float> (right);
+        peak = std::max ({ peak, std::abs (left), std::abs (right) });
+    }
+
+    signals::scale (signal, signals::dbToGain (-12.0) / std::max (1.0e-9, peak));
+    return signal;
+}
+
+/** A signal with stretches of it taken out, as a stem bounced with its gaps has them: `sound`
+    seconds are left as they are, the next `gap` seconds are digital silence, and so on by turns.
+*/
+inline signals::Stereo withGaps (signals::Stereo signal, double sound, double gap, double rate = 48000.0)
+{
+    const auto kept = static_cast<size_t> (std::lround (sound * rate));
+    const auto turn = kept + static_cast<size_t> (std::lround (gap * rate));
+
+    for (size_t n = 0; n < signal.left.size(); ++n)
+        if (n % turn >= kept)
+            signal.left[n] = signal.right[n] = 0.0f;
+
+    return signal;
+}
+
 /** Music whose kick and bass lie across the 120 Hz crossover, which is where most music has
     them: the plan's signal (dynamicProgram: a low note, and noise from 150 Hz up, stepping
     within 24 dB) at half its level, its note given four overtones (82 to 310 Hz with the four

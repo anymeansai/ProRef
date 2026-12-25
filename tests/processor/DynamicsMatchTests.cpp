@@ -2940,8 +2940,8 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     // thread sets it. With a host that prepares on a thread of its own, that thread and the
     // message thread (a latency mode that changed) must not be at it together. Here the host's
     // thread is kept in the middle of telling for as long as the test likes, and the message
-    // thread comes to report meanwhile: it does not join in and does not wait, and reports
-    // when its turn comes, for the rate and the mode that stand then.
+    // thread comes to report meanwhile: it does not join in, does not wait and does not keep
+    // coming round, and reports when its turn comes, for the rate and the mode that stand then.
     struct Told final : juce::AudioProcessorListener
     {
         void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
@@ -2993,6 +2993,20 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     CHECK_MSG (took < 30000.0, "the message thread waited " << took << " ms for the host's thread");
     CHECK (p.getLatencySamples() == 12286);
 
+    // The message thread has other work meanwhile, and the plug-in sends for it too: the EQ's
+    // thread does when it sees the new mode (done here, now). The message loop has its turn
+    // and comes back with the host's thread still where it was, and with nothing left that
+    // it would have to come round for. (It sent for itself once, each time it found the
+    // other at it: on Linux the loop then did not come back before the host's thread was let
+    // go, and elsewhere it came back and was sent for again at once, for as long as that
+    // took, with a whole core.)
+    p.getTone().update();
+    CHECK (deliverMessages());
+    CHECK_MSG (told.inside.load() == 1, "the message loop came back only when the host's thread had been let go");
+    CHECK_MSG (! p.hasMessagePending(), "the message thread sends for itself for as long as the host's thread is telling");
+    CHECK (told.together.load() == 0);
+    CHECK (p.getLatencySamples() == 12286);
+
     told.goOn.signal();
     host.join();
 
@@ -3002,6 +3016,38 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     CHECK (deliverMessages());
     CHECK_MSG (p.getLatencySamples() == wanted, "in Low latency at 96 kHz the host is left with a latency of " << p.getLatencySamples() << ", not " << wanted);
     CHECK (told.together.load() == 0);
+    CHECK (! p.hasMessagePending());
+
+    // Whoever gives way is not forgotten, and it is the one who was at it that sees to that.
+    // A latency that is not the right one is put in by hand (as an update that had read an
+    // older rate leaves it), a thread that is not the message thread reports, and is kept in
+    // the middle of telling. The mode goes back to Mastering, the message thread comes by,
+    // finds the other at it and goes away. No prepare follows this time and the EQ's thread
+    // has sent its one message: nobody else will ask again. The thread that was at it sends
+    // for the message thread when it lets go, and the host is told the latency of Mastering.
+    told.reached.reset();
+    told.goOn.reset();
+    p.setLatencySamples (12286);
+
+    std::thread other ([&p] { p.updateLatency(); });
+
+    CHECK (told.reached.wait (60000));
+    CHECK (p.getLatencySamples() == wanted);
+
+    setParameter (p, params::id::latencyMode, 0.0f);
+    p.getTone().update();
+    CHECK (deliverMessages());
+    CHECK_MSG (told.inside.load() == 1, "the message loop came back only when the other thread had been let go");
+    CHECK_MSG (! p.hasMessagePending(), "the message thread sends for itself for as long as the other thread is telling");
+    CHECK (p.getLatencySamples() == wanted);
+
+    told.goOn.signal();
+    other.join();
+    CHECK_MSG (p.hasMessagePending(), "the thread that was telling the host has not sent for the message thread, which had come by meanwhile");
+    CHECK (deliverMessages());
+    CHECK_MSG (p.getLatencySamples() == 12286, "back in Mastering at 96 kHz the host is left with a latency of " << p.getLatencySamples());
+    CHECK (told.together.load() == 0);
+    CHECK (! p.hasMessagePending());
     p.removeListener (&told);
 }
 

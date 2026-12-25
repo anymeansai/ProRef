@@ -173,6 +173,12 @@ public:
     */
     void updateLatency();
 
+    /** True while the message thread has still to come by for the plug-in: a latency to
+        report, or a change of the session to tell the host. The tests go by it: a plug-in
+        that waits for another thread must not keep the message thread coming round.
+    */
+    bool hasMessagePending() const noexcept     { return isUpdatePending(); }
+
 private:
     void render (juce::AudioBuffer<float>&, bool forceBypass) noexcept;
     engine::ToneSettings readToneSettings() const noexcept;
@@ -214,8 +220,10 @@ private:
     juce::CriticalSection matchLock;
 
     // The latency is told to the host by one thread at a time. Only ever tried, never waited
-    // for: it is held while the host is told.
+    // for: it is held while the host is told. Whoever finds it taken leaves word in
+    // latencyOwed, and whoever holds it looks there when it lets go.
     juce::CriticalSection latencyLock;
+    std::atomic<bool> latencyOwed { false };
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time
     int chunkSize = 512;

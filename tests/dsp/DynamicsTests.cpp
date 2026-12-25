@@ -696,6 +696,28 @@ namespace
         return sum;
     }
 
+    /** The power of each window of 50 ms, half a window apart, of the four bands together: what
+        the solver's first gate goes by.
+    */
+    std::vector<double> windowsOfTheWhole (const LevelSeries& series)
+    {
+        const auto window = std::max (size_t { 2 }, static_cast<size_t> (std::lround (0.05 * series.cellRate))), hop = window / 2;
+        std::vector<double> powers;
+
+        for (size_t start = 0; start + window <= series.up[0].size(); start += hop)
+        {
+            double sum = 0.0;
+
+            for (size_t b = 0; b < series.up.size(); ++b)
+                for (size_t k = 0; k < window; ++k)
+                    sum += static_cast<double> (series.up[b][start + k]) + static_cast<double> (series.down[b][start + k]);
+
+            powers.push_back (sum / static_cast<double> (window));
+        }
+
+        return powers;
+    }
+
     double cellPower (const LevelSeries& series, int band)
     {
         const auto& up = series.up[static_cast<size_t> (band)];
@@ -1643,17 +1665,30 @@ PROREF_TEST (theMatchIsTheSameAtEveryLevel)
     }
 }
 
-PROREF_TEST (aLoopWithGapsKeepsItsMatchToHalfADecibelAtAnotherLevel)
+PROREF_TEST (musicWithGapsIsGivenTheSameMatchAtEveryLevel)
 {
-    // What the test above shows for music that never stops does not hold to the hundredth for
-    // music with nothing between its notes. The level of the whole signal, which the first gate
-    // stands 50 dB under, is a mean over the signal's windows above -70 dBFS. Turned down, a
-    // drum loop's dying tails fall under that one after the other, the mean of what is left
-    // rises against the music, and the gate rises with it: the same loop at another level
-    // keeps a few windows fewer in a band, and its match moves by some tenths of a decibel.
-    // This holds the figure the plan gives for that (docs/BUILD_PLAN.md, "M3 as built").
-    // With the gate fixed at -70 dBFS, as first built, the same loop moved by decibels.
+    // What the test above shows for music that never stops holds for music with nothing
+    // between its notes too: a drum loop, a stem of hats alone, hits with digital silence
+    // between them. Their windows lie anywhere from the hits down to nothing, so which of them
+    // make the level of the whole signal, which the first gate stands 50 dB under, has to go
+    // by the signal and not by full scale: those no more than 60 dB under its loudest window.
+    // (While it was the windows above -70 dBFS, a loop's dying tails fell under that one after
+    // the other as the loop was turned down, the gate rose against the music, and the curves
+    // of the same loop 24 dB lower came out 0.3 dB apart, and those of the hats 1.4 dB.)
+    struct Material
+    {
+        const char* name;
+        signals::Stereo signal;
+        std::vector<double> gainsDb;
+        double silent;              // of its windows, the share that is nothing at all, at the least
+        int solved;                 // the bands that are given something to do, at the least
+    };
+
     const auto loop = dynamic::drumLoop (60.0, 5);
+    const std::vector<Material> materials { { "a drum loop", loop, { -12.0, -24.0 }, 0.0, 2 },
+                                            { "hats alone", dynamic::hatLoop (60.0, 7), { 12.0, -12.0, -24.0 }, 0.0, 1 },
+                                            { "hits with digital silence between", dynamic::withGaps (loop, 1.2, 0.6), { -12.0, -24.0 }, 0.2, 2 } };
+
     const auto dense = dynamic::steppedNoise (40.0, 31);
     const auto master = dynamic::knownCompressor (dense, 3.0);
     const auto at = [] (signals::Stereo signal, double gainDb)
@@ -1662,93 +1697,182 @@ PROREF_TEST (aLoopWithGapsKeepsItsMatchToHalfADecibelAtAnotherLevel)
         return signal;
     };
 
-    // The loop is what it is said to be: a part of its windows lie more than 50 dB under the
-    // loudest, where a gate can stand between them.
-    {
-        const auto series = seriesOf (loop, SeriesWriter::Split::fir);
-        const auto window = static_cast<size_t> (std::lround (0.05 * series.cellRate));
-        std::vector<double> powers;
-
-        for (size_t start = 0; start + window <= series.up[0].size(); start += window / 2)
-        {
-            double sum = 0.0;
-
-            for (size_t b = 0; b < numBands; ++b)
-                for (size_t k = 0; k < window; ++k)
-                    sum += static_cast<double> (series.up[b][start + k]) + static_cast<double> (series.down[b][start + k]);
-
-            powers.push_back (sum / static_cast<double> (window));
-        }
-
-        const auto loudest = *std::max_element (powers.begin(), powers.end());
-        const auto low = std::count_if (powers.begin(), powers.end(), [loudest] (double p) { return p < 1.0e-5 * loudest; });
-        const auto share = static_cast<double> (low) / static_cast<double> (powers.size());
-        CHECK_MSG (share > 0.05 && share < 0.6, 100.0 * share << " % of the loop's windows lie more than 50 dB under its loudest");
-    }
-
     struct Side
     {
         const char* name;
-        bool loopIsMine;
+        bool isMine;
     };
 
-    // The loop as my mix against the master, and as the reference for the dense mix: at the
-    // gain given. (What does not change with it is measured once.)
+    // Each as my mix against the master, and as the reference for the dense mix: at the gain
+    // given. (What does not change with it is measured once.)
     const auto denseFir = seriesOf (dense, SeriesWriter::Split::fir);
     const auto denseTree = seriesOf (dense, SeriesWriter::Split::tree);
     const auto masterMeasured = measureReference (seriesOf (master, SeriesWriter::Split::fir));
 
-    const auto solve = [&loop, &denseFir, &denseTree, &masterMeasured, &at] (bool loopIsMine, double gainDb)
+    const auto solve = [&denseFir, &denseTree, &masterMeasured, &at] (const signals::Stereo& signal, bool isMine, double gainDb)
     {
-        const auto turned = at (loop, gainDb);
+        const auto turned = at (signal, gainDb);
 
-        if (loopIsMine)
+        if (isMine)
             return solveDynamics (seriesOf (turned, SeriesWriter::Split::fir), seriesOf (turned, SeriesWriter::Split::tree), masterMeasured, nullptr);
 
         return solveDynamics (denseFir, denseTree, measureReference (seriesOf (turned, SeriesWriter::Split::fir)), nullptr);
     };
 
-    for (const auto& side : { Side { "my mix", true }, Side { "the reference's file", false } })
+    for (const auto& material : materials)
     {
-        const auto base = solve (side.loopIsMine, 0.0);
-        CHECK (base.valid);
-        auto solved = 0;
-
-        for (size_t b = 0; b < numBands; ++b)
-            solved += base.bands[b].thin || isAtUnity (base.bands[b].program) ? 0 : 1;
-
-        CHECK_MSG (solved >= 2, "the loop as " << side.name << ": " << solved << " bands are given something to do");
-
-        for (const auto gainDb : { -12.0, -24.0 })
+        // It is what it is said to be: a part of its windows lie more than 50 dB under the
+        // loudest, where a gate can stand between them, and the gaps are digital silence.
         {
-            const auto match = solve (side.loopIsMine, gainDb);
-            CHECK (match.valid);
-            double worstCurve = 0.0, worstMakeUp = 0.0;
+            const auto powers = windowsOfTheWhole (seriesOf (material.signal, SeriesWriter::Split::fir));
+            const auto loudest = *std::max_element (powers.begin(), powers.end());
+            const auto low = std::count_if (powers.begin(), powers.end(), [loudest] (double p) { return p < 1.0e-5 * loudest; });
+            const auto nothing = std::count_if (powers.begin(), powers.end(), [] (double p) { return ! (p > 0.0); });
+            const auto share = static_cast<double> (low) / static_cast<double> (powers.size());
+            CHECK_MSG (share > 0.05 && share < 0.6, material.name << ": " << 100.0 * share << " % of the windows lie more than 50 dB under the loudest");
+            CHECK_MSG (static_cast<double> (nothing) >= material.silent * static_cast<double> (powers.size()),
+                       material.name << ": " << nothing << " of " << powers.size() << " windows are digital silence");
+        }
+
+        for (const auto& side : { Side { "my mix", true }, Side { "the reference's file", false } })
+        {
+            const auto base = solve (material.signal, side.isMine, 0.0);
+            CHECK (base.valid);
+            auto solved = 0;
 
             for (size_t b = 0; b < numBands; ++b)
+                solved += base.bands[b].thin || isAtUnity (base.bands[b].program) ? 0 : 1;
+
+            CHECK_MSG (solved >= material.solved, material.name << " as " << side.name << ": " << solved << " bands are given something to do");
+
+            for (const auto gainDb : material.gainsDb)
             {
-                const auto& wanted = base.bands[b];
-                const auto& band = match.bands[b];
-                double curveOff = 0.0, makeUpOff = 0.0;
+                const auto match = solve (material.signal, side.isMine, gainDb);
+                CHECK (match.valid);
+                double worstCurve = 0.0, worstMakeUp = 0.0;
 
-                for (size_t i = 0; i < band.program.curve.size(); ++i)
-                    curveOff = std::max (curveOff, std::abs (static_cast<double> (band.program.curve[i]) - static_cast<double> (wanted.program.curve[i])));
+                for (size_t b = 0; b < numBands; ++b)
+                {
+                    const auto& wanted = base.bands[b];
+                    const auto& band = match.bands[b];
+                    double curveOff = 0.0, makeUpOff = 0.0;
 
-                for (size_t split = 0; split < band.program.makeUp.size(); ++split)
-                    for (size_t j = 0; j < band.program.makeUp[split].size(); ++j)
-                        makeUpOff = std::max (makeUpOff, std::abs (static_cast<double> (band.program.makeUp[split][j]) - static_cast<double> (wanted.program.makeUp[split][j])));
+                    for (size_t i = 0; i < band.program.curve.size(); ++i)
+                        curveOff = std::max (curveOff, std::abs (static_cast<double> (band.program.curve[i]) - static_cast<double> (wanted.program.curve[i])));
 
-                CHECK_MSG (band.thin == wanted.thin, "the loop as " << side.name << " at " << gainDb << " dB, band " << b + 1 << " is " << (band.thin ? "left alone" : "matched") << " where it was not");
-                CHECK_MSG (curveOff <= 0.5, "the loop as " << side.name << " at " << gainDb << " dB, band " << b + 1 << ": the curve is " << curveOff << " dB from the one at the first level (limit 0.5)");
-                CHECK_MSG (makeUpOff <= 0.5, "the loop as " << side.name << " at " << gainDb << " dB, band " << b + 1 << ": the make-up is " << makeUpOff << " dB from the one at the first level (limit 0.5)");
-                CHECK_NEAR (band.program.exponent, wanted.program.exponent, 0.01);
-                CHECK_NEAR (band.seconds, wanted.seconds, 0.5);
-                worstCurve = std::max (worstCurve, curveOff);
-                worstMakeUp = std::max (worstMakeUp, makeUpOff);
+                    for (size_t split = 0; split < band.program.makeUp.size(); ++split)
+                        for (size_t j = 0; j < band.program.makeUp[split].size(); ++j)
+                            makeUpOff = std::max (makeUpOff, std::abs (static_cast<double> (band.program.makeUp[split][j]) - static_cast<double> (wanted.program.makeUp[split][j])));
+
+                    CHECK_MSG (band.thin == wanted.thin, material.name << " as " << side.name << " at " << gainDb << " dB, band " << b + 1 << " is " << (band.thin ? "left alone" : "matched") << " where it was not");
+                    CHECK_MSG (curveOff <= 0.05, material.name << " as " << side.name << " at " << gainDb << " dB, band " << b + 1 << ": the curve is " << curveOff << " dB from the one at the first level (limit 0.05)");
+                    CHECK_MSG (makeUpOff <= 0.05, material.name << " as " << side.name << " at " << gainDb << " dB, band " << b + 1 << ": the make-up is " << makeUpOff << " dB from the one at the first level (limit 0.05)");
+                    CHECK_NEAR (band.program.exponent, wanted.program.exponent, 0.01);
+                    CHECK_NEAR (band.distanceBefore, wanted.distanceBefore, 0.05);
+                    CHECK_NEAR (band.distanceAfter, wanted.distanceAfter, 0.05);
+                    CHECK_NEAR (band.seconds, wanted.seconds, 0.1);
+
+                    // A band of my mix that is matched has its own level, and that goes with the gain.
+                    if (side.isMine && ! wanted.thin)
+                    {
+                        CHECK_NEAR (band.program.anchorDb[0] - wanted.program.anchorDb[0], gainDb, 0.05);
+                        CHECK_NEAR (band.program.anchorDb[1] - wanted.program.anchorDb[1], gainDb, 0.05);
+                    }
+
+                    worstCurve = std::max (worstCurve, curveOff);
+                    worstMakeUp = std::max (worstMakeUp, makeUpOff);
+                }
+
+                std::printf ("    %s as %s, %+.0f dB: the curves move by up to %.2f dB and the make-up by up to %.2f dB (limit 0.05)\n",
+                             material.name, side.name, gainDb, worstCurve, worstMakeUp);
             }
+        }
+    }
+}
 
-            std::printf ("    a drum loop as %s, %+.0f dB: the curves move by up to %.2f dB and the make-up by up to %.2f dB (limit 0.5)\n",
-                         side.name, gainDb, worstCurve, worstMakeUp);
+PROREF_TEST (musicThatNeverComesOverMinus70IsNotMatched)
+{
+    // The one figure of the first gate that is still counted from full scale. A signal whose
+    // loudest window of 50 ms, the four bands together, lies under -70 dBFS is nobody's music:
+    // none of its windows count, on either side, and nothing is solved, as it always was. With
+    // its loudest window over -70 dBFS it is music like any other, and is given the match it
+    // gets at full level.
+    const auto dense = dynamic::steppedNoise (40.0, 31);
+    const auto master = dynamic::knownCompressor (dense, 3.0);
+    const auto loudestDbOf = [] (const signals::Stereo& signal)
+    {
+        const auto powers = windowsOfTheWhole (seriesOf (signal, SeriesWriter::Split::fir));
+        return 10.0 * std::log10 (*std::max_element (powers.begin(), powers.end()));
+    };
+    const auto at = [] (signals::Stereo signal, double gainDb)
+    {
+        signals::scale (signal, signals::dbToGain (gainDb));
+        return signal;
+    };
+
+    const auto loudestDb = loudestDbOf (dense);
+    const Match full (dense, master);
+    CHECK (full.solution.valid && ! full.solution.mineThin);
+
+    // The loudest window 1 dB under -70 dBFS.
+    {
+        const auto under = at (dense, -71.0 - loudestDb);
+        CHECK_NEAR (loudestDbOf (under), -71.0, 0.05);
+
+        const Match asMine (under, master);
+        CHECK (! asMine.solution.valid);
+        CHECK (asMine.solution.mineThin);
+
+        const Match asReference (dense, under);
+        CHECK (! asReference.solution.valid);
+        CHECK (! asReference.solution.mineThin);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            CHECK (asMine.solution.bands[b].thin && isAtUnity (asMine.solution.bands[b].program));
+            CHECK_NEAR (asMine.solution.bands[b].seconds, 0.0, 0.05);
+            CHECK (asReference.measured.bands[b].thin);
+            CHECK_NEAR (asReference.measured.bands[b].seconds, 0.0, 0.05);
+            CHECK (asReference.solution.bands[b].thin && isAtUnity (asReference.solution.bands[b].program));
+        }
+    }
+
+    // The loudest window 1 dB over it.
+    {
+        const auto over = at (dense, -69.0 - loudestDb);
+        CHECK_NEAR (loudestDbOf (over), -69.0, 0.05);
+
+        const Match asMine (over, master);
+        CHECK (asMine.solution.valid && ! asMine.solution.mineThin);
+
+        const Match asReference (dense, over);
+        CHECK (asReference.solution.valid);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            const auto& wanted = full.solution.bands[b];
+            const auto& band = asMine.solution.bands[b];
+            double curveOff = 0.0, makeUpOff = 0.0;
+
+            for (size_t i = 0; i < band.program.curve.size(); ++i)
+                curveOff = std::max (curveOff, std::abs (static_cast<double> (band.program.curve[i]) - static_cast<double> (wanted.program.curve[i])));
+
+            for (size_t split = 0; split < band.program.makeUp.size(); ++split)
+                for (size_t j = 0; j < band.program.makeUp[split].size(); ++j)
+                    makeUpOff = std::max (makeUpOff, std::abs (static_cast<double> (band.program.makeUp[split][j]) - static_cast<double> (wanted.program.makeUp[split][j])));
+
+            CHECK (! wanted.thin && ! isAtUnity (wanted.program));
+            CHECK (! band.thin);
+            CHECK_MSG (curveOff <= 0.05, "band " << b + 1 << ", the loudest window at -69 dBFS: the curve is " << curveOff << " dB from the one at full level (limit 0.05)");
+            CHECK_MSG (makeUpOff <= 0.05, "band " << b + 1 << ", the loudest window at -69 dBFS: the make-up is " << makeUpOff << " dB from the one at full level (limit 0.05)");
+            CHECK_NEAR (band.program.exponent, wanted.program.exponent, 0.01);
+            CHECK_NEAR (band.seconds, wanted.seconds, 0.1);
+
+            // And as the reference it is the mix itself, far lower: nothing to do.
+            CHECK (! asReference.solution.bands[b].thin);
+            CHECK (isAtUnity (asReference.solution.bands[b].program));
+            CHECK_MSG (asReference.solution.bands[b].distanceBefore <= 0.05f,
+                       "band " << b + 1 << ": the same audio with its loudest window at -69 dBFS is " << asReference.solution.bands[b].distanceBefore << " dB from itself (limit 0.05)");
         }
     }
 }
@@ -1805,11 +1929,11 @@ PROREF_TEST (silenceIsLeftOutOfTheLevels)
 
     // A part that is far under the rest. 20 s of sound and then 10 s of the same 56 dB lower.
     // The sound is turned up first (36 dB: its bands then stand near +10 dBFS), so that all of
-    // the low part is still over -70 dBFS: none of it is silence. It is more than 50 dB under
-    // the four bands together, though, or more than 40 dB under the band's own mean: those 10 s
-    // do not count, by the one gate or the other. And the band's own level is the mean of what
-    // does count, or every level would stand too high by the weight of what was left out (10 s
-    // in 30: 1.8 dB).
+    // the low part is still over -70 dBFS: no figure counted from full scale leaves it out. It
+    // is more than 50 dB under the four bands together, though, or more than 40 dB under the
+    // band's own mean: those 10 s do not count, by the one gate or the other. And the band's
+    // own level is the mean of what does count, or every level would stand too high by the
+    // weight of what was left out (10 s in 30: 1.8 dB).
     auto loud = dynamic::steppedNoise (20.0, 4);
     signals::scale (loud, signals::dbToGain (36.0));
     auto low = part (loud, 0, loud.size() / 2);
