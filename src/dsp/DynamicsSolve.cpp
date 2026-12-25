@@ -23,10 +23,18 @@ namespace
     // How a band's levels are taken: windows of 50 ms, half a window apart.
     constexpr double windowSeconds = 0.05;
 
-    // A window counts when it is over -70 dBFS, and then when it is no more than 40 dB under
-    // the mean of those that are: pauses, and tails dying away into them, say nothing about
-    // how the music moves.
-    constexpr double absoluteGate = 1.0e-7;
+    // A window counts when it is over the first gate, and then when it is no more than 40 dB
+    // under the mean of those that are: pauses, and tails dying away into them, say nothing
+    // about how the music moves.
+    //
+    // The first gate goes with the signal: 50 dB under the mean power of its four bands
+    // together, taken over the windows of that which are over -70 dBFS (digital silence is no
+    // part of anybody's level). It was a fixed -70 dBFS once, and then the same music 12 dB
+    // up, or the same reference bounced 6 dB down, kept other windows in every band that lies
+    // more than 30 dB under full scale, and was given another match (a top band's curve moved
+    // by 6 dB). For a mix at -20 dBFS it is where it was.
+    constexpr double silenceGate = 1.0e-7;
+    constexpr double underAllBands = 1.0e-5;
     constexpr double relativeGate = 1.0e-4;
 
     // What a gain computer is given to hear before a stretch's first cell: this much of the
@@ -147,10 +155,59 @@ namespace
             total[k + 1] = total[k] + static_cast<double> (up[k]) + static_cast<double> (down[k]);
     }
 
-    Measured measure (const std::vector<float>& up, const std::vector<float>& down, double cellRate)
+    /** The windows of a series, in cells: how long one is, and how far the next begins after it. */
+    int windowCells (double cellRate) noexcept
+    {
+        return std::max (2, static_cast<int> (std::lround (windowSeconds * cellRate)));
+    }
+
+    /** The first gate for one side, my mix or a reference: see above. Every band of that side is
+        measured with it, through either split.
+    */
+    double firstGateOf (const LevelSeries& series)
+    {
+        auto cells = series.up[0].size();
+
+        for (size_t b = 0; b < series.up.size(); ++b)
+            cells = std::min (cells, std::min (series.up[b].size(), series.down[b].size()));
+
+        // The running total of all four bands' cell powers.
+        std::vector<double> total (cells + 1, 0.0);
+
+        for (size_t k = 0; k < cells; ++k)
+        {
+            double power = 0.0;
+
+            for (size_t b = 0; b < series.up.size(); ++b)
+                power += static_cast<double> (series.up[b][k]) + static_cast<double> (series.down[b][k]);
+
+            total[k + 1] = total[k] + power;
+        }
+
+        const auto window = static_cast<size_t> (windowCells (series.cellRate));
+        const auto hop = window / 2;
+        double sum = 0.0;
+        size_t count = 0;
+
+        for (size_t start = 0; start + window <= cells; start += hop)
+        {
+            const auto power = (total[start + window] - total[start]) / static_cast<double> (window);
+
+            if (power >= silenceGate)
+            {
+                sum += power;
+                ++count;
+            }
+        }
+
+        // With nothing over -70 dBFS no band has a window that is: nothing passes.
+        return count > 0 ? underAllBands * sum / static_cast<double> (count) : silenceGate;
+    }
+
+    Measured measure (const std::vector<float>& up, const std::vector<float>& down, double cellRate, double firstGate)
     {
         Measured m;
-        m.window = std::max (2, static_cast<int> (std::lround (windowSeconds * cellRate)));
+        m.window = windowCells (cellRate);
         m.hop = m.window / 2;
 
         std::vector<double> total;
@@ -166,7 +223,7 @@ namespace
         {
             const auto power = (total[static_cast<size_t> (start + m.window)] - total[static_cast<size_t> (start)]) / m.window;
 
-            if (power >= absoluteGate)
+            if (power >= firstGate)
             {
                 starts.push_back (start);
                 powers.push_back (power);
@@ -538,11 +595,12 @@ namespace
         }
 
         /** The tree's bands: their own anchor, and their own make-up for the curve and exponent
-            that were solved on the linear-phase bands. False if it was told to stop.
+            that were solved on the linear-phase bands. They are the same mix, so they are
+            measured with the same first gate. False if it was told to stop.
         */
-        bool solveTree (BandProgram& program, const std::vector<float>& treeUp, const std::vector<float>& treeDown)
+        bool solveTree (BandProgram& program, const std::vector<float>& treeUp, const std::vector<float>& treeDown, double firstGate)
         {
-            const auto tree = measure (treeUp, treeDown, cellRate);
+            const auto tree = measure (treeUp, treeDown, cellRate, firstGate);
 
             if (tree.thin)
             {
@@ -1067,13 +1125,14 @@ ReferenceDynamics measureReference (const LevelSeries& firSeries)
 {
     ReferenceDynamics result;
     result.valid = true;
+    const auto firstGate = firstGateOf (firSeries);
 
     for (int b = 0; b < numBands; ++b)
     {
         const auto index = static_cast<size_t> (b);
         const auto& up = firSeries.up[index];
         const auto& down = firSeries.down[index];
-        const auto measured = measure (up, down, firSeries.cellRate);
+        const auto measured = measure (up, down, firSeries.cellRate, firstGate);
         auto& band = result.bands[index];
 
         if (measured.levels.empty())
@@ -1102,13 +1161,14 @@ DynamicsSolution solveDynamics (const LevelSeries& mineFir, const LevelSeries& m
 {
     DynamicsSolution solution;
     int thin = 0, thinOnMySide = 0;
+    const auto firstGate = firstGateOf (mineFir);
 
     for (int b = 0; b < numBands; ++b)
     {
         const auto index = static_cast<size_t> (b);
         const auto& referenceBand = reference.bands[index];
         const auto referenceThin = ! reference.valid || referenceBand.thin;
-        const auto mine = measure (mineFir.up[index], mineFir.down[index], mineFir.cellRate);
+        const auto mine = measure (mineFir.up[index], mineFir.down[index], mineFir.cellRate, firstGate);
 
         auto& band = solution.bands[index];
         band.program.anchorDb = { static_cast<float> (mine.anchorDb), static_cast<float> (mine.anchorDb) };
@@ -1124,7 +1184,7 @@ DynamicsSolution solveDynamics (const LevelSeries& mineFir, const LevelSeries& m
 
         BandSolver solver (mineFir.up[index], mineFir.down[index], mineFir.cellRate, b, mine, referenceBand, shouldStop);
 
-        if (! solver.solve (band) || ! solver.solveTree (band.program, mineTree.up[index], mineTree.down[index]))
+        if (! solver.solve (band) || ! solver.solveTree (band.program, mineTree.up[index], mineTree.down[index], firstGate))
             return {};
 
         band.thin = false;

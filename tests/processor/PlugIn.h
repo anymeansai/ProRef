@@ -11,11 +11,13 @@
 #include "PluginProcessor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace plugin
@@ -210,6 +212,58 @@ inline void setParameter (proref::Processor& p, const char* id, float value)
 
     if (parameter != nullptr)
         parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+}
+
+//==============================================================================
+/** What a host hears from the plug-in beside its parameters: listens as a plug-in format's
+    wrapper does, and counts the notices that say the session would now save something else
+    (a match, a reference), which is what a host goes by when it asks whether to save.
+*/
+struct HostNotices final : juce::AudioProcessorListener
+{
+    explicit HostNotices (proref::Processor& p) : processor (p)     { processor.addListener (this); }
+    ~HostNotices() override                                         { processor.removeListener (this); }
+
+    void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+
+    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& details) override
+    {
+        if (! details.nonParameterStateChanged)
+            return;
+
+        ++stateChanges;
+
+        // A host is only ever told from the message thread.
+        if (! juce::MessageManager::getInstance()->isThisTheMessageThread())
+            ++fromOtherThreads;
+    }
+
+    /** How many notices there have been since this was last asked. */
+    int take()                                                      { return stateChanges.exchange (0); }
+
+    proref::Processor& processor;
+    std::atomic<int> stateChanges { 0 }, fromOtherThreads { 0 };
+};
+
+/** Runs the message loop until everything that was waiting in its queue when this was called
+    has been delivered: what the plug-in had to tell the host has then been told. False if that
+    has not come about within five seconds. (It waits for the queue, not for a time.)
+*/
+inline bool deliverMessages()
+{
+    const auto delivered = std::make_shared<std::atomic<bool>> (false);
+    juce::MessageManager::callAsync ([delivered] { delivered->store (true); });
+    const auto deadline = juce::Time::getMillisecondCounter() + 5000u;
+
+    while (! delivered->load())
+    {
+        if (juce::Time::getMillisecondCounter() > deadline)
+            return false;
+
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (2);
+    }
+
+    return true;
 }
 
 } // namespace plugin

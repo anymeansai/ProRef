@@ -350,7 +350,7 @@ void DynamicsMatch::showData()
     ++view.revision;
 }
 
-void DynamicsMatch::forget (Note note, const juce::String& hash, reference::Region region)
+bool DynamicsMatch::forget (Note note, const juce::String& hash, reference::Region region)
 {
     view.solving = false;
     view.note = note;
@@ -360,13 +360,16 @@ void DynamicsMatch::forget (Note note, const juce::String& hash, reference::Regi
 
     // The EQ has just been matched to this reference and region. Dynamics that were matched to
     // the same go on playing; any others belong to another match, and go.
-    if (data.valid && ! (data.referenceHash == hash && reference::sameRegion (data.region, region)))
+    const auto gone = data.valid && ! (data.referenceHash == hash && reference::sameRegion (data.region, region));
+
+    if (gone)
     {
         data = {};
         ++dataSerial;
     }
 
     showData();
+    return gone;
 }
 
 void DynamicsMatch::startMatch (const juce::String& referenceName, const juce::String& referenceHash, reference::Region region)
@@ -387,6 +390,8 @@ void DynamicsMatch::startMatch (const juce::String& referenceName, const juce::S
         const juce::ScopedLock sl (dataLock);
         cancel (dropped);
         job.serial = cancelSerial.load();
+        askedHash = job.hash;
+        askedRegion = job.region;
         pending = std::move (job);
         view.solving = true;
         view.note = Note::none;
@@ -442,6 +447,17 @@ void DynamicsMatch::setData (const DynamicsData& newData)
 DynamicsData DynamicsMatch::getData() const
 {
     const juce::ScopedLock sl (dataLock);
+    return data;
+}
+
+DynamicsData DynamicsMatch::getDataForState() const
+{
+    const juce::ScopedLock sl (dataLock);
+
+    // (The press may be waiting here or be in the solver's hands: the view knows of both.)
+    if (view.solving && ! (data.referenceHash == askedHash && reference::sameRegion (data.region, askedRegion)))
+        return {};
+
     return data;
 }
 
@@ -809,16 +825,26 @@ bool DynamicsMatch::runJob()
         showData();
     }
 
+    if (onDataChange != nullptr)
+        onDataChange();
+
     return true;
 }
 
 void DynamicsMatch::fail (const Job& job, Note note)
 {
-    const juce::ScopedLock sl (dataLock);
+    auto gone = false;
 
-    // (A job that was cancelled meanwhile has nothing to say any more.)
-    if (! isCancelled (job))
-        forget (note, job.hash, job.region);
+    {
+        const juce::ScopedLock sl (dataLock);
+
+        // (A job that was cancelled meanwhile has nothing to say any more.)
+        if (! isCancelled (job))
+            gone = forget (note, job.hash, job.region);
+    }
+
+    if (gone && onDataChange != nullptr)
+        onDataChange();
 }
 
 void DynamicsMatch::abandon (const Job& job)

@@ -47,6 +47,11 @@ namespace
         std::memcpy (spectrum.data(), block.getData(), block.getSize());
         return std::all_of (spectrum.begin(), spectrum.end(), [] (float v) { return std::isfinite (v) && v >= 0.0f; });
     }
+
+    bool onMessageThread()
+    {
+        return juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread();
+    }
 }
 
 Processor::Processor()
@@ -121,6 +126,16 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
 
     // The host is told of a new latency from the message thread, whichever thread saw the change.
     tone.onLatencyModeChange = [this] { triggerAsyncUpdate(); };
+
+    // And of dynamics that arrive a second after MATCH was pressed (or go, when the solve ends
+    // without any): the session saves another thing from then on. Always by way of the message
+    // thread's queue, never from inside the call that finished the solve: that may be the
+    // host's own, asking for the state to save.
+    dynamics.onDataChange = [this]
+    {
+        stateChangeToTell.store (true);
+        triggerAsyncUpdate();
+    };
 }
 
 Processor::~Processor()
@@ -154,17 +169,35 @@ engine::BandControls Processor::readBandControls() const noexcept
 
 void Processor::updateLatency()
 {
-    if (preparedRate <= 0.0)
+    // (Read once: a host may be preparing for another rate on a thread of its own.)
+    const auto rate = preparedRate.load();
+
+    if (rate <= 0.0)
         return;
 
     // The EQ and the band split after it, each as late as the latency mode makes it.
     const auto lowLatency = readToneSettings().lowLatency;
-    setLatencySamples (engine::ToneMatch::latencyFor (preparedRate, lowLatency) + engine::BandEngine::latencyFor (preparedRate, lowLatency));
+    setLatencySamples (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency));
 }
 
 void Processor::handleAsyncUpdate()
 {
     updateLatency();
+
+    if (stateChangeToTell.exchange (false))
+        updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+}
+
+void Processor::noteStateChange()
+{
+    if (onMessageThread())
+    {
+        updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+        return;
+    }
+
+    stateChangeToTell.store (true);
+    triggerAsyncUpdate();
 }
 
 Processor::MatchOutcome Processor::matchNow()
@@ -185,26 +218,42 @@ Processor::MatchOutcome Processor::matchNow()
     data.reference = slot.profile.mean;
     data.mineSeconds = capture.seconds;
     data.referenceName = slot.name;
-    tone.setMatch (data);
-    tone.update();
 
-    // The dynamics, from my mix itself as it was captured and through the EQ just made. They
-    // need more of it than the EQ does: with less, the EQ is matched alone, and the dynamics
-    // say what they are waiting for.
-    if (analysis.getRawCapture().getSeconds() >= engine::DynamicsMatch::minimumSeconds)
-        dynamics.startMatch (slot.name, slot.hash, slot.region);
-    else
-        dynamics.cannotMatch (engine::DynamicsView::Note::needsMyMix, slot.hash, slot.region);
+    {
+        const juce::ScopedLock sl (matchLock);
+        tone.setMatch (data);
+        tone.update();
 
+        // The dynamics, from my mix itself as it was captured and through the EQ just made. They
+        // need more of it than the EQ does: with less, the EQ is matched alone, and the dynamics
+        // say what they are waiting for.
+        if (analysis.getRawCapture().getSeconds() >= engine::DynamicsMatch::minimumSeconds)
+            dynamics.startMatch (slot.name, slot.hash, slot.region);
+        else
+            dynamics.cannotMatch (engine::DynamicsView::Note::needsMyMix, slot.hash, slot.region);
+    }
+
+    // The session saves another match from here on. (The dynamics that follow say so again
+    // when they arrive: see onDataChange.)
+    noteStateChange();
     return MatchOutcome::matched;
 }
 
 void Processor::clearMatch()
 {
-    tone.clearMatch();
-    tone.update();
-    dynamics.clearMatch();
-    dynamics.update();
+    auto hadOne = false;
+
+    {
+        const juce::ScopedLock sl (matchLock);
+        hadOne = tone.getMatch().valid || dynamics.getData().valid;
+        tone.clearMatch();
+        tone.update();
+        dynamics.clearMatch();
+        dynamics.update();
+    }
+
+    if (hadOne)
+        noteStateChange();
 }
 
 bool Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -218,7 +267,7 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     // How late the plug-in is depends only on the latency mode, never on what is bypassed or
     // matched (docs/BUILD_PLAN.md, 1.7).
-    preparedRate = sampleRate;
+    preparedRate.store (sampleRate);
     updateLatency();
 
     chunkSize = juce::jlimit (64, 8192, samplesPerBlock);
@@ -236,6 +285,12 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dynamics.update();
 
     references.setSessionRate (sampleRate);     // reads the active reference again if the rate is new
+
+    // A host may prepare on a thread of its own. An update that the message thread was in the
+    // middle of may then have read the rate from before and report its latency after this has
+    // reported the new one: the message thread reports once more, for the rate that stands.
+    if (! onMessageThread())
+        triggerAsyncUpdate();
 }
 
 void Processor::releaseResources() {}
@@ -372,6 +427,14 @@ juce::AudioProcessorEditor* Processor::createEditor()
 
 void Processor::getStateInformation (juce::MemoryBlock& destData)
 {
+    // MATCH was pressed and its dynamics are still being solved: the EQ is the new reference's
+    // already, and the dynamics held are the old one's or none. What is saved is what was
+    // pressed, so the solve is waited for, as a bounce waits for it: the second or so that is
+    // left of it. (A solve whose reference is still being read from its file is not waited
+    // for: nobody knows how long that takes. See getDataForState.)
+    if (dynamics.getView().solving)
+        dynamics.update();
+
     if (const auto xml = state.copyState().createXml())
     {
         xml->setAttribute (stateVersionAttribute, stateVersion);
@@ -380,8 +443,18 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
         if (auto referencesXml = references.toState().createXml())
             xml->addChildElement (referencesXml.release());
 
+        // The two halves of the match, as one press of MATCH left them.
+        engine::MatchData match;
+        engine::DynamicsData solved;
+
+        {
+            const juce::ScopedLock sl (matchLock);
+            match = tone.getMatch();
+            solved = dynamics.getDataForState();
+        }
+
         // The match: the two spectra the EQ is made from.
-        if (const auto match = tone.getMatch(); match.valid)
+        if (match.valid)
         {
             auto* matchXml = xml->createNewChildElement (matchType);
             matchXml->setAttribute (matchMine, spectrumToText (match.mine));
@@ -391,7 +464,7 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
         }
 
         // The dynamics match: what the solver found, as the audio thread plays it.
-        if (const auto solved = dynamics.getData(); solved.valid)
+        if (solved.valid)
         {
             auto* dynamicsXml = xml->createNewChildElement (dynamicsType);
             dynamicsXml->setAttribute (dynamicsReference, solved.referenceName);
@@ -476,12 +549,20 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
         // The EQ for what was restored is made before this returns, and the host is told if the
         // latency mode came out different. The dynamics' program is made for that EQ, and a
         // solve that was running is for a session that is no longer the one here.
-        tone.setMatch (match.valid ? match : engine::MatchData {});
-        tone.update();
-        dynamics.setData (solved);
-        dynamics.update();
+        {
+            const juce::ScopedLock sl (matchLock);
+            tone.setMatch (match.valid ? match : engine::MatchData {});
+            tone.update();
+            dynamics.setData (solved);
+            dynamics.update();
+        }
 
-        if (juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread())
+        // A solve that ended a moment ago may still have had the host to tell that the session
+        // had changed. That was the session before this one: the host has just put another in
+        // its place itself, and a project that was only opened has no changes to save.
+        stateChangeToTell.store (false);
+
+        if (onMessageThread())
             updateLatency();
         else
             triggerAsyncUpdate();

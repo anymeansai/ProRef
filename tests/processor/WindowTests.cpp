@@ -6,6 +6,7 @@
 
 #include "TestFramework.h"
 #include "dsp/Dynamic.h"
+#include "processor/PlugIn.h"
 #include "reference/Files.h"
 
 #include "Parameters.h"
@@ -1857,6 +1858,138 @@ PROREF_TEST (windowTakesDroppedFilesAndSlotKeys)
     CHECK (references.waitUntilLoaded (30000));
     pump (50);
     CHECK (references.getSlot (0).file == two && references.getActive() == 0);
+}
+
+PROREF_TEST (windowTellsTheHostWhenTheReferencesChange)
+{
+    // A reference dropped into a slot, another slot chosen, a region marked, LOUDEST, CLEAR:
+    // each changes what the session saves and moves no parameter. The host is told of each, as
+    // it is told of a match, so that a project that was given a reference is one it offers to
+    // save. What the plug-in does with a reference by itself tells the host nothing: reading
+    // the file, reading it again at another rate, measuring it, and a session restored.
+    Window w;
+    plugin::HostNotices notices (w.processor);
+    auto* panel = w.panel();
+    auto* wave = w.waveform();
+    auto& references = w.processor.getReferences();
+    using Status = reference::ReferenceLibrary::Status;
+    CHECK (panel != nullptr && wave != nullptr);
+
+    if (panel == nullptr || wave == nullptr)
+        return;
+
+    juce::MemoryBlock fresh;
+    w.processor.getStateInformation (fresh);
+
+    const auto one = w.temp.file ("one.wav"), two = w.temp.file ("two.wav"), text = w.temp.file ("notes.txt");
+    CHECK (files::write (one, noise (30.0, 1, 0.2), rate));
+    CHECK (files::write (two, noise (30.0, 2, 0.2), rate));
+    text.replaceWithText ("not audio");
+
+    // What the plug-in then does by itself: the file is read, and a third of a second after it
+    // was last touched its dynamics are measured and kept with the slot. Asked until they are.
+    const auto settled = [&references]
+    {
+        const auto deadline = juce::Time::getMillisecondCounter() + 30000u;
+
+        while (references.getSlot (references.getActive()).status == Status::loading
+               || (references.getActiveAudio() != nullptr && ! references.getDynamicsTake().dynamics.valid))
+        {
+            if (juce::Time::getMillisecondCounter() > deadline)
+                return false;
+
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
+        }
+
+        return plugin::deliverMessages();
+    };
+
+    // Nothing has happened yet, and something that is no audio file changes nothing.
+    panel->filesDropped ({ text.getFullPathName() }, 10, 10);
+    CHECK (settled());
+    CHECK (notices.take() == 0);
+
+    // A file dropped on the window: told, once. Reading and measuring it: not.
+    panel->filesDropped ({ one.getFullPathName() }, 10, 10);
+    CHECK (notices.take() == 1);
+    CHECK (settled());
+    CHECK (references.getSlot (0).status == Status::ready && references.getDynamicsTake().dynamics.valid);
+    CHECK (notices.take() == 0);
+
+    // Two at once are one thing the user did.
+    panel->filesDropped ({ one.getFullPathName(), two.getFullPathName() }, 10, 10);
+    CHECK (notices.take() == 1);
+    CHECK (settled());
+    CHECK (references.getSlot (1).status != Status::empty && references.getActive() == 0);
+    CHECK (notices.take() == 0);
+
+    // Another slot, by its key and by its number: told. The slot that is the active one already: not.
+    w.click (Panel::slotIdPrefix + juce::String (2));
+    CHECK (references.getActive() == 1);
+    CHECK (notices.take() == 1);
+    w.click (Panel::slotIdPrefix + juce::String (2));
+    CHECK (notices.take() == 0);
+    CHECK (pressKey (w, '1'));
+    CHECK (references.getActive() == 0);
+    CHECK (notices.take() == 1);
+    CHECK (pressKey (w, '1'));
+    CHECK (notices.take() == 0);
+    CHECK (settled());
+    CHECK (notices.take() == 0);
+
+    // A region marked on the waveform, moved with the keys, and LOUDEST.
+    drag (*wave, wave->xOfTime (5.0), wave->xOfTime (20.0));
+    CHECK_NEAR (w.region().start, 5.0, 0.2);
+    CHECK (notices.take() >= 1);
+    CHECK (wave->keyPressed (juce::KeyPress (juce::KeyPress::rightKey)));
+    pump (30);
+    CHECK_NEAR (w.region().start, 6.0, 0.2);
+    CHECK (notices.take() == 1);
+    CHECK (wave->keyPressed (juce::KeyPress (juce::KeyPress::homeKey)));
+    pump (30);
+    CHECK (notices.take() == 1);
+    w.click (Panel::findLoudestId);
+    CHECK_NEAR (w.region().end - w.region().start, 20.0, 0.3);
+    CHECK (notices.take() == 1);
+    CHECK (settled());
+    CHECK (notices.take() == 0);
+
+    // The host prepares for another rate, and the file is read again: nothing of the session
+    // has changed.
+    const auto before = w.processor.getReferences().getSlot (0).region;
+    w.processor.prepareToPlay (44100.0, 512);
+    CHECK (references.waitUntilLoaded (30000));
+    w.processor.prepareToPlay (rate, 512);
+    CHECK (references.waitUntilLoaded (30000));
+    CHECK (settled());
+    CHECK (reference::sameRegion (w.processor.getReferences().getSlot (0).region, before));
+    CHECK (notices.take() == 0);
+
+    // The host restores the session as it is, and as it was before there was a reference.
+    juce::MemoryBlock withReferences;
+    w.processor.getStateInformation (withReferences);
+
+    for (const auto* state : { &withReferences, &fresh, &withReferences })
+    {
+        w.processor.setStateInformation (state->getData(), static_cast<int> (state->getSize()));
+        CHECK (references.waitUntilLoaded (30000));
+        CHECK (settled());
+        pump (50);
+        CHECK ((references.getSlot (0).status != Status::empty) == (state == &withReferences));
+        CHECK_MSG (notices.stateChanges.load() == 0, "a restore told the host " << notices.stateChanges.load() << " times that the session had changed");
+    }
+
+    // CLEAR: told. With nothing in the slot its key is grey, and the waveform ignores the mouse.
+    w.click (Panel::clearId);
+    CHECK (references.getSlot (0).status == Status::empty);
+    CHECK (notices.take() == 1);
+    w.click (Panel::clearId);
+    w.click (Panel::findLoudestId);
+    drag (*wave, 100.0f, 300.0f);
+    CHECK (settled());
+    CHECK (notices.take() == 0);
+
+    CHECK (notices.fromOtherThreads.load() == 0);
 }
 
 PROREF_TEST (windowOpensAndClosesWhileAudioRuns)

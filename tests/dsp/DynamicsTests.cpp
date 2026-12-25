@@ -1563,6 +1563,86 @@ PROREF_TEST (levelsAreMeasuredAgainstTheBandsOwnMean)
     }
 }
 
+PROREF_TEST (theMatchIsTheSameAtEveryLevel)
+{
+    // Which windows count must not depend on how loud the mix comes into the plug-in, nor on
+    // how loud the reference's file was bounced. The stepped noise of the test above cannot
+    // tell: at neither of its gains does a band come near a gate. This mix can: its top band
+    // lies near -38 dBFS and dies away by 60 dB four times a second, so its windows lie on
+    // both sides of any gate there is. (With a gate fixed at -70 dBFS the top band's curve
+    // came out 9 dB apart between this mix and the same 12 dB up, and 2.9 dB from a copy of
+    // itself 6 dB down.)
+    const auto mix = dynamic::bedWithHats (30.0, 21);
+    const auto reference = dynamic::knownCompressor (mix, 3.0);
+    const auto at = [] (signals::Stereo signal, double gainDb)
+    {
+        signals::scale (signal, signals::dbToGain (gainDb));
+        return signal;
+    };
+
+    const Match base (mix, reference);
+    CHECK (base.solution.valid);
+    CHECK_NEAR (base.solution.bands[3].program.anchorDb[0], -38.0, 1.5);
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        // There is a match to compare: every band is solved, and none is left as it was.
+        const auto& band = base.solution.bands[b];
+        CHECK (! band.thin);
+        CHECK_GREATER (band.distanceBefore, 1.0);
+        CHECK (! isAtUnity (band.program));
+    }
+
+    struct Other
+    {
+        const char* name;
+        double mixDb, fileDb;
+    };
+
+    for (const auto& other : { Other { "my mix 12 dB up", 12.0, 0.0 }, Other { "my mix 34 dB down", -34.0, 0.0 },
+                               Other { "the reference's file 6 dB down", 0.0, -6.0 } })
+    {
+        const Match match (at (mix, other.mixDb), at (reference, other.fileDb));
+        CHECK (match.solution.valid);
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            const auto& wanted = base.solution.bands[b];
+            const auto& band = match.solution.bands[b];
+            double curveOff = 0.0, makeUpOff = 0.0;
+
+            for (size_t i = 0; i < band.program.curve.size(); ++i)
+                curveOff = std::max (curveOff, std::abs (static_cast<double> (band.program.curve[i]) - static_cast<double> (wanted.program.curve[i])));
+
+            for (size_t split = 0; split < band.program.makeUp.size(); ++split)
+                for (size_t j = 0; j < band.program.makeUp[split].size(); ++j)
+                    makeUpOff = std::max (makeUpOff, std::abs (static_cast<double> (band.program.makeUp[split][j]) - static_cast<double> (wanted.program.makeUp[split][j])));
+
+            CHECK (! band.thin);
+            CHECK_MSG (curveOff <= 0.05, other.name << ", band " << b + 1 << ": the curve is " << curveOff << " dB from the one at the first level (limit 0.05)");
+            CHECK_MSG (makeUpOff <= 0.05, other.name << ", band " << b + 1 << ": the make-up is " << makeUpOff << " dB from the one at the first level (limit 0.05)");
+            CHECK_NEAR (band.program.exponent, wanted.program.exponent, 0.01);
+            CHECK_NEAR (band.program.anchorDb[0] - wanted.program.anchorDb[0], other.mixDb, 0.05);
+            CHECK_NEAR (band.program.anchorDb[1] - wanted.program.anchorDb[1], other.mixDb, 0.05);
+            CHECK_NEAR (band.distanceBefore, wanted.distanceBefore, 0.05);
+            CHECK_NEAR (band.distanceAfter, wanted.distanceAfter, 0.05);
+            CHECK_NEAR (band.seconds, wanted.seconds, 0.1);
+        }
+    }
+
+    // And my mix against a copy of itself 6 dB down is my mix against itself: nothing to do.
+    const Match toItself (mix, at (mix, -6.0));
+    CHECK (toItself.solution.valid && ! toItself.solution.mineThin);
+
+    for (size_t b = 0; b < numBands; ++b)
+    {
+        const auto& band = toItself.solution.bands[b];
+        CHECK (! band.thin);
+        CHECK (isAtUnity (band.program));
+        CHECK_MSG (band.distanceBefore <= 0.05f, "band " << b + 1 << ": the same audio 6 dB down is " << band.distanceBefore << " dB from itself (limit 0.05)");
+    }
+}
+
 PROREF_TEST (silenceIsLeftOutOfTheLevels)
 {
     // 40 s of which half is silence, with hiss at -90 dBFS all the way through.

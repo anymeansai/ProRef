@@ -457,6 +457,104 @@ inline signals::Stereo dynamicProgram (double seconds, std::uint32_t seed, doubl
     return signal;
 }
 
+/** Music whose top band is quiet and full of pauses while the rest never stops: a bass line and
+    noise up to 2.5 kHz whose level steps within 8 dB, and above 7 kHz a hat every quarter of a
+    second that dies away by 60 dB before the next. The top band's own level is near -38 dBFS,
+    and its windows lie anywhere from there to 50 dB under it: which of them count is what a
+    gate decides. The whole stays within 15 dB of its own level, so nothing of it is silence at
+    any gain a test gives it.
+*/
+inline signals::Stereo bedWithHats (double seconds, std::uint32_t seed, double rate = 48000.0)
+{
+    const auto count = static_cast<int> (std::lround (seconds * rate));
+    const auto sections = sectionsFor (count, rate, seed);
+    const auto envelope = envelopeOf (sections, count, rate);
+
+    auto signal = WholeSpectrum (measure::programNoise (count, seed), rate).filtered ([] (double hz) { return hz < 150.0 || hz > 2500.0 ? 0.0 : 1.0; });
+    const auto hats = WholeSpectrum (signals::noise (count, seed + 1, 1.0), rate).filtered ([] (double hz) { return hz < 7000.0 ? 0.0 : 1.0; });
+
+    const auto every = static_cast<int> (std::lround (0.25 * rate));
+    const auto hatLevel = signals::dbToGain (-24.0);
+    double phase = 0.0;
+    int n = 0;
+
+    for (const auto& section : sections)
+    {
+        for (int i = 0; i < section.length && n < count; ++i, ++n)
+        {
+            const auto index = static_cast<size_t> (n);
+            const auto bass = 0.35 * std::sin (phase);
+            const auto bed = std::cbrt (envelope[index]);           // the sections' 24 dB brought within 8
+            const auto hat = hatLevel * signals::dbToGain (-60.0 * (n % every) / every);
+            signal.left[index] = static_cast<float> (bed * (signal.left[index] + bass) + hat * hats.left[index]);
+            signal.right[index] = static_cast<float> (bed * (signal.right[index] + bass) + hat * hats.right[index]);
+            phase = std::fmod (phase + 2.0 * signals::pi * section.note / rate, 2.0 * signals::pi);
+        }
+    }
+
+    return signal;
+}
+
+/** Music whose kick and bass lie across the 120 Hz crossover, which is where most music has
+    them: the plan's signal (dynamicProgram: a low note, and noise from 150 Hz up, stepping
+    within 24 dB) at half its level, its note given four overtones (82 to 310 Hz with the four
+    notes there are), and a kick every half second whose pitch falls from 163 Hz to 48 Hz as it
+    dies away, every other one softer. The low band and the one above it then each hold a part
+    of the same two instruments, and no gain that a band is given can be given to one band's
+    part alone.
+*/
+inline signals::Stereo kickAndBass (double seconds, std::uint32_t seed, double rate = 48000.0)
+{
+    const auto count = static_cast<int> (std::lround (seconds * rate));
+    const auto sections = sectionsFor (count, rate, seed);
+    const auto envelope = envelopeOf (sections, count, rate);
+
+    auto signal = dynamicProgram (seconds, seed, rate);
+    std::vector<double> low (static_cast<size_t> (count), 0.0);
+
+    // The note's overtones, each a part of its number and in step with the note from the start.
+    constexpr int overtones = 4;
+    double phase = 0.0;
+    int n = 0;
+
+    for (const auto& section : sections)
+    {
+        for (int i = 0; i < section.length && n < count; ++i, ++n)
+        {
+            for (int k = 2; k <= overtones + 1; ++k)
+                low[static_cast<size_t> (n)] += envelope[static_cast<size_t> (n)] * 0.35 / k * std::sin (k * phase);
+
+            phase = std::fmod (phase + 2.0 * signals::pi * section.note / rate, 2.0 * signals::pi);
+        }
+    }
+
+    // The kick: 0.42 s of a sine falling in pitch, in over a millisecond and gone 60 dB down.
+    const auto every = static_cast<int> (std::lround (0.5 * rate));
+    const auto length = static_cast<int> (std::lround (0.42 * rate));
+
+    for (int start = 0, hit = 0; start < count; start += every, ++hit)
+    {
+        const auto velocity = hit % 2 == 0 ? 0.9 : 0.55;
+        double turn = 0.0;
+
+        for (int i = 0; i < length && start + i < count; ++i)
+        {
+            const auto t = static_cast<double> (i) / rate;
+            turn += 2.0 * signals::pi * (48.0 + 115.0 * std::exp (-t / 0.026)) / rate;
+            const auto shape = std::exp (-t / 0.061) * std::min (1.0, t / 0.0012);
+            low[static_cast<size_t> (start + i)] += velocity * shape * std::sin (turn);
+        }
+    }
+
+    for (size_t i = 0; i < low.size(); ++i)
+    {
+        signal.left[i] = static_cast<float> (0.5 * (signal.left[i] + low[i]));
+        signal.right[i] = static_cast<float> (0.5 * (signal.right[i] + low[i]));
+    }
+
+    return signal;
+}
+
 /** A held note, three ways, each with every harmonic up to 20 kHz and no more (so that nothing
     folds back), on both channels alike and with a peak of about `peak`. What they are for: in
     the bands above its fundamental a low note is one burst for each of its periods, and a gain

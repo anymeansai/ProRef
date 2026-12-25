@@ -102,8 +102,18 @@ public:
                    std::function<void (const ReferenceTake&, const dsp::ReferenceDynamics&)> keepReference);
     ~DynamicsMatch() override;
 
-    /** Stops the module's thread and whatever it was solving. For its owner's destructor. */
+    /** Stops the module's thread and whatever it was solving: onDataChange is not called again.
+        For its owner's destructor.
+    */
     void shutdown();
+
+    /** Called when the match itself has become another without anybody having called in for
+        it: a solve has ended and its answer is kept, or it has ended without one and the
+        dynamics of another reference went with it. On whichever thread did the solving, with
+        none of the module's locks held. (What a caller does to the match with startMatch,
+        cannotMatch, clearMatch or setData, the caller knows of.)
+    */
+    std::function<void()> onDataChange;
 
     /** Before audio starts, and whenever the sample rate changes. The match is kept; a solve
         that was running is not (my mix as it was captured is gone with the old rate), and the
@@ -133,6 +143,14 @@ public:
 
     DynamicsData getData() const;
     DynamicsView getView() const;
+
+    /** The match as a session is to save it. While a press of MATCH for another reference or
+        region has still to be answered, the EQ is that reference's already and the dynamics
+        held here are not: saved together, the two would come back as a pair that was never
+        pressed. Then this gives none. (Call update() first: a solve that can be finished is,
+        and what is left waiting is one whose reference is still being read from its file.)
+    */
+    DynamicsData getDataForState() const;
 
     /** Finishes whatever is pending, on the calling thread: a solve that MATCH started, and the
         program for the band engine. The module's own thread does both by itself; this is for
@@ -195,7 +213,7 @@ private:
     void fail (const Job&, DynamicsView::Note);
     void abandon (const Job&);
     bool isCancelled (const Job&) const noexcept;
-    void forget (DynamicsView::Note, const juce::String& hash, reference::Region);  // with dataLock held
+    bool forget (DynamicsView::Note, const juce::String& hash, reference::Region);  // with dataLock held; true if a match went
     void showData();                            // with dataLock held
 
     static dsp::ReferenceDynamics measure (const ReferenceTake&, const std::function<bool()>& shouldStop);
@@ -224,6 +242,8 @@ private:
     DynamicsData data;
     DynamicsView view;
     Job pending;
+    juce::String askedHash;                     // what MATCH was last pressed for: while the view says
+    reference::Region askedRegion;              //   `solving`, that press has still to be answered
     int dataSerial = 0;                         // goes up whenever the program has to be made again
     std::atomic<int> cancelSerial { 0 };
 

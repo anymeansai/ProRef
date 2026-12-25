@@ -155,6 +155,14 @@ private:
     void chooseFile();
     void setListening (bool toB);
 
+    // What the user does to the references. Each changes what the session saves, and tells the
+    // host so (Processor::noteStateChange) when it has changed anything.
+    void chooseSlot (int slot);
+    void changeRegion (reference::Region);
+    void findLoudest();
+    void clearSlot();
+    void loadInto (int slot, const juce::File&);
+
     Skin& skin;
     Processor& processor;
 

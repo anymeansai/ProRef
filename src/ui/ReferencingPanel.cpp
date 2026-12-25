@@ -234,12 +234,12 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
         auto* key = slotKeys.add (new KeyButton (skin, juce::String (i + 1)));
         key->setComponentID (slotIdPrefix + juce::String (i + 1));
         key->setExplicitFocusOrder (order++);
-        key->onClick = [this, i] { processor.getReferences().setActive (i); };
+        key->onClick = [this, i] { chooseSlot (i); };
         addAndMakeVisible (key);
     }
 
     add (waveform, waveformId);
-    waveform.onRegionChange = [this] (reference::Region region) { processor.getReferences().setRegion (activeIndex, region); };
+    waveform.onRegionChange = [this] (reference::Region region) { changeRegion (region); };
     waveform.onSeek = [this] (double seconds)
     {
         if (const auto audio = processor.getReferences().getActiveAudio())
@@ -264,7 +264,7 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
     loudestKey.setTitle ("Find the loudest part");
     loudestKey.setTooltip ("Put the region on the reference's loudest twenty seconds: usually the chorus.");
     loudestKey.setHelpText (loudestKey.getTooltip());
-    loudestKey.onClick = [this] { processor.getReferences().findLoudest(); };
+    loudestKey.onClick = [this] { findLoudest(); };
 
     add (loadKey, loadId);
     loadKey.setTitle ("Load a reference");
@@ -276,7 +276,7 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
     clearKey.setTitle ("Clear this slot");
     clearKey.setTooltip ("Take the reference out of this slot.");
     clearKey.setHelpText (clearKey.getTooltip());
-    clearKey.onClick = [this] { processor.getReferences().clear (activeIndex); };
+    clearKey.onClick = [this] { clearSlot(); };
 
     //==============================================================================
     // The meters and the trim.
@@ -926,7 +926,7 @@ bool ReferencingPanel::handleKey (const juce::KeyPress& key)
 
     if (character >= '1' && character < '1' + reference::ReferenceLibrary::numSlots)
     {
-        processor.getReferences().setActive (static_cast<int> (character - '1'));
+        chooseSlot (static_cast<int> (character - '1'));
         return true;
     }
 
@@ -956,8 +956,60 @@ void ReferencingPanel::chooseFile()
                               const auto file = fc.getResult();
 
                               if (safe != nullptr && file != juce::File())
-                                  safe->processor.getReferences().load (slot, file);
+                                  safe->loadInto (slot, file);
                           });
+}
+
+//==============================================================================
+void ReferencingPanel::chooseSlot (int slot)
+{
+    auto& references = processor.getReferences();
+
+    if (slot == references.getActive())
+        return;
+
+    references.setActive (slot);
+    processor.noteStateChange();
+}
+
+void ReferencingPanel::changeRegion (reference::Region region)
+{
+    auto& references = processor.getReferences();
+
+    if (references.getSlot (activeIndex).status == Status::empty)
+        return;
+
+    references.setRegion (activeIndex, region);
+    processor.noteStateChange();
+}
+
+void ReferencingPanel::findLoudest()
+{
+    auto& references = processor.getReferences();
+
+    // (It looks through the reference as it is in memory: without that it does nothing.)
+    if (references.getActiveAudio() == nullptr)
+        return;
+
+    references.findLoudest();
+    processor.noteStateChange();
+}
+
+void ReferencingPanel::clearSlot()
+{
+    auto& references = processor.getReferences();
+
+    if (references.getSlot (activeIndex).status == Status::empty)
+        return;
+
+    references.clear (activeIndex);
+    processor.noteStateChange();
+}
+
+void ReferencingPanel::loadInto (int slot, const juce::File& file)
+{
+    processor.getReferences().load (slot, file);
+    processor.noteStateChange();
 }
 
 bool ReferencingPanel::isInterestedInFileDrag (const juce::StringArray& files)
@@ -1020,6 +1072,9 @@ void ReferencingPanel::filesDropped (const juce::StringArray& files, int, int)
 
     if (placed > 1)
         references.setActive (first);
+
+    if (placed > 0)
+        processor.noteStateChange();
 }
 
 } // namespace proref::ui

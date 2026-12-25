@@ -104,7 +104,10 @@ PROREF_TEST (shellIsStereoOnly)
     CHECK (! supports (stereo, mono));
     CHECK (! supports (juce::AudioChannelSet::create5point1(), juce::AudioChannelSet::create5point1()));
     CHECK (! p.acceptsMidi() && ! p.producesMidi());
-    CHECK (juce::exactlyEqual (p.getTailLengthSeconds(), 0.0));
+
+    // What still comes out after the input has stopped, with a match in place, is over within
+    // this (DynamicsMatchTests: theTailTheHostIsToldCoversWhatStillComesOut).
+    CHECK (juce::exactlyEqual (p.getTailLengthSeconds(), 0.3));
 }
 
 PROREF_TEST (shellPassesAudioBitForBitAtEveryRateAndBlockSize)

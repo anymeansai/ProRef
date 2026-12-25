@@ -5,8 +5,9 @@
 // session, with everything that can go wrong with a reference or a saved state on the way
 // (docs/BUILD_PLAN.md, 2.7, 5.4).
 //
-// Nothing here waits for the module's thread: MATCH is followed by update(), which does the same
-// work on the calling thread (or waits for the thread's identical result).
+// Nothing here waits a set time for the module's thread: MATCH is followed by update(), which
+// does the same work on the calling thread (or waits for the thread's identical result), and the
+// few tests that need the thread itself ask until it has got there.
 
 #include "Allocations.h"
 #include "TestFramework.h"
@@ -31,6 +32,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using namespace proref;
@@ -557,6 +559,52 @@ PROREF_TEST (dynamicsMatchKeepsEachBandsLoudness)
                      static_cast<double> (amount), out.louderDb[0], out.louderDb[1], out.louderDb[2], out.louderDb[3],
                      100.0 * std::min ({ out.fall (0), out.fall (1), out.fall (2), out.fall (3) }),
                      100.0 * std::max ({ out.fall (0), out.fall (1), out.fall (2), out.fall (3) }));
+    }
+}
+
+PROREF_TEST (bandsWithInstrumentsAcrossACrossoverStayWithinADecibel)
+{
+    // Each band's own gain leaves that band as loud as it was (the test above: its low note and
+    // its noise lie on either side of 120 Hz, in a band each). Music is not that tidy: a kick
+    // and a bass line lie across that crossover, the bands on either side of it each hold a
+    // part of them, and each part gets its own band's gain. What then comes out measures a
+    // little off band by band, however right each band's own gain is. How far is held here, at
+    // the knob's top and where it opens, in both modes (docs/BUILD_PLAN.md, known limit 5).
+    struct Bound { float amount; bool lowLatency; double limit; };
+    const auto mine = dynamic::kickAndBass (40.0, 11);
+    const auto before = Heard::powersOf (mine);
+
+    Session session (dynamic::knownCompressor (mine, 3.0));
+    auto& p = session.processor;
+    session.play (mine);
+    session.match();
+
+    const auto data = p.getDynamics().getData();
+    CHECK (p.getDynamics().getView().matched && data.valid);
+
+    for (size_t b = 0; b < data.bands.size(); ++b)
+        CHECK_MSG (! data.bands[b].thin && data.bands[b].distanceBefore > 1.0, "band " << b + 1 << " was given nothing to do");
+
+    for (const auto bound : { Bound { 100.0f, false, 1.0 }, Bound { 40.0f, false, 0.4 }, Bound { 100.0f, true, 1.0 }, Bound { 40.0f, true, 0.4 } })
+    {
+        setParameter (p, params::id::latencyMode, bound.lowLatency ? 1.0f : 0.0f);
+        setParameter (p, params::id::dynamicsAmount, bound.amount);
+        settle (p);
+        p.prepareToPlay (rate, 512);
+        heard (p, part (mine, mine.size() - 5 * 48000, 5 * 48000));
+
+        const auto after = Heard::powersOf (heardInStep (p, mine));
+        std::array<double, numBands> louderDb {};
+
+        for (size_t b = 0; b < numBands; ++b)
+        {
+            louderDb[b] = 10.0 * std::log10 (after[b] / before[b]);
+            CHECK_MSG (std::abs (louderDb[b]) <= bound.limit, (bound.lowLatency ? "Low latency" : "Mastering") << ", Amount " << bound.amount << " %, band " << b + 1
+                                                                << " comes out " << louderDb[b] << " dB louder (limit " << bound.limit << ")");
+        }
+
+        std::printf ("    %s, Amount %3.0f %%: with a kick and a bass across 120 Hz the bands come out %+.3f %+.3f %+.3f %+.3f dB louder (limit %.1f)\n",
+                     bound.lowLatency ? "Low latency" : "Mastering  ", static_cast<double> (bound.amount), louderDb[0], louderDb[1], louderDb[2], louderDb[3], bound.limit);
     }
 }
 
@@ -1915,6 +1963,71 @@ PROREF_TEST (silenceInIsSilenceOutWithDynamics)
     }
 }
 
+PROREF_TEST (theTailTheHostIsToldCoversWhatStillComesOut)
+{
+    // Loud music that stops dead, with both halves of a match at work. A host that is told of
+    // no tail stops calling a plug-in whose input has gone silent, and ends a bounce where the
+    // clip ends: what the EQ and the bands still had to give is cut off. Counted from where my
+    // mix ends in the output (its own end, as late as the plug-in is), everything is out within
+    // the tail the host is told: at the lowest rate, where the tree's filters take the longest
+    // to die away, and at 48 kHz, in both modes.
+    auto longest = 0.0;
+
+    for (const auto sampleRate : { 44100.0, 48000.0 })
+    {
+        for (const auto lowLatency : { false, true })
+        {
+            Processor p;
+            p.setStateInformation (toneMatched().state.getData(), static_cast<int> (toneMatched().state.getSize()));
+            setParameter (p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+            setParameter (p, params::id::dynamicsAmount, 100.0f);
+            setParameter (p, params::id::toneAmount, 100.0f);
+            p.setPlayConfigDetails (2, 2, sampleRate, 512);
+            p.prepareToPlay (sampleRate, 512);
+            CHECK (p.getReferences().waitUntilLoaded (30000));
+            settle (p);
+            CHECK (p.getTone().getView().matched && p.getDynamics().getView().matched);
+
+            const auto second = static_cast<int> (sampleRate);
+            const auto music = measure::programNoise (3 * second, 5);
+            const auto output = throughPlugIn (p, joined (music, silence (2 * second)));
+            const auto ended = music.size() + p.getLatencySamples();
+            auto last = -1, lastOver24Bits = -1;
+
+            for (int i = ended; i < output.size(); ++i)
+            {
+                const auto size = std::max (std::abs (output.left[static_cast<size_t> (i)]), std::abs (output.right[static_cast<size_t> (i)]));
+
+                if (size > 0.0f)
+                    last = i - ended;
+
+                if (size > 6.3e-8f)
+                    lastOver24Bits = i - ended;
+            }
+
+            const auto tail = static_cast<double> (last + 1) / sampleRate;
+            longest = std::max (longest, tail);
+
+            // There is one, and the host is told of all of it.
+            CHECK_GREATER (tail, 0.05);
+            CHECK_MSG (tail <= p.getTailLengthSeconds(), sampleRate << " Hz, " << (lowLatency ? "Low latency" : "Mastering") << ": something still comes out " << 1000.0 * tail
+                                                             << " ms after my mix has ended, and the host is told of " << 1000.0 * p.getTailLengthSeconds() << " ms");
+            CHECK (allFinite (output));
+
+            std::printf ("    %5.0f Hz, %s: the last sample over -144 dBFS comes %.1f ms after my mix's end, the last that is not nothing %.1f ms (the host is told %.0f ms)\n",
+                         sampleRate, lowLatency ? "Low latency" : "Mastering  ", 1000.0 * (lastOver24Bits + 1) / sampleRate, 1000.0 * tail, 1000.0 * p.getTailLengthSeconds());
+        }
+    }
+
+    // And no more than it has to be: a host goes on calling a silent plug-in for that long.
+    CHECK_LESS (Processor::tailSeconds, 1.5 * longest);
+
+    // Without a match nothing comes after my mix at all, and the host is told the same tail:
+    // it asks once, before anybody has pressed anything.
+    Processor fresh;
+    CHECK_NEAR (fresh.getTailLengthSeconds(), Processor::tailSeconds, 0.0);
+}
+
 PROREF_TEST (aBounceUsesTheDynamicsAsTheyAre)
 {
     // Offline nothing may lag: MATCH is pressed and the render starts, and the dynamics are in
@@ -2109,6 +2222,372 @@ PROREF_TEST (aNewMatchOrAClearStopsAnOlderSolve)
         std::printf ("    CLEAR MATCH %s: returned after %.1f ms\n",
                      ! underWay ? "before the solver's thread took the press up" : (stillSolving ? "with the solve under way" : "as the solve ended"), took);
     }
+}
+
+PROREF_TEST (aSessionSavedWhileTheDynamicsAreSolvedHoldsOnePressOfMatch)
+{
+    // Matched to one reference; then MATCH to another, and before its dynamics are solved the
+    // host saves the session (the user's save, or an autosave: it is a second or so that the
+    // solver takes). The EQ is the second reference's from the moment of the press. What is
+    // saved is that press: its EQ and its dynamics, which the save waits for, and never its EQ
+    // with the dynamics of the first, which nobody ever pressed and which would come back as
+    // that pair for good.
+    const auto& m = material();
+
+    Session session (m.reference);
+    auto& p = session.processor;
+    session.addSecond (dynamic::steppedNoise (15.0, 31));
+    const auto hashOf = [&p] (int slot) { return p.getReferences().getSlot (slot).hash; };
+    const auto nameOf = [&p] (int slot) { return p.getReferences().getSlot (slot).name; };
+    CHECK (hashOf (0).isNotEmpty() && hashOf (1).isNotEmpty() && hashOf (0) != hashOf (1));
+
+    session.play (part (m.mine, 0, 15 * 48000));
+
+    // Back and forth between the two, each press saved at once: while it still waits for the
+    // solver's thread, and with that thread in the middle of solving it.
+    int active = 1;
+
+    for (const auto underWay : { false, true, false, true })
+    {
+        // Where the session stands before the press: matched to the other reference, both halves.
+        const auto other = 1 - active;
+        p.getReferences().setActive (other);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        session.match();
+        CHECK (p.getDynamics().getData().referenceHash == hashOf (other));
+
+        p.getReferences().setActive (active);
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+        CHECK (p.getDynamics().getView().solving);
+        CHECK (p.getDynamics().getData().referenceHash == hashOf (other));
+
+        if (underWay)
+            CHECK (playUntilTheSolverHasReadMyMix (p, m.mine));
+
+        const auto stillSolving = p.getDynamics().getView().solving;
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        const auto state = saved (p);
+        const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+
+        // The plug-in that was saved has its answer by now, and that is what was saved.
+        const auto view = p.getDynamics().getView();
+        const auto kept = p.getDynamics().getData();
+        CHECK (! view.solving && view.matched && view.note == Note::none);
+        CHECK (kept.valid && kept.referenceHash == hashOf (active));
+
+        const auto q = restored (state);
+        const auto tone = q->getTone().getMatch();
+        const auto loaded = q->getDynamics().getData();
+        CHECK_MSG (tone.valid && tone.referenceName == nameOf (active), "the EQ that was saved is matched to \"" << tone.referenceName << "\"");
+        CHECK_MSG (loaded.valid && loaded.referenceHash == hashOf (active), "the dynamics that were saved are those of \"" << loaded.referenceName
+                                                                              << "\", beside an EQ matched to \"" << tone.referenceName << "\"");
+        CHECK (sameData (loaded, kept));
+        CHECK (q->getDynamics().getView().referenceName == nameOf (active));
+
+        std::printf ("    saved %s: the save took %.0f ms and holds the EQ and the dynamics of \"%s\"\n",
+                     ! underWay ? "before the solver's thread took the press up" : (stillSolving ? "with the solve under way" : "as the solve ended"),
+                     took, nameOf (active).toRawUTF8());
+        active = other;
+    }
+
+    // A press whose reference is still being read from its file: nobody knows how long that
+    // takes, and a save does not wait for it. Then the EQ is saved without dynamics (those held
+    // are another reference's), and the session opens with the EQ alone. The second reference
+    // gets a region here that was never measured, so its dynamics need the audio; whether the
+    // file is still being read when the save comes is the machine's affair, and either way the
+    // pair that nobody pressed is not what is saved.
+    p.getReferences().setActive (1);
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+    p.getReferences().setRegion (1, { 2.0, 12.0 });
+    p.getReferences().setActive (0);
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+    session.match();
+    CHECK (p.getDynamics().getData().referenceHash == hashOf (0));
+
+    p.getReferences().setActive (1);
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+
+    const auto before = juce::Time::getMillisecondCounterHiRes();
+    const auto state = saved (p);
+    const auto took = juce::Time::getMillisecondCounterHiRes() - before;
+    const auto stillReading = p.getReferences().getSlot (1).status == reference::ReferenceLibrary::Status::loading;
+    const auto waiting = p.getDynamics().getView().solving;
+
+    const auto q = restored (state);
+    const auto tone = q->getTone().getMatch();
+    const auto loaded = q->getDynamics().getData();
+    CHECK (tone.valid && tone.referenceName == nameOf (1));
+    CHECK_MSG (! loaded.valid || loaded.referenceHash == hashOf (1), "the dynamics that were saved are those of \"" << loaded.referenceName
+                                                                       << "\", beside an EQ matched to \"" << tone.referenceName << "\"");
+
+    // (A save that came back with the file still being read cannot have waited for it.)
+    if (stillReading || waiting)
+        CHECK (! loaded.valid && ! q->getDynamics().getView().matched);
+
+    std::printf ("    saved with the reference %s: the save took %.0f ms and holds the EQ of \"%s\" and %s\n",
+                 stillReading ? "still being read" : "read by then", took, tone.referenceName.toRawUTF8(),
+                 loaded.valid ? "its dynamics" : "no dynamics");
+
+    // The plug-in itself gets its dynamics when the file is in, as it always did.
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+    settle (p);
+    CHECK (p.getDynamics().getData().valid && p.getDynamics().getData().referenceHash == hashOf (1));
+}
+
+PROREF_TEST (aPressWaitingForItsFileSavesNoDynamicsOfAnotherReference)
+{
+    // The same with the module by itself, and a reference of which this test says what it is:
+    // one whose file is still being read for as long as the test likes. The press waits for
+    // it, nobody waits for the press, and what a session would save meanwhile is no dynamics
+    // at all when those held belong to another reference or region. Those that play go on
+    // playing all the while.
+    const auto& held = matched().data;
+    CHECK (held.valid && held.referenceHash.isNotEmpty());
+
+    engine::BandEngine bands;
+    engine::CaptureBuffer capture;
+    juce::CriticalSection takeLock;
+    engine::ReferenceTake take;
+
+    bands.prepare (rate, 512);
+    capture.prepare (rate);
+
+    const auto mine = part (material().mine, 0, 12 * 48000);
+
+    for (int start = 0; start < mine.size(); start += 4800)
+        capture.write (mine.left.data() + start, mine.right.data() + start, 4800);
+
+    DynamicsMatch module (bands, capture,
+                          [] { return engine::ToneState {}; },
+                          [&takeLock, &take]
+                          {
+                              const juce::ScopedLock sl (takeLock);
+                              return take;
+                          },
+                          [] (const engine::ReferenceTake&, const dsp::ReferenceDynamics&) {});
+    module.prepare (rate);
+
+    // The reference there is from here on: this file and region, still being read.
+    const auto readingStill = [&takeLock, &take] (const juce::String& hash, reference::Region region)
+    {
+        const juce::ScopedLock sl (takeLock);
+        take = {};
+        take.slot = 1;
+        take.loading = true;
+        take.name = "still being read";
+        take.hash = hash;
+        take.region = region;
+    };
+
+    struct Press { const char* what; juce::String hash; reference::Region region; bool saved; };
+    const reference::Region other { 3.0, 9.0 };
+    CHECK (! reference::sameRegion (other, held.region));
+
+    for (const auto& press : { Press { "another reference", "the hash of another file", held.region, false },
+                               Press { "another region of the same reference", held.referenceHash, other, false },
+                               Press { "the same reference and region", held.referenceHash, held.region, true } })
+    {
+        module.setData (held);
+        module.update();
+        CHECK (module.getView().matched && sameData (module.getDataForState(), held));
+
+        readingStill (press.hash, press.region);
+        module.startMatch ("still being read", press.hash, press.region);
+
+        // Whoever calls in is not kept waiting for the file, however often it asks.
+        for (int turn = 0; turn < 3; ++turn)
+        {
+            module.update();
+            const auto view = module.getView();
+            CHECK_MSG (view.solving && view.note == Note::none, press.what);
+            CHECK_MSG (sameData (module.getData(), held), press.what << ": what plays is no longer the match that was there");
+
+            const auto forState = module.getDataForState();
+            CHECK_MSG (forState.valid == press.saved, press.what << ": a session saved now would hold " << (forState.valid ? "the dynamics that are held" : "no dynamics"));
+            CHECK (! forState.valid || sameData (forState, held));
+        }
+
+        // The press is taken back: what is held is what a session saves again.
+        module.setData (held);
+        CHECK (! module.getView().solving && sameData (module.getDataForState(), held));
+    }
+
+    // And with nothing held there is nothing to save, waiting or not.
+    module.clearMatch();
+    readingStill ("the hash of another file", held.region);
+    module.startMatch ("still being read", "the hash of another file", held.region);
+    module.update();
+    CHECK (module.getView().solving && ! module.getDataForState().valid && ! module.getData().valid);
+    module.clearMatch();
+    CHECK (! module.getView().solving);
+}
+
+PROREF_TEST (hostIsToldWhenTheMatchChanges)
+{
+    // A host asks whether to save a project by what its plug-ins have told it. A match is no
+    // parameter: MATCH, the dynamics that arrive a second later from the solver's thread, and
+    // CLEAR MATCH each change what the session saves, and each is told, on the message thread.
+    // A session being restored is the host's own doing and is told nothing: a project that
+    // was only opened is not one with changes to save.
+    const auto& m = material();
+    Session session (m.reference);
+    auto& p = session.processor;
+    HostNotices notices (p);
+
+    // Nothing to match from yet: nothing has changed, and nothing is told.
+    CHECK (p.matchNow() == Processor::MatchOutcome::needsAudio);
+    p.clearMatch();
+    session.play (part (m.mine, 0, 12 * 48000));
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 0);
+
+    // MATCH: the EQ is made, and told at once. The dynamics are left to the solver's own thread
+    // here, as in a session: told when they are there, by way of the message thread. (This
+    // once that thread is waited for: the message loop runs until it has told, or half a
+    // minute has gone by. Never for a set time.)
+    const auto empty = saved (p);
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+    CHECK (notices.take() == 1);
+
+    const auto deadline = juce::Time::getMillisecondCounter() + 30000u;
+
+    while (notices.stateChanges.load() == 0 && juce::Time::getMillisecondCounter() < deadline)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (2);
+
+    CHECK (p.getDynamics().getData().valid && ! p.getDynamics().getView().solving);
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 1);
+    const auto matchedState = saved (p);
+    CHECK (empty.getSize() < matchedState.getSize());
+
+    // The same with the solve finished on this thread (a bounce, a save): it is still told
+    // through the message thread's queue, never from inside the call that finished it.
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+    CHECK (notices.take() == 1);
+    settle (p);
+    CHECK (p.getDynamics().getData().valid);
+    CHECK (notices.stateChanges.load() == 0);
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 1);
+
+    // A knob is a parameter, and the host hears of those by itself.
+    setParameter (p, params::id::dynamicsAmount, 77.0f);
+    setParameter (p, params::id::latencyMode, 1.0f);
+    settle (p);
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 0);
+
+    // CLEAR MATCH: told. Again, with nothing left to clear: not.
+    p.clearMatch();
+    CHECK (notices.take() == 1);
+    p.clearMatch();
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 0);
+
+    // The host restores a session, with a match in it and with none; and once in the middle of
+    // a solve, which the restore stops. Nothing is told.
+    for (const auto* state : { &matchedState, &empty, &matchedState })
+    {
+        p.setStateInformation (state->getData(), static_cast<int> (state->getSize()));
+        CHECK (p.getReferences().waitUntilLoaded (30000));
+        settle (p);
+        CHECK (deliverMessages());
+        CHECK (p.getDynamics().getView().matched == (state == &matchedState));
+        CHECK_MSG (notices.stateChanges.load() == 0, "a restore told the host " << notices.stateChanges.load() << " times that the session had changed");
+    }
+
+    session.play (part (m.mine, 12 * 48000, 12 * 48000));
+    CHECK (p.matchNow() == Processor::MatchOutcome::matched);
+    CHECK (notices.take() == 1);
+    CHECK (p.getDynamics().getView().solving);
+    p.setStateInformation (empty.getData(), static_cast<int> (empty.getSize()));
+    CHECK (p.getReferences().waitUntilLoaded (30000));
+    settle (p);
+    CHECK (deliverMessages());
+    CHECK (! p.getDynamics().getView().matched && ! p.getDynamics().getView().solving);
+    CHECK (notices.take() == 0);
+
+    // The host was never told from any thread but the message thread.
+    CHECK (notices.fromOtherThreads.load() == 0);
+}
+
+PROREF_TEST (hostIsToldWhenASolveEndsWithoutDynamics)
+{
+    // Matched to one reference; then MATCH to another whose file is gone and whose levels were
+    // never measured. The press is told (the EQ is the second's now). A moment later the solver
+    // finds that it cannot match the dynamics, and those of the first go: the session saves
+    // something else again, and the host is told again. With no dynamics to lose, it is not.
+    const auto& m = material();
+
+    Session session (m.reference);
+    auto& first = session.processor;
+    const auto other = session.addSecond (dynamic::steppedNoise (15.0, 31));
+    first.getReferences().setActive (0);
+    CHECK (first.getReferences().waitUntilLoaded (30000));
+    session.play (part (m.mine, 0, 15 * 48000));
+    session.match();
+
+    const auto xml = xmlOf (saved (first));
+    CHECK (xml != nullptr);
+
+    if (xml == nullptr)
+        return;
+
+    forgetReferenceDynamics (*xml);
+    CHECK (other.moveFileTo (session.temp.file ("moved away.wav")));
+
+    const auto p = restored (stateOf (*xml));
+    HostNotices notices (*p);
+    CHECK (p->getDynamics().getView().matched);
+    p->getReferences().setActive (1);
+    CHECK (p->getReferences().waitUntilLoaded (30000));
+    heard (*p, part (m.mine, 25 * 48000, 12 * 48000));
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 0);
+
+    for (const auto hadDynamics : { true, false })
+    {
+        CHECK (p->getDynamics().getData().valid == hadDynamics);
+        CHECK (p->matchNow() == Processor::MatchOutcome::matched);
+        CHECK (notices.take() == 1);
+
+        settle (*p);
+        CHECK (! p->getDynamics().getData().valid);
+        CHECK (p->getDynamics().getView().note == Note::needsReferenceAudio);
+        CHECK (notices.stateChanges.load() == 0);
+        CHECK (deliverMessages());
+        CHECK_MSG (notices.take() == (hadDynamics ? 1 : 0), "with " << (hadDynamics ? "dynamics" : "no dynamics") << " to lose");
+    }
+
+    CHECK (notices.fromOtherThreads.load() == 0);
+}
+
+PROREF_TEST (latencyIsRightWhenTheHostPreparesOnAThreadOfItsOwn)
+{
+    // Some hosts prepare a plug-in from a thread that is not the message thread. The message
+    // thread may be in the middle of telling the host the latency just then (a latency mode
+    // that changed, a session restored from another thread): it has read the rate from before,
+    // and what it tells the host last is the latency at that rate. So a prepare from another
+    // thread has the message thread tell it once more, for the rate that stands.
+    Processor p;
+    p.setPlayConfigDetails (2, 2, 48000.0, 512);
+    p.prepareToPlay (48000.0, 512);
+    CHECK (p.getLatencySamples() == late);
+
+    std::thread host ([&p]
+    {
+        p.setPlayConfigDetails (2, 2, 96000.0, 512);
+        p.prepareToPlay (96000.0, 512);
+    });
+
+    host.join();
+    CHECK (p.getLatencySamples() == 12286);
+
+    // The update that had read 48 kHz comes in last.
+    p.setLatencySamples (late);
+    CHECK (deliverMessages());
+    CHECK_MSG (p.getLatencySamples() == 12286, "at 96 kHz the host is left with a latency of " << p.getLatencySamples());
 }
 
 PROREF_TEST (dynamicsFollowAToneChangeWithoutANewMatch)

@@ -143,6 +143,13 @@ void Analysis::run()
 
 void Analysis::drain()
 {
+    // Numbers too small to be normal are nothing, here as on the audio thread. The taps hand
+    // this thread the samples as they came, and a tail dying away ahead of the plug-in passes
+    // through such numbers for seconds: left as they are, the meter, the framers and the trace
+    // take ten to sixty times as long over them (a fifth of a core at 48 kHz and two fifths at
+    // 192 kHz, for a thread that takes under 2 % with music). Here and not in run(), so that
+    // whoever else calls this measures the same.
+    const juce::ScopedNoDenormals noDenormals;
     const juce::ScopedLock sl (stateLock);
 
     if (sampleRate <= 0.0)

@@ -3,7 +3,8 @@
 // out, nothing is written while a reader holds it, a hold from before a prepare can do no harm,
 // what is kept does not depend on how it was fed, the plug-in fills it with its input as it
 // arrived, and where the queue from the audio thread had to drop samples the two sides are joined
-// by a fade at that very place (docs/BUILD_PLAN.md, 1.5).
+// by a fade at that very place (docs/BUILD_PLAN.md, 1.5). And the thread that fills it, which
+// measures everything else as well, makes nothing of numbers too small to be normal.
 
 #include "Allocations.h"
 #include "TestFramework.h"
@@ -1344,4 +1345,71 @@ PROREF_TEST (captureHasNoCutWhenTheAudioThreadOutrunsTheAnalysis)
     CHECK (notMirrored == 0);
     std::printf ("    %lld samples played while the capture took %lld: %d joins, each a fade, and %d cuts\n",
                  static_cast<long long> (played), static_cast<long long> (hold.count), joins, cuts);
+}
+
+PROREF_TEST (measuringCostsNoMoreWhenTheInputIsTooSmallToBeNormal)
+{
+    // A reverb's tail dying away ahead of the plug-in, or the trace of noise that some plug-ins
+    // add: the input is then no silence but numbers too small to be normal, for seconds on end
+    // or for good. A processor that has not been told to make nothing of them takes ten to
+    // sixty times as long over each. The audio thread is told, and so is the measuring, on
+    // whichever thread it is done: here on this one, which is told nothing by anybody, as the
+    // analysis thread is not. A second of such an input then costs the measuring no more than
+    // a second of music does.
+    Processor p;
+    p.setPlayConfigDetails (2, 2, rate, 512);
+    p.prepareToPlay (rate, 512);
+
+    const auto music = signals::noise (48000, 31, 0.25);
+    auto tiny = signals::noise (48000, 32, 1.0);
+    signals::scale (tiny, 1.0e-38);
+
+    // (Not one sample of it is a normal number, and it is not silence.)
+    int normal = 0, nothing = 0;
+
+    for (const auto x : tiny.left)
+    {
+        normal += std::fpclassify (x) == FP_NORMAL ? 1 : 0;
+        nothing += std::fpclassify (x) == FP_ZERO ? 1 : 0;
+    }
+
+    CHECK (normal == 0 && nothing < 10);
+
+    // How long the measuring takes over a signal that is played through the plug-in, in
+    // milliseconds: the least of eight turns, so that whatever else this machine is doing at
+    // the time counts for nothing.
+    const auto measuring = [&p] (const signals::Stereo& signal)
+    {
+        auto least = std::numeric_limits<double>::max();
+
+        for (int turn = 0; turn < 8; ++turn)
+        {
+            auto buffer = toBuffer (signal);
+            juce::MidiBuffer midi;
+            auto spent = 0.0;
+
+            for (int start = 0; start < buffer.getNumSamples(); start += 512)
+            {
+                juce::AudioBuffer<float> piece (buffer.getArrayOfWritePointers(), 2, start, std::min (512, buffer.getNumSamples() - start));
+                p.processBlock (piece, midi);
+
+                const auto before = juce::Time::getMillisecondCounterHiRes();
+                p.getAnalysis().drain();
+                spent += juce::Time::getMillisecondCounterHiRes() - before;
+            }
+
+            least = std::min (least, spent);
+        }
+
+        return least;
+    };
+
+    const auto withMusic = measuring (music);
+    const auto withTiny = measuring (tiny);
+    CHECK_GREATER (withMusic, 0.0);
+    CHECK_MSG (withTiny <= 4.0 * withMusic, "a second of input too small to be normal takes the measuring " << withTiny << " ms, and a second of music "
+                                                << withMusic << " ms (limit: four times as long)");
+    CHECK (p.getAnalysis().getDroppedSamples() == 0);
+    std::printf ("    the measuring takes %.2f ms over a second of music and %.2f ms over a second of numbers too small to be normal (%.1f times)\n",
+                 withMusic, withTiny, withTiny / withMusic);
 }

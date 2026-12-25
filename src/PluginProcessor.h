@@ -12,6 +12,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <atomic>
 #include <memory>
 
 namespace proref
@@ -69,7 +70,17 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return tailSeconds; }
+
+    /** How long the plug-in can go on sounding after its input has stopped and its latency has
+        passed, in seconds: the second half of the linear-phase EQ and of the band split in
+        Mastering, the minimum-phase EQ and the tree in Low latency. With a match in place the
+        last sample that is not nothing comes 0.280 s after the input's end at the longest (Low
+        latency at 44.1 kHz; 0.135 s in Mastering), and nothing over -144 dBFS after 0.17 s;
+        without a match there is no tail. A host that stops calling a plug-in whose input is
+        silent, or bounces a clip with its tail, goes by this.
+    */
+    static constexpr double tailSeconds = 0.3;
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -134,6 +145,15 @@ public:
     /** Forgets the match, the EQ's and the dynamics': the chain does nothing again. */
     void clearMatch();
 
+    /** Tells the host that what a session saves is no longer what it was, by something that is
+        not a parameter: a match made or cleared, a reference loaded, cleared, chosen or given
+        another region. A host that asks whether to save before it closes a project goes by
+        this. For what the user does; never for a session being restored, which is the host's
+        own doing. From the message thread it is told at once, from any other thread through
+        the message thread.
+    */
+    void noteStateChange();
+
     /** How much of my mix has to have played before a match can be made, in seconds. */
     static constexpr double minimumCaptureSeconds = 3.0;
 
@@ -174,7 +194,13 @@ private:
     engine::ToneMatch tone;
     engine::BandEngine bands;                           // after the EQ in the chain
     engine::DynamicsMatch dynamics;                     // after everything it reads from and gives to
-    double preparedRate = 0.0;
+    std::atomic<double> preparedRate { 0.0 };           // written by whichever thread the host prepares on
+    std::atomic<bool> stateChangeToTell { false };      // the host is to hear of it from the message thread
+
+    // The EQ's match and the dynamics' belong to one press of MATCH: held while the two are
+    // set, and while the two are read to be saved, so that a session never keeps one press's
+    // EQ with another's dynamics.
+    juce::CriticalSection matchLock;
 
     juce::AudioBuffer<float> referenceBuffer;           // the reference, a chunk at a time
     int chunkSize = 512;
