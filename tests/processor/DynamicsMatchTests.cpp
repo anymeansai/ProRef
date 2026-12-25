@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2629,10 +2630,16 @@ PROREF_TEST (waitingForTheAnswerOfAPressHasAnEnd)
     // 2. The host prepares meanwhile, and my mix as it was captured goes first. The solver,
     // let go, finds nothing to read: the press is answered without dynamics for want of my
     // mix, those of the other reference go, and whoever listens is told.
+    //
+    // (The answer is in a moment before whoever listens is told: the solver's thread tells
+    // with none of the data's locks held. update() comes back when that thread is through
+    // with the press, the telling included, and only then is the telling counted. Here and
+    // below.)
     changes.store (0);
     capture.prepare (rate);
     letGo();
     CHECK (module.waitForAnswer (60000));
+    module.update();
 
     auto view = module.getView();
     CHECK (! view.solving && ! view.matched && view.note == Note::needsMyMix);
@@ -2665,6 +2672,7 @@ PROREF_TEST (waitingForTheAnswerOfAPressHasAnEnd)
         answered = module.waitForAnswer (60000);
 
     CHECK (answered);
+    module.update();
 
     view = module.getView();
     const auto data = module.getData();
@@ -2750,8 +2758,11 @@ PROREF_TEST (aSaveNeverKeepsTheHostForAWholeLongSolve)
         }
 
         // The answer, when it comes, is told to the host as after any press, and is saved then.
+        // (The solver's thread sends its word to the message thread a moment after the answer
+        // is in: update() comes back when it has, and then the message loop has it to deliver.)
         CHECK (p.getDynamics().waitForAnswer (120000));
         const auto solved = juce::Time::getMillisecondCounterHiRes() - pressed;
+        p.getDynamics().update();
         CHECK (p.getDynamics().getData().valid);
         CHECK (deliverMessages());
         CHECK (notices.take() == 1);
@@ -3047,6 +3058,167 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     CHECK (deliverMessages());
     CHECK_MSG (p.getLatencySamples() == 12286, "back in Mastering at 96 kHz the host is left with a latency of " << p.getLatencySamples());
     CHECK (told.together.load() == 0);
+    CHECK (! p.hasMessagePending());
+    p.removeListener (&told);
+}
+
+PROREF_TEST (latencyIsRightWhenTheModeGoesAndComesBackAtOnce)
+{
+    // The EQ's thread looks at the latency mode every 15 ms, and asks for the host to be told
+    // when the mode is not the one it last made its filter for. Automation, or a control
+    // surface, can take the mode to the other value and back between two looks, and the
+    // message thread can come by in between for something else (here the session changed, as
+    // when the dynamics of a MATCH arrive): it tells the host the latency of the mode at
+    // that moment. The EQ's thread then finds the mode it has its filter for. By that alone
+    // nobody asked again, and the host kept the other mode's latency for good: at 96 kHz it
+    // was told 0 samples while the plug-in was 12286 late. So a look also asks whenever the
+    // mode is not the one the host was last told a latency for.
+    Processor p;
+    p.setPlayConfigDetails (2, 2, 96000.0, 512);
+    p.prepareToPlay (96000.0, 512);
+    CHECK (deliverMessages());
+    CHECK (p.getLatencySamples() == 12286);
+
+    const auto lowLatency = engine::ToneMatch::latencyFor (96000.0, true) + engine::BandEngine::latencyFor (96000.0, true);
+    CHECK (lowLatency != 12286);
+
+    // There and back, with the message thread's visit in between.
+    const auto thereAndBack = [&p] (float there, float back, int latencyThere)
+    {
+        setParameter (p, params::id::latencyMode, there);
+
+        std::thread other ([&p] { p.noteStateChange(); });
+        other.join();
+        CHECK (deliverMessages());
+        CHECK_MSG (p.getLatencySamples() == latencyThere, "the visit in between left the host with a latency of " << p.getLatencySamples());
+
+        setParameter (p, params::id::latencyMode, back);
+    };
+
+    // From Mastering, three times, and from Low latency, three times. The EQ's thread is not
+    // held back here: once in a while its own look falls between the two changes, and then
+    // it sees both and asks as it always did. Its look after them is done here, now.
+    for (int round = 0; round < 6; ++round)
+    {
+        const auto fromLow = round >= 3;
+
+        if (round == 3)
+        {
+            setParameter (p, params::id::latencyMode, 1.0f);
+            p.getTone().update();
+            CHECK (deliverMessages());
+            CHECK (p.getLatencySamples() == lowLatency);
+        }
+
+        thereAndBack (fromLow ? 0.0f : 1.0f, fromLow ? 1.0f : 0.0f, fromLow ? 12286 : lowLatency);
+        p.getTone().update();
+        CHECK (deliverMessages());
+
+        const auto wanted = fromLow ? lowLatency : 12286;
+        CHECK_MSG (p.getLatencySamples() == wanted, "round " << round << ": the mode went and came back, and the host is left with a latency of "
+                                                        << p.getLatencySamples() << ", not " << wanted);
+        CHECK_MSG (! p.hasMessagePending(), "round " << round << ": the host has been told, and the message thread is still sent for");
+    }
+
+    // In a host nobody does the EQ's thread's look for it: the thread itself asks, at its
+    // next look. Asked here until the host has been told, with the message loop running.
+    thereAndBack (0.0f, 1.0f, 12286);
+
+    for (const auto deadline = juce::Time::getMillisecondCounter() + 60000u;
+         p.getLatencySamples() != lowLatency && juce::Time::getMillisecondCounter() < deadline;)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (2);
+
+    CHECK_MSG (p.getLatencySamples() == lowLatency, "left to the EQ's thread, the host keeps a latency of " << p.getLatencySamples() << " in Low latency");
+}
+
+PROREF_TEST (latencyIsRightWhenTheModeChangesInTheMiddleOfAPrepare)
+{
+    // A prepare tells the host the latency first and prepares the EQ afterwards. A latency
+    // mode that changes in between (automation, from a thread of the host's) is taken in by
+    // the EQ as it is prepared: its thread never sees a change, and asks for nothing. A
+    // prepare on a host's own thread has the message thread report once more at its end. A
+    // prepare on the message thread did not report again, and the host kept the latency of
+    // the mode from before: at 96 kHz it was told 12286 samples while an impulse came out 0
+    // late. Here the mode changes from another thread while the host is being told, which
+    // is inside that gap, and the latency is right when the prepare returns: an offline
+    // bounce may follow at once, before the message loop has had a turn.
+    struct Told final : juce::AudioProcessorListener
+    {
+        explicit Told (Processor& proc) : p (proc) {}
+
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& details) override
+        {
+            if (! details.latencyChanged || ! armed.exchange (false))
+                return;
+
+            std::thread surface ([this]
+            {
+                if (auto* mode = p.getState().getParameter (params::id::latencyMode))
+                    mode->setValueNotifyingHost (1.0f);      // Low latency
+            });
+
+            surface.join();
+        }
+
+        Processor& p;
+        std::atomic<bool> armed { false };
+    };
+
+    const auto isLowLatency = [] (Processor& plugIn)
+    {
+        return plugIn.getState().getRawParameterValue (params::id::latencyMode)->load() > 0.5f;
+    };
+
+    // The first prepare of a plug-in: its EQ's thread is not running yet.
+    Processor p;
+    Told told (p);
+    p.addListener (&told);
+    told.armed.store (true);
+    p.setPlayConfigDetails (2, 2, 96000.0, 512);
+    p.prepareToPlay (96000.0, 512);
+    CHECK_MSG (! told.armed.load(), "the host was not told a latency in the prepare, so the mode did not change in it");
+    CHECK (isLowLatency (p));
+
+    auto wanted = engine::ToneMatch::latencyFor (96000.0, true) + engine::BandEngine::latencyFor (96000.0, true);
+    CHECK (wanted != 12286);
+    CHECK_MSG (p.getLatencySamples() == wanted, "the first prepare, at 96 kHz, leaves the host with a latency of " << p.getLatencySamples()
+                                                    << " in Low latency, not " << wanted);
+
+    // The plug-in is as late as the host was told: not matched, an impulse is all that comes out.
+    {
+        signals::Stereo impulse;
+        impulse.left.assign (static_cast<size_t> (12286 + 4096), 0.0f);
+        impulse.right = impulse.left;
+        impulse.left[100] = 0.5f;
+        impulse.right[100] = -0.25f;
+        CHECK_MSG (sameBits (throughPlugIn (p, impulse), delayedBy (impulse, p.getLatencySamples())),
+                   "the host was told " << p.getLatencySamples() << " samples, and the plug-in is not as late as that");
+    }
+
+    CHECK (deliverMessages());
+    CHECK (p.getLatencySamples() == wanted);
+    CHECK (! p.hasMessagePending());
+
+    // A later prepare, with the EQ's thread running. Back in Mastering first.
+    setParameter (p, params::id::latencyMode, 0.0f);
+    p.getTone().update();
+    CHECK (deliverMessages());
+    CHECK (p.getLatencySamples() == 12286);
+
+    told.armed.store (true);
+    p.setPlayConfigDetails (2, 2, 48000.0, 512);
+    p.prepareToPlay (48000.0, 512);
+    CHECK_MSG (! told.armed.load(), "the host was not told a latency in the prepare, so the mode did not change in it");
+    CHECK (isLowLatency (p));
+
+    wanted = engine::ToneMatch::latencyFor (48000.0, true) + engine::BandEngine::latencyFor (48000.0, true);
+    CHECK (wanted != late);
+    CHECK_MSG (p.getLatencySamples() == wanted, "a later prepare, at 48 kHz, leaves the host with a latency of " << p.getLatencySamples()
+                                                    << " in Low latency, not " << wanted);
+    CHECK (deliverMessages());
+    CHECK (p.getLatencySamples() == wanted);
     CHECK (! p.hasMessagePending());
     p.removeListener (&told);
 }

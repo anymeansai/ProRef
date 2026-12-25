@@ -30,19 +30,25 @@ namespace
     //
     // The first gate goes with the signal: 50 dB under the mean power of its four bands
     // together. Which windows of the four together make that mean goes with the signal too:
-    // those no more than 60 dB under the loudest of them, and none at all if the loudest is
-    // under -70 dBFS (that is nobody's music; the gate is then -70 dBFS, and nothing passes).
-    // So nothing here is counted from full scale: the same music at another level, or the
-    // same reference bounced lower, keeps the same windows in every band and is given the
-    // same match.
+    // those no more than 60 dB under its loud ones, which is the level that one window in a
+    // hundred is over, and none at all if the loudest of them is under -70 dBFS (that is
+    // nobody's music; the gate is then -70 dBFS, and nothing passes). So nothing here is
+    // counted from full scale: the same music at another level, or the same reference bounced
+    // lower, keeps the same windows in every band and is given the same match.
     //
     // It was a fixed -70 dBFS once, and a top band's curve moved by 6 dB between a mix and the
     // same 12 dB up. Then the mean was taken over the windows above -70 dBFS: right for music
     // that never stops, but a drum loop's dying tails fell under that one after the other as
     // it was turned down, and its curves still moved by 0.3 dB over 24 dB (1.4 dB for hats
-    // alone). For a mix at -20 dBFS that never stops the gate is where it always was.
+    // alone). Then the 60 dB were counted from the one loudest window, and a single click, 50 ms
+    // of a whole song, said which of its quiet passages were part of its level: 10 dB over a
+    // song with a passage 45 dB under the rest, it moved the low end of a band's curve by
+    // 8.75 dB more than a click had done before. One window in a hundred is half a second of
+    // a minute: more than a click or two, and less than the loud part of any music. For a mix
+    // at -20 dBFS that never stops the gate is where it always was.
     constexpr double silenceGate = 1.0e-7;
     constexpr double underTheLoudest = 1.0e-6;
+    constexpr size_t windowsForOneLouder = 100;
     constexpr double underAllBands = 1.0e-5;
     constexpr double relativeGate = 1.0e-4;
 
@@ -172,7 +178,8 @@ namespace
 
     /** The first gate for one side, my mix or a reference: 50 dB under the level of its four
         bands together, which is the mean power of their windows no more than 60 dB under the
-        loudest (see above). Every band of that side is measured with it, through either split.
+        level that one window in a hundred is over (see above). Every band of that side is
+        measured with it, through either split.
     */
     double firstGateOf (const LevelSeries& series)
     {
@@ -196,14 +203,44 @@ namespace
 
         const auto window = static_cast<size_t> (windowCells (series.cellRate));
         const auto hop = window / 2;
+
+        // Every window's power, and the loudest of them. A cell that is not a number, or one
+        // without end, leaves the running total so for all the windows after it: those are
+        // nobody's level, and they are not ranked (not a number has no place in an order).
+        std::vector<double> powers;
+        powers.reserve (cells >= window ? (cells - window) / hop + 1 : 0);
         double loudest = 0.0;
 
         for (size_t start = 0; start + window <= cells; start += hop)
-            loudest = std::max (loudest, (total[start + window] - total[start]) / static_cast<double> (window));
+        {
+            const auto power = (total[start + window] - total[start]) / static_cast<double> (window);
+            loudest = std::max (loudest, power);
+
+            if (std::isfinite (power))
+                powers.push_back (power);
+        }
+
+        // The level that one window in a hundred is over: a click or two are among the
+        // hundredth, the music's loud part is not. With fewer than a hundred windows it is the
+        // loudest one. So it is when the hundredth lies at nothing (a file that is digital
+        // silence but for a hundredth of it): the floor would be nothing too, and windows of
+        // exact zeros would count as the signal's level.
+        auto high = loudest;
+
+        if (! powers.empty())
+        {
+            const auto ranked = powers.begin() + static_cast<std::ptrdiff_t> (powers.size() - 1 - powers.size() / windowsForOneLouder);
+            std::nth_element (powers.begin(), ranked, powers.end());
+
+            if (*ranked > 0.0)
+                high = *ranked;
+        }
 
         // Which windows make the signal's level goes by the signal too: those no more than
-        // 60 dB under its loudest one. If even that one is under -70 dBFS, none does.
-        const auto floor = loudest >= silenceGate ? underTheLoudest * loudest : std::numeric_limits<double>::infinity();
+        // 60 dB under that. If even the loudest of all is under -70 dBFS, none does. They are
+        // added up as they come in time, not as the ranking has left them: that order is
+        // another one with every library, and the last digits of the sum would go with it.
+        const auto floor = loudest >= silenceGate ? underTheLoudest * high : std::numeric_limits<double>::infinity();
         double sum = 0.0;
         size_t count = 0;
 

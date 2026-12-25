@@ -718,6 +718,56 @@ namespace
         return powers;
     }
 
+    /** Cells made up to show where the first gate stands: no audio, every figure is put in by
+        hand. The three lower bands carry the piece: 12 s of a loud part, with -10 dBFS for the
+        four bands together, then 24 s that lie 50 dB under it, and later 120 s that lie 70 dB
+        under it. The top band has nothing but two passages of 12 s, each alone in the signal
+        while it lasts: one 53.5 dB under the loud part, and after the 120 s one 59.4 dB under
+        it. How many seconds the top band counts says where the gate stands.
+
+        With `clickOverDb` over nothing, one window of 50 ms in the middle of the loud part
+        stands that many dB over it, in the three lower bands.
+    */
+    LevelSeries cellsToFindTheFirstGate (double clickOverDb)
+    {
+        static constexpr size_t aSecond = 1500, window = 75, hop = 37;
+        static constexpr double loud = 1.0e-1;
+
+        LevelSeries series;
+        series.cellRate = static_cast<double> (aSecond);
+
+        // A band's power is its two sums together, and the three lower bands share theirs.
+        const auto add = [&series] (size_t cells, double lower, double top)
+        {
+            const auto bands = series.up.size();
+
+            for (size_t b = 0; b < bands; ++b)
+            {
+                const auto each = static_cast<float> (b + 1 < bands ? lower / (2.0 * static_cast<double> (bands - 1)) : top / 2.0);
+                series.up[b].insert (series.up[b].end(), cells, each);
+                series.down[b].insert (series.down[b].end(), cells, each);
+            }
+        };
+
+        if (clickOverDb > 0.0)
+        {
+            // The click is one of the solver's own windows, the 244th, and nothing but that.
+            add (243 * hop, loud, 0.0);
+            add (window, loud * std::pow (10.0, clickOverDb / 10.0), 0.0);
+            add (12 * aSecond - 243 * hop, loud, 0.0);
+        }
+        else
+        {
+            add (12 * aSecond, loud, 0.0);
+        }
+
+        add (24 * aSecond, loud * 1.0e-5, 0.0);
+        add (12 * aSecond, 0.0, loud * std::pow (10.0, -5.35));
+        add (120 * aSecond, loud * 1.0e-7, 0.0);
+        add (12 * aSecond, 0.0, loud * std::pow (10.0, -5.94));
+        return series;
+    }
+
     double cellPower (const LevelSeries& series, int band)
     {
         const auto& up = series.up[static_cast<size_t> (band)];
@@ -1875,6 +1925,70 @@ PROREF_TEST (musicThatNeverComesOverMinus70IsNotMatched)
                        "band " << b + 1 << ": the same audio with its loudest window at -69 dBFS is " << asReference.solution.bands[b].distanceBefore << " dB from itself (limit 0.05)");
         }
     }
+}
+
+PROREF_TEST (whatMakesTheLevelOfTheWholeLiesWithin60DbOfItsLoudPart)
+{
+    // The first gate's one figure that the tests above do not hold: they show that the match
+    // does not go with the level, and any floor counted from the signal's own loud part does
+    // that. Here the figure itself is held, on cells made up for it (see
+    // cellsToFindTheFirstGate). The floor is 60 dB under the loud part, so the 24 s that lie
+    // 50 dB under it are part of the signal's level, and so are the top band's two passages;
+    // the 120 s that lie 70 dB under it are not. That is 60 s, with the loud part for 12 of
+    // them: the level is 7.0 dB under the loud part and the gate 57.0 dB under it. The top
+    // band's first passage (53.5 dB under) counts, its second (59.4 dB under) does not: 12 s.
+    //
+    // With the floor at 40 dB the loud part alone would be the level and the gate 50 dB under
+    // it: neither passage, 0 s. At 80 dB all 180 s would be, the level 11.8 dB under the loud
+    // part and the gate 61.8 dB under it: both passages, 24 s.
+    const auto measured = measureReference (cellsToFindTheFirstGate (0.0));
+    const auto& top = measured.bands[numBands - 1];
+
+    CHECK (measured.valid);
+    CHECK_MSG (! top.thin, "the top band's passage 53.5 dB under the loud part is not counted");
+    CHECK_NEAR (top.seconds, 12.0, 0.1);
+    std::printf ("    the top band counts %.1f s: its passage 53.5 dB under the loud part, and not the one 59.4 dB under\n", static_cast<double> (top.seconds));
+}
+
+PROREF_TEST (oneClickDoesNotSayWhichQuietPassagesCount)
+{
+    // The same cells with one click: a single window of 50 ms, 20 dB over the loud part. The
+    // floor does not hang on the one loudest window but on the level that one window in a
+    // hundred is over, and that is still the loud part (486 of the 7300 windows): the same
+    // 60 s make the signal's level, and the top band counts the same 12 s.
+    //
+    // (While the floor hung on the loudest window, the click moved it up by 20 dB: the 24 s
+    // that lie 50 dB under the loud part, and both of the top band's passages, were no part
+    // of the level any more, the gate stood 48.5 dB under the loud part where it had stood
+    // 57.0 dB under, and the top band had nothing left: one click, and a band was no longer
+    // matched.)
+    //
+    // The click is still sound to the solver, and its power is in the level of the whole like
+    // anybody's: 50 ms at 20 dB over are as much as 5 s of the loud part, and the gate goes up
+    // by 1.5 dB, to 55.5 dB under the loud part. That is no part of what is held here; it is
+    // why the click is not higher than it is.
+    const auto clean = measureReference (cellsToFindTheFirstGate (0.0));
+    const auto clicked = measureReference (cellsToFindTheFirstGate (20.0));
+    const auto& top = clicked.bands[numBands - 1];
+
+    // It is what it is said to be: one window is the click and nothing but the click, the two
+    // beside it hold half of it each, and five windows in all hold any of it.
+    {
+        auto powers = windowsOfTheWhole (cellsToFindTheFirstGate (20.0));
+        std::sort (powers.begin(), powers.end());
+        const auto last = powers.size() - 1;
+        const auto overTheLoudPart = [&powers] (size_t index) { return 10.0 * std::log10 (powers[index] / 1.0e-1); };
+        CHECK_NEAR (overTheLoudPart (last), 20.0, 0.01);
+        CHECK_MSG (overTheLoudPart (last - 1) < 17.5, "more than one window is the click: the next stands " << overTheLoudPart (last - 1) << " dB over the loud part");
+        CHECK_NEAR (overTheLoudPart (last - 5), 0.0, 0.01);
+    }
+
+    CHECK (clicked.valid);
+    CHECK_MSG (! top.thin, "with one click in the loud part the top band's passage 53.5 dB under it is not counted");
+    CHECK_NEAR (top.seconds, 12.0, 0.1);
+    CHECK_NEAR (top.seconds, clean.bands[numBands - 1].seconds, 0.05);
+    std::printf ("    with one click 20 dB over the loud part the top band counts %.1f s (%.1f s without it)\n",
+                 static_cast<double> (top.seconds), static_cast<double> (clean.bands[numBands - 1].seconds));
 }
 
 PROREF_TEST (silenceIsLeftOutOfTheLevels)

@@ -1887,13 +1887,17 @@ PROREF_TEST (windowTellsTheHostWhenTheReferencesChange)
     text.replaceWithText ("not audio");
 
     // What the plug-in then does by itself: the file is read, and a third of a second after it
-    // was last touched its dynamics are measured and kept with the slot. Asked until they are.
-    const auto settled = [&references]
+    // was last touched its dynamics are measured and kept with the slot. Asked until they are,
+    // and until the window has the file too: the library says "ready" a moment before it sends
+    // word of it, and until that word has come the waveform takes no mouse and no key. (Asked
+    // for the library alone, a drag right after this was lost about one run in nine on a busy
+    // machine.)
+    const auto settled = [&references, wave]
     {
         const auto deadline = juce::Time::getMillisecondCounter() + 30000u;
 
         while (references.getSlot (references.getActive()).status == Status::loading
-               || (references.getActiveAudio() != nullptr && ! references.getDynamicsTake().dynamics.valid))
+               || (references.getActiveAudio() != nullptr && (! references.getDynamicsTake().dynamics.valid || ! wave->hasAudio())))
         {
             if (juce::Time::getMillisecondCounter() > deadline)
                 return false;

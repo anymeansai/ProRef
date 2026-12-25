@@ -39,6 +39,11 @@ public:
     float xOfTime (double seconds) const noexcept;
     double timeOfX (float x) const noexcept;
 
+    /** True when the slot shown is one whose file has been read: only then is there a waveform,
+        and only then does this take the mouse and the keys. (The tests wait for it.)
+    */
+    bool hasAudio() const noexcept;
+
     void paint (juce::Graphics&) override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -55,7 +60,6 @@ private:
     juce::Rectangle<float> waveArea() const noexcept;
     Drag edgeAt (float x) const noexcept;
     void choose (reference::Region);
-    bool hasAudio() const noexcept;
 
     Skin& skin;
     ScreenFrame frame;
