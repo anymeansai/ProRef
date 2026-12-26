@@ -1079,9 +1079,10 @@ namespace
 }
 
 //==============================================================================
-void SeriesWriter::prepare (double sampleRate, double seconds, Split split)
+void SeriesWriter::prepare (double sampleRate, double seconds, Split split, StereoWanted stereoWanted)
 {
     kind = split;
+    wanted = stereoWanted;
     series.cellRate = Layout::cellRate (sampleRate);
 
     // Room for what is expected (an hour at the most: beyond that the vectors grow by themselves).
@@ -1112,14 +1113,80 @@ void SeriesWriter::prepare (double sampleRate, double seconds, Split split)
     }
 
     toDiscard = heldBack;
+
+    // For the stereo match: a block is half a window of the dynamics, so that every window that
+    // counts holds two whole blocks, at every rate.
+    stereo = {};
+    stereo.blockCells = windowCells (series.cellRate) / 2;
+    blockSamples = stereo.blockCells * Layout::cellSamples (sampleRate);
+    sums = {};
+    crossSums = {};
+    crossToDiscard = heldBack;
+    crossFilled = 0;
+
+    if (wanted != StereoWanted::none)
+    {
+        const auto blocks = cells / static_cast<size_t> (stereo.blockCells) + 2;
+
+        for (size_t b = 0; b < sides.size(); ++b)
+        {
+            stereo.mid[b].reserve (blocks);
+            stereo.side[b].reserve (blocks);
+            stereo.lean[b].reserve (blocks);
+            sides[b].assign (static_cast<size_t> (chunk), 0.0f);
+        }
+    }
+
+    if (wanted == StereoWanted::sumsAndCross)
+    {
+        const auto blocks = cells / static_cast<size_t> (stereo.blockCells) + 2;
+
+        for (auto& band : stereo.cross)
+            for (auto& pair : band)
+                pair.reserve (blocks);
+
+        for (size_t half = 0; half < bandsAgain.size(); ++half)
+        {
+            if (kind == Split::fir)
+                firAgain[half].prepare (sampleRate);
+            else
+                treeAgain[half].prepare (sampleRate);
+
+            for (auto& band : bandsAgain[half])
+                for (auto& channel : band)
+                    channel.assign (static_cast<size_t> (chunk), 0.0f);
+        }
+    }
+
     prepared = true;
     finished = false;
 }
 
 void SeriesWriter::push (const float* left, const float* right, int numSamples)
 {
-    if (prepared && ! finished)
-        take (left, right, numSamples);
+    if (! prepared || finished)
+        return;
+
+    // The audio as it is pushed, before any split: what its two channels have in common.
+    if (wanted != StereoWanted::none)
+    {
+        // (Carried on from where the last push left them: the sums are then the same numbers
+        // however the audio is cut into pushes.)
+        auto leftSquared = stereo.input[0], rightSquared = stereo.input[1], leftTimesRight = stereo.input[2];
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto l = static_cast<double> (cleanSample (left[i]));
+            const auto r = static_cast<double> (cleanSample (right[i]));
+            leftSquared += l * l;
+            rightSquared += r * r;
+            leftTimesRight += l * r;
+        }
+
+        stereo.input = { leftSquared, rightSquared, leftTimesRight };
+    }
+
+    take (left, right, numSamples);
 }
 
 void SeriesWriter::finish()
@@ -1135,6 +1202,22 @@ void SeriesWriter::finish()
         const auto count = std::min (chunk, remaining);
         take (silence.data(), silence.data(), count);
         remaining -= count;
+    }
+
+    // And once more for the sides' own splits, which are late by as much again: silence in
+    // place of the four sides brings out what they still hold.
+    if (wanted == StereoWanted::sumsAndCross)
+    {
+        for (int remaining = heldBack; remaining > 0;)
+        {
+            const auto count = std::min (chunk, remaining);
+
+            for (auto& side : sides)
+                std::fill_n (side.begin(), count, 0.0f);
+
+            takeSides (count);
+            remaining -= count;
+        }
     }
 
     finished = true;
@@ -1174,10 +1257,139 @@ void SeriesWriter::take (const float* left, const float* right, int numSamples)
                     series.down[b].push_back (meter.down);
                 }
             }
+
+            if (wanted == StereoWanted::none)
+                continue;
+
+            // For the stereo match, in a pass of its own, so that the cells above are written by
+            // the same code whatever else is wanted: the band's mid and side, their powers and
+            // what they have in common, added up over a block of cells. (A block is counted in
+            // samples here; the cells began with the same sample, so it ends where its last
+            // cell ends.) The side itself is kept for its own splits.
+            auto& sum = sums[b];
+            auto* sideOut = sides[b].data();
+            const auto perBlock = 1.0 / static_cast<double> (blockSamples);
+
+            for (int i = skip; i < count; ++i)
+            {
+                const auto m = 0.5f * (l[i] + r[i]);
+                const auto s = 0.5f * (l[i] - r[i]);
+
+                sum.mid += static_cast<double> (m) * static_cast<double> (m);
+                sum.side += static_cast<double> (s) * static_cast<double> (s);
+                sum.lean += static_cast<double> (m) * static_cast<double> (s);
+                sideOut[i - skip] = s;
+
+                if (++sum.samples == blockSamples)
+                {
+                    stereo.mid[b].push_back (static_cast<float> (sum.mid * perBlock));
+                    stereo.side[b].push_back (static_cast<float> (sum.side * perBlock));
+                    stereo.lean[b].push_back (static_cast<float> (sum.lean * perBlock));
+                    sum = {};
+                }
+            }
         }
+
+        if (wanted == StereoWanted::sumsAndCross && count > skip)
+            takeSides (count - skip);
 
         done += count;
     }
+}
+
+/** The four sides of the last piece, `numSamples` of each from the start of `sides`, through
+    their own splits, and what each band of one side has in common with the same band of
+    another, added up over the same blocks as the three sums.
+*/
+void SeriesWriter::takeSides (int numSamples)
+{
+    for (size_t half = 0; half < bandsAgain.size(); ++half)
+    {
+        BandBlock block {};
+
+        for (size_t b = 0; b < block.size(); ++b)
+            block[b] = { bandsAgain[half][b][0].data(), bandsAgain[half][b][1].data() };
+
+        const auto* first = sides[2 * half].data();
+        const auto* second = sides[2 * half + 1].data();
+
+        if (kind == Split::fir)
+            firAgain[half].process (first, second, numSamples, nullptr, nullptr, block);
+        else
+            treeAgain[half].process (first, second, numSamples, block);
+    }
+
+    // The linear-phase split is late once more: what the second one gives first is from before
+    // the audio began. Once that is left out, its block n is the audio of the sums' block n.
+    const auto skip = std::min (numSamples, crossToDiscard);
+    crossToDiscard -= skip;
+
+    const auto perBlock = 1.0 / static_cast<double> (blockSamples);
+
+    for (int start = skip; start < numSamples;)
+    {
+        const auto run = std::min (numSamples - start, blockSamples - crossFilled);
+
+        for (size_t b = 0; b < crossSums.size(); ++b)
+        {
+            // Band b of each of the four sides.
+            const std::array<const float*, BandLayout::numBands> of { bandsAgain[0][b][0].data() + start, bandsAgain[0][b][1].data() + start,
+                                                                      bandsAgain[1][b][0].data() + start, bandsAgain[1][b][1].data() + start };
+            auto sum = crossSums[b];
+
+            for (int i = 0; i < run; ++i)
+            {
+                const std::array<double, BandLayout::numBands> y { static_cast<double> (of[0][i]), static_cast<double> (of[1][i]),
+                                                                   static_cast<double> (of[2][i]), static_cast<double> (of[3][i]) };
+                sum[0] += y[0] * y[0];
+                sum[1] += y[0] * y[1];
+                sum[2] += y[0] * y[2];
+                sum[3] += y[0] * y[3];
+                sum[4] += y[1] * y[1];
+                sum[5] += y[1] * y[2];
+                sum[6] += y[1] * y[3];
+                sum[7] += y[2] * y[2];
+                sum[8] += y[2] * y[3];
+                sum[9] += y[3] * y[3];
+            }
+
+            crossSums[b] = sum;
+        }
+
+        crossFilled += run;
+        start += run;
+
+        if (crossFilled == blockSamples)
+        {
+            for (size_t b = 0; b < crossSums.size(); ++b)
+            {
+                for (size_t pair = 0; pair < crossSums[b].size(); ++pair)
+                    stereo.cross[b][pair].push_back (static_cast<float> (crossSums[b][pair] * perBlock));
+
+                crossSums[b] = {};
+            }
+
+            crossFilled = 0;
+        }
+    }
+}
+
+//==============================================================================
+CountedCells countedCells (const LevelSeries& series, const LevelSeries& firSeries)
+{
+    CountedCells result;
+    const auto firstGate = firstGateOf (firSeries);
+
+    for (size_t b = 0; b < result.counted.size(); ++b)
+    {
+        auto measured = measure (series.up[b], series.down[b], series.cellRate, firstGate);
+
+        result.counted[b] = std::move (measured.counted);
+        result.seconds[b] = static_cast<float> (measured.seconds);
+        result.thin[b] = measured.thin;
+    }
+
+    return result;
 }
 
 //==============================================================================

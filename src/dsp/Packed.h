@@ -64,6 +64,9 @@ public:
     /** The next value: its whole number over `perUnit`. */
     float next (float perUnit) noexcept          { return static_cast<float> (next()) / perUnit; }
 
+    /** How many bytes are still to be read. */
+    size_t remaining() const noexcept            { return size - position; }
+
 private:
     const std::uint8_t* bytes;
     size_t size;

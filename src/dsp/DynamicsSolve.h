@@ -35,6 +35,43 @@ struct LevelSeries
     std::array<std::vector<float>, BandLayout::numBands> up, down;
 };
 
+/** What a series writer keeps for the stereo match. Per band and per block of `blockCells` cells
+    (half a window of the dynamics): the mean power of the band's mid and of its side, and the
+    mean of mid times side. Mid is half of left plus right, side half of left minus right.
+
+    With cross sums: for each pair of bands j <= k, the mean of (band b of side j) times
+    (band b of side k), where "band b of side j" is band j's side split once more by the same
+    kind of split. They say what band b's side is once every band has its own gain and the
+    bands are added up again: the sum over j and k of w[j] * w[k] * cross (j, k), every pair
+    with j != k counted twice. Block n of the cross sums is the same audio as block n of the
+    three sums.
+*/
+struct StereoSeries
+{
+    static constexpr int pairs = 10;                         // 11 12 13 14 22 23 24 33 34 44
+
+    /** Where the pair of bands j and k (0 to 3, in either order) lies in `cross`. */
+    static int pairOf (int j, int k) noexcept
+    {
+        const auto low = j < k ? j : k;
+        const auto high = j < k ? k : j;
+        return low * (2 * BandLayout::numBands - 1 - low) / 2 + high;
+    }
+
+    int blockCells = 37;                                     // half a window of the dynamics, at the writer's rate
+    std::array<std::vector<float>, BandLayout::numBands> mid, side, lean;
+    std::array<std::array<std::vector<float>, pairs>, BandLayout::numBands> cross;    // empty unless asked for
+    std::array<double, 3> input {};                          // of everything pushed: left squared, right squared, left times right
+};
+
+/** What a series writer keeps beside the dynamics' cells. */
+enum class StereoWanted
+{
+    none,                                                    // the cells alone, as the dynamics match needs them
+    sums,                                                    // and each band's three sums: a reference
+    sumsAndCross                                             // and the ten cross sums: my mix, which is given gains
+};
+
 /** Makes a LevelSeries from audio: a split, then the cell meters. Not for the audio thread. */
 class SeriesWriter
 {
@@ -45,8 +82,10 @@ public:
         tree                                                 // the low-latency bands
     };
 
-    /** Allocates. `seconds` is how much audio to expect: more is taken too. */
-    void prepare (double sampleRate, double seconds, Split);
+    /** Allocates. `seconds` is how much audio to expect: more is taken too. The cells are the
+        same, bit for bit, whatever is wanted for the stereo match beside them.
+    */
+    void prepare (double sampleRate, double seconds, Split, StereoWanted = StereoWanted::none);
 
     void push (const float* left, const float* right, int numSamples);
 
@@ -56,11 +95,20 @@ public:
     void finish();
 
     LevelSeries series;
+    StereoSeries stereo;                                     // nothing in it unless prepare() was asked for it
 
 private:
     void take (const float* left, const float* right, int numSamples);
+    void takeSides (int numSamples);
 
     static constexpr int chunk = 4096;
+
+    /** A band's three sums while a block fills. */
+    struct BlockSums
+    {
+        double mid = 0.0, side = 0.0, lean = 0.0;
+        int samples = 0;
+    };
 
     FirBandSplit fir;
     TreeBandSplit tree;
@@ -70,7 +118,43 @@ private:
     int toDiscard = 0;                                       // of its output: what came before the audio
     std::array<CellMeter, BandLayout::numBands> meters;
     std::array<std::array<std::vector<float>, 2>, BandLayout::numBands> bands;
+
+    // For the stereo match. The four bands' sides go through two more splits of the same kind,
+    // two sides each as the left and right of one: that gives every band of every side.
+    StereoWanted wanted = StereoWanted::none;
+    int blockSamples = 0;                                    // samples in a block
+    std::array<BlockSums, BandLayout::numBands> sums;
+    std::array<std::vector<float>, BandLayout::numBands> sides;
+    std::array<FirBandSplit, 2> firAgain;
+    std::array<TreeBandSplit, 2> treeAgain;
+    std::array<std::array<std::array<std::vector<float>, 2>, BandLayout::numBands>, 2> bandsAgain;
+    std::array<std::array<double, StereoSeries::pairs>, BandLayout::numBands> crossSums {};
+    int crossToDiscard = 0;                                  // of the second splits' output: they are late once more
+    int crossFilled = 0;                                     // samples in the block of cross sums being filled
 };
+
+//==============================================================================
+/** For each band of a series: which of its cells lie in a window that counts for the dynamics,
+    and the band's seconds and `thin`, by the gates the solver measures with. The stereo match
+    counts what the dynamics count: it has no gate of its own.
+
+    `firSeries` is the same audio through the linear-phase split. The first gate is one for one
+    side, my mix or a reference, and it is found there, as the dynamics solver finds it; the
+    tree's bands are then measured with it too.
+*/
+struct CountedCells
+{
+    std::array<std::vector<char>, BandLayout::numBands> counted;
+    std::array<float, BandLayout::numBands> seconds {};
+    std::array<bool, BandLayout::numBands> thin { true, true, true, true };
+};
+
+CountedCells countedCells (const LevelSeries& series, const LevelSeries& firSeries);
+
+inline CountedCells countedCells (const LevelSeries& firSeries)
+{
+    return countedCells (firSeries, firSeries);
+}
 
 //==============================================================================
 /** How a reference's levels move, per band: all the solver needs of it. Kept with its slot. */
