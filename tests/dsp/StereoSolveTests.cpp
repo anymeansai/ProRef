@@ -2555,9 +2555,8 @@ PROREF_TEST (bandLevelMovesNoFurtherThanStated)
     // everything either way. (Under -24 dB the mix is near mono, and nothing is widened.)
     PerBand mostUp {}, mostDown {};
 
-    for (int step = 0; step <= 2500; ++step)
+    const auto visit = [&mostUp, &mostDown] (double mineDb)
     {
-        const auto mineDb = -42.0 + 0.02 * step;
         const auto mine = bandsAlone ({ mineDb, mineDb, mineDb, mineDb });
 
         for (const auto askDb : { 30.0, -30.0 })
@@ -2579,9 +2578,20 @@ PROREF_TEST (bandLevelMovesNoFurtherThanStated)
                 mostDown[b] = std::min (mostDown[b], level);
             }
         }
-    }
+    };
 
-    std::printf ("    a band's level moves by at most %+.3f, %+.3f, %+.3f, %+.3f dB up (stated: 0, +0.70, +1.10, +1.55) and %+.3f dB down (stated: -1.72)\n",
+    for (int step = 0; step <= 2500; ++step)
+        visit (-42.0 + 0.02 * step);
+
+    // The most a band can rise is at one point, which the sweep steps over: 6 dB under its
+    // ceiling, where all 6 dB are given and end at the ceiling. Each band's is gone through in
+    // steps of 0.001 dB, and what is found is the figure worked out by hand: with c the ceiling
+    // as side power over mid power and g the 6 dB as a ratio of powers, (1 + c) over (1 + c / g).
+    for (size_t b = 1; b < bandCount; ++b)
+        for (int step = -10; step <= 10; ++step)
+            visit (ceilingOf (b) - 6.0 + 0.001 * step);
+
+    std::printf ("    a band's level moves by at most %+.4f, %+.4f, %+.4f, %+.4f dB up (stated: 0, +0.70, +1.10, +1.55) and %+.3f dB down (stated: -1.72)\n",
                  mostUp[0], mostUp[1], mostUp[2], mostUp[3], *std::min_element (mostDown.begin(), mostDown.end()));
 
     // The low band is never widened, so it is never louder.
@@ -2589,6 +2599,13 @@ PROREF_TEST (bandLevelMovesNoFurtherThanStated)
     CHECK (mostUp[1] > 0.69 && mostUp[1] <= 0.72);
     CHECK (mostUp[2] > 1.09 && mostUp[2] <= 1.12);
     CHECK (mostUp[3] > 1.53 && mostUp[3] <= 1.57);
+
+    for (size_t b = 1; b < bandCount; ++b)
+    {
+        const auto ceiling = std::pow (10.0, 0.1 * ceilingOf (b));
+        const auto byHand = 10.0 * std::log10 ((1.0 + ceiling) / (1.0 + ceiling / std::pow (10.0, 0.6)));
+        CHECK_MSG (std::abs (mostUp[b] - byHand) <= 0.002, "band " << b + 1 << " rises by " << mostUp[b] << " dB at the most, and by hand it is " << byHand);
+    }
 
     for (const auto down : mostDown)
         CHECK (down < -1.70 && down >= -1.73);

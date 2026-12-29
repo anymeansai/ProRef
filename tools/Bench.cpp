@@ -17,17 +17,23 @@
 // is a drop-out, and is looked into; what fails the build is the mean over its budget.
 //
 // Each module that is added gets a row of its own here, measured with the others switched off.
-// The figures are the audio thread's: the loudness meters and spectra run on another thread, and
-// have their row at the foot. What a press of MATCH costs off the audio thread is in a second
-// table, in seconds.
+// The stereo match is the exception: it lives in the dynamics' bands and shares their budget, so
+// its rows are measured with the dynamics at work beside it, and the dynamics' own rows with the
+// Stereo key off. What the stereo match adds is the one against the other.
+//
+// The figures are the audio thread's: the loudness meters, the spectra and the width meter run
+// on another thread, and have their row at the foot. What a press of MATCH costs off the audio
+// thread is in a second table, in seconds.
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
 #include "dsp/Loudness.h"
 #include "dsp/Spectrum.h"
+#include "dsp/StereoMeter.h"
 #include "engine/CaptureBuffer.h"
 
 #include "dsp/Dynamic.h"        // tests/dsp: signals whose level moves, and the known compressor
+#include "dsp/Width.h"          // tests/dsp: a signal with its side turned down
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -48,6 +54,7 @@ namespace
     constexpr int blockSize = 512;
     constexpr double failAt = 1.5;      // times the budget: the build machines are noisy
     constexpr double solveLimitSeconds = 5.0;
+    constexpr double narrowerDb = -4.0;     // the side of the stereo rows' reference against the dynamics rows' own
 
     using Clock = std::chrono::steady_clock;
 
@@ -143,6 +150,7 @@ namespace
         double rate;
         const juce::AudioBuffer<float>* source;     // what the plug-in is given while it is timed
         bool dynamics;                              // the row is of the dynamics at work: the bands' gains have to be moving
+        bool stereo;                                // the row is of a stereo match at work: a band's side has to have a gain
         std::function<void (proref::Processor&)> configure;
     };
 
@@ -196,6 +204,17 @@ namespace
 
                 atWork = atWork && moving;
             }
+
+            // A stereo match that is heard gives some band's side a gain that is not 0 dB.
+            if (row.stereo)
+            {
+                auto given = false;
+
+                for (const auto gain : processor.getBands().getSideGainsDb())
+                    given = given || gain > 0.0f || gain < 0.0f;
+
+                atWork = atWork && given;
+            }
         }
 
         Cost cost;
@@ -209,8 +228,9 @@ namespace
 namespace
 {
     /** Everything the analysis thread works out, for both sides at once with the window open: two
-        loudness meters, two live traces and the long-term spectrum; and the keeping of my mix's
-        last minute, which the dynamics match is made from.
+        loudness meters, two live traces, the long-term spectrum, my mix's width in four bands
+        and both sides' correlation; and the keeping of my mix's last minute, which the dynamics
+        and the stereo match are made from.
     */
     double measuringPercent (const juce::AudioBuffer<float>& source, int runs)
     {
@@ -221,12 +241,15 @@ namespace
             proref::dsp::LoudnessMeter mine, reference;
             proref::dsp::LiveTrace mineTrace, referenceTrace;
             proref::dsp::LongTermFramer framer;
+            proref::dsp::StereoMeter mineStereo, referenceStereo;
             proref::engine::CaptureBuffer capture;
             mine.prepare (sampleRate);
             reference.prepare (sampleRate);
             mineTrace.prepare (sampleRate);
             referenceTrace.prepare (sampleRate);
             framer.prepare (sampleRate);
+            mineStereo.prepare (sampleRate, true);
+            referenceStereo.prepare (sampleRate, false);
             capture.prepare (sampleRate);
             double sink = 0.0;
 
@@ -241,10 +264,13 @@ namespace
                 mineTrace.process (l, r, blockSize);
                 referenceTrace.process (r, l, blockSize);
                 framer.process (l, r, blockSize, [&sink] (const proref::dsp::GridSpectrum& frame, bool) { sink += frame[100]; });
+                mineStereo.push (l, r, blockSize, true);
+                referenceStereo.push (r, l, blockSize, false);
                 capture.write (l, r, blockSize);
             }
 
             sink += mine.read().integrated + reference.read().integrated + capture.getSeconds();
+            sink += static_cast<double> (mineStereo.read().widthDb[0]) + static_cast<double> (referenceStereo.read().correlation);
             const std::chrono::duration<double> taken = Clock::now() - start;
             results.push_back (100.0 * taken.count() / (static_cast<double> (source.getNumSamples()) / sampleRate) + (std::isnan (sink) ? 0.0 : 0.0));
         }
@@ -252,10 +278,10 @@ namespace
         return median (results);
     }
 
-    /** A press of MATCH with a minute of my mix heard and the reference's levels measured: from
-        the press until the dynamics are there, in seconds, all of it on this thread (the
-        module's own is stopped first, so that none of the work is done where it is not timed).
-        Under zero if no match came of it.
+    /** A press of MATCH with a minute of my mix heard and the reference measured: from the
+        press until the dynamics and the stereo match are there, in seconds, all of it on this
+        thread (the module's own is stopped first, so that none of the work is done where it is
+        not timed). Under zero if no match came of it, or one without a stereo match.
     */
     double solveSeconds (const juce::File& reference, const juce::AudioBuffer<float>& minute, int runs)
     {
@@ -280,7 +306,9 @@ namespace
             p.getDynamics().update();
             const std::chrono::duration<double> taken = Clock::now() - start;
 
-            if (outcome != proref::Processor::MatchOutcome::matched || ! p.getDynamics().getView().matched)
+            const auto view = p.getDynamics().getView();
+
+            if (outcome != proref::Processor::MatchOutcome::matched || ! view.matched || ! view.stereo.matched)
                 return -1.0;
 
             results.push_back (taken.count());
@@ -289,9 +317,9 @@ namespace
         return median (results);
     }
 
-    /** Measuring how a reference's levels move over a region of twenty seconds, as the module
-        does by itself a moment after the region is chosen: in seconds, on this thread. Under
-        zero if it could not be measured.
+    /** Measuring how a reference's levels move and how wide it is over a region of twenty
+        seconds, as the module does by itself a moment after the region is chosen: in seconds, on
+        this thread. Under zero if either could not be measured.
     */
     double referenceSeconds (const juce::File& reference, int runs)
     {
@@ -311,7 +339,7 @@ namespace
             const auto measured = p.getDynamics().measureReference();
             const std::chrono::duration<double> taken = Clock::now() - start;
 
-            if (! measured)
+            if (! measured || ! p.getReferences().getSlot (0).stereo.valid)
                 return -1.0;
 
             results.push_back (taken.count());
@@ -341,17 +369,30 @@ int main (int argc, char* argv[])
     // reference is the same through a 3:1 compressor with its own times in each band, so that
     // every band has dynamics to match. At 192 kHz my mix is the same kind of noise made at that
     // rate; the reference is the same file, which the plug-in brings to the session's rate.
+    //
+    // For the stereo match: the same noise has a side of its own (about 4 dB under its mid in
+    // every band), and the reference is the same master with its side turned down, so that every
+    // band is asked narrower and is given a side gain.
     const auto masterFile = tempFile ("master");
+    const auto narrowFile = tempFile ("narrow-master");
     const auto stepped = dynamic::steppedNoise (24.0, 21, sampleRate);
     const auto mine = toBuffer (stepped);
     const auto mineHigh = toBuffer (dynamic::steppedNoise (24.0, 21, highRate));
+    const auto master = dynamic::knownCompressor (stepped, 3.0, dynamic::CompressorTimes::perBand(), sampleRate);
 
-    if (! writeWav (referenceFile, programNoise (static_cast<int> (sampleRate) * 30))
-        || ! writeWav (masterFile, toBuffer (dynamic::knownCompressor (stepped, 3.0, dynamic::CompressorTimes::perBand(), sampleRate))))
+    const auto deleteFiles = [&referenceFile, &masterFile, &narrowFile]
     {
-        std::printf ("Could not write the reference files for the benchmark.\n");
         referenceFile.deleteFile();
         masterFile.deleteFile();
+        narrowFile.deleteFile();
+    };
+
+    if (! writeWav (referenceFile, programNoise (static_cast<int> (sampleRate) * 30))
+        || ! writeWav (masterFile, toBuffer (master))
+        || ! writeWav (narrowFile, toBuffer (width::withSideScaled (master, narrowerDb))))
+    {
+        std::printf ("Could not write the reference files for the benchmark.\n");
+        deleteFiles();
         return 1;
     }
 
@@ -368,12 +409,14 @@ int main (int argc, char* argv[])
 
     // An EQ match at work, at its whole Amount: my mix is the reference's kind of noise with its
     // top taken away, so that the EQ has a curve to make and is not the plain delay of a flat one.
-    // Six seconds of it: too little for the dynamics, which stay as they are without a match.
+    // Six seconds of it: too little for the dynamics and the stereo match, which stay as they
+    // are without a match. (The Stereo key is off as well, as the Dynamics rows have it.)
     const auto withMatch = [&withReference] (proref::Processor& p, bool lowLatency)
     {
         withReference (p, false);
         set (p, proref::params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
         set (p, proref::params::id::toneAmount, 100.0f);
+        set (p, proref::params::id::stereoOn, 0.0f);
 
         auto dull = programNoise (static_cast<int> (sampleRate) * 6);
         const auto keep = static_cast<float> (std::exp (-2.0 * 3.14159265358979 * 1500.0 / sampleRate));
@@ -398,22 +441,33 @@ int main (int argc, char* argv[])
 
     // A dynamics match at work, at its whole Amount, with the EQ that MATCH made beside it
     // switched off: the four bands, each with its gain moving as the reference's levels do.
-    const auto withDynamics = [&masterFile, &failed] (proref::Processor& p, bool lowLatency, const juce::AudioBuffer<float>& heard)
+    // Without `stereo` the Stereo key is off, and the row measures what it measured before there
+    // was a stereo match. With it, the reference is the master with its side turned down and the
+    // stereo match is at its whole Amount too: every band's side is given a gain as well.
+    const auto withBands = [&masterFile, &narrowFile, &failed] (proref::Processor& p, bool lowLatency, const juce::AudioBuffer<float>& heard, bool stereo)
     {
-        p.getReferences().load (0, masterFile);
+        p.getReferences().load (0, stereo ? narrowFile : masterFile);
         p.getReferences().waitUntilLoaded (60000);
         set (p, proref::params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
         set (p, proref::params::id::toneOn, 0.0f);
         set (p, proref::params::id::dynamicsAmount, 100.0f);
+        set (p, proref::params::id::stereoOn, stereo ? 1.0f : 0.0f);
+        set (p, proref::params::id::stereoAmount, 100.0f);
         play (p, heard);
 
         const auto outcome = p.matchNow();
         p.getTone().update();
         p.getDynamics().update();
+        const auto view = p.getDynamics().getView();
 
-        if (outcome != proref::Processor::MatchOutcome::matched || ! p.getDynamics().getView().matched)
+        if (outcome != proref::Processor::MatchOutcome::matched || ! view.matched)
         {
             std::printf ("The benchmark's dynamics match was not made: its rows would measure the bands at rest.\n");
+            failed = true;
+        }
+        else if (stereo && ! view.stereo.matched)
+        {
+            std::printf ("The benchmark's stereo match was not made: its rows would measure the dynamics alone.\n");
             failed = true;
         }
     };
@@ -424,14 +478,17 @@ int main (int argc, char* argv[])
 
     // The audio thread's share only: the measuring runs on a thread of its own, beside it.
     const Row rows[] = {
-        { "No reference", 1.0, sampleRate, &source, false, [] (proref::Processor&) {} },
-        { "Reference loaded, listening to A", 1.0, sampleRate, &source, false, [&withReference] (proref::Processor& p) { withReference (p, false); } },
-        { "Listening to B (reference, level-matched)", 1.0, sampleRate, &source, false, [&withReference] (proref::Processor& p) { withReference (p, true); } },
-        { "EQ match, Mastering (linear phase)", 3.0, sampleRate, &source, false, [&withMatch] (proref::Processor& p) { withMatch (p, false); } },
-        { "EQ match, Low latency (minimum phase)", 3.0, sampleRate, &source, false, [&withMatch] (proref::Processor& p) { withMatch (p, true); } },
-        { "Dynamics match, Mastering", 4.0, sampleRate, &steppedSource, true, [&withDynamics, &mine] (proref::Processor& p) { withDynamics (p, false, mine); } },
-        { "Dynamics match, Low latency", 4.0, sampleRate, &steppedSource, true, [&withDynamics, &mine] (proref::Processor& p) { withDynamics (p, true, mine); } },
-        { "Dynamics match, Mastering, at 192 kHz", 0.0, highRate, &steppedSourceHigh, true, [&withDynamics, &mineHigh] (proref::Processor& p) { withDynamics (p, false, mineHigh); } },
+        { "No reference", 1.0, sampleRate, &source, false, false, [] (proref::Processor&) {} },
+        { "Reference loaded, listening to A", 1.0, sampleRate, &source, false, false, [&withReference] (proref::Processor& p) { withReference (p, false); } },
+        { "Listening to B (reference, level-matched)", 1.0, sampleRate, &source, false, false, [&withReference] (proref::Processor& p) { withReference (p, true); } },
+        { "EQ match, Mastering (linear phase)", 3.0, sampleRate, &source, false, false, [&withMatch] (proref::Processor& p) { withMatch (p, false); } },
+        { "EQ match, Low latency (minimum phase)", 3.0, sampleRate, &source, false, false, [&withMatch] (proref::Processor& p) { withMatch (p, true); } },
+        { "Dynamics match, Mastering", 4.0, sampleRate, &steppedSource, true, false, [&withBands, &mine] (proref::Processor& p) { withBands (p, false, mine, false); } },
+        { "Dynamics match, Low latency", 4.0, sampleRate, &steppedSource, true, false, [&withBands, &mine] (proref::Processor& p) { withBands (p, true, mine, false); } },
+        { "Dynamics and stereo match, Mastering", 4.0, sampleRate, &steppedSource, true, true, [&withBands, &mine] (proref::Processor& p) { withBands (p, false, mine, true); } },
+        { "Dynamics and stereo match, Low latency", 4.0, sampleRate, &steppedSource, true, true, [&withBands, &mine] (proref::Processor& p) { withBands (p, true, mine, true); } },
+        { "Dynamics match, Mastering, at 192 kHz", 0.0, highRate, &steppedSourceHigh, true, false, [&withBands, &mineHigh] (proref::Processor& p) { withBands (p, false, mineHigh, false); } },
+        { "Dynamics and stereo match, Mastering, at 192 kHz", 0.0, highRate, &steppedSourceHigh, true, true, [&withBands, &mineHigh] (proref::Processor& p) { withBands (p, false, mineHigh, true); } },
     };
 
     std::printf ("ProRef %s CPU, %d s at %.0f Hz in blocks of %d, median of %d runs, one core\n\n",
@@ -459,7 +516,7 @@ int main (int argc, char* argv[])
         const auto percent = measuringPercent (source, runs);
         const auto ok = percent <= budget * failAt;
         failed = failed || ! ok;
-        std::printf ("| Measuring: meters, spectra and the capture (own thread, not audio) | %.3f | %.1f | - | %s |\n", percent, budget, ok ? "ok" : "OVER");
+        std::printf ("| Measuring: meters, spectra, widths and the capture (own thread, not audio) | %.3f | %.1f | - | %s |\n", percent, budget, ok ? "ok" : "OVER");
     }
 
     // What MATCH costs away from the audio thread: nobody waits for it, but it should be there
@@ -468,28 +525,27 @@ int main (int argc, char* argv[])
 
     {
         const auto minute = toBuffer (dynamic::steppedNoise (60.0, 22, sampleRate));
-        const auto taken = solveSeconds (masterFile, minute, runs);
+        const auto taken = solveSeconds (narrowFile, minute, runs);
         const auto ok = taken >= 0.0 && taken <= solveLimitSeconds * failAt;
         failed = failed || ! ok;
 
         if (taken >= 0.0)
-            std::printf ("| Dynamics solve, 60 s of mix, reference measured | %.2f | %.1f | %s |\n", taken, solveLimitSeconds, ok ? "ok" : "OVER");
+            std::printf ("| Dynamics and stereo solve, 60 s of mix, reference measured | %.2f | %.1f | %s |\n", taken, solveLimitSeconds, ok ? "ok" : "OVER");
         else
-            std::printf ("| Dynamics solve, 60 s of mix, reference measured | - | %.1f | NO MATCH |\n", solveLimitSeconds);
+            std::printf ("| Dynamics and stereo solve, 60 s of mix, reference measured | - | %.1f | NO MATCH |\n", solveLimitSeconds);
     }
 
     {
-        const auto taken = referenceSeconds (masterFile, runs);
+        const auto taken = referenceSeconds (narrowFile, runs);
         failed = failed || taken < 0.0;
 
         if (taken >= 0.0)
-            std::printf ("| Measuring a reference's dynamics, 20 s | %.2f | - | reported |\n", taken);
+            std::printf ("| Measuring a reference's dynamics and width, 20 s | %.2f | - | reported |\n", taken);
         else
-            std::printf ("| Measuring a reference's dynamics, 20 s | - | - | NOT MEASURED |\n");
+            std::printf ("| Measuring a reference's dynamics and width, 20 s | - | - | NOT MEASURED |\n");
     }
 
-    referenceFile.deleteFile();
-    masterFile.deleteFile();
+    deleteFiles();
     std::fflush (stdout);
     return failed ? 1 : 0;
 }

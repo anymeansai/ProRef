@@ -1993,6 +1993,20 @@ PROREF_TEST (everyModuleOffIsMyMixBitForBit)
         CHECK (p->getDynamics().getView().matched && p->getDynamics().getView().stereo.matched);
     }
 
+    // The three knobs at nothing with every key on, as the README says it. The press made an
+    // EQ match as well, and that one is heard as soon as the Tone knob alone is up.
+    for (const auto toneAmount : { 0.0f, 100.0f })
+    {
+        const auto p = restored (made.state);
+        setParameter (*p, params::id::toneOn, 1.0f);
+        setParameter (*p, params::id::toneAmount, toneAmount);
+        setParameter (*p, params::id::dynamicsAmount, 0.0f);
+        setParameter (*p, params::id::stereoAmount, 0.0f);
+        CHECK (p->getTone().getView().matched);
+        CHECK_MSG (sameBits (throughPlugIn (*p, input), unchanged) == (toneAmount <= 0.0f),
+                   "every key on, the Dynamics and Stereo knobs at nothing, the Tone knob at " << toneAmount);
+    }
+
     // The stereo match alone.
     for (const auto* dynamicsOff : { params::id::dynamicsOn, params::id::dynamicsAmount })
     {

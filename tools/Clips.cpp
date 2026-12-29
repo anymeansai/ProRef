@@ -2,12 +2,14 @@
 //
 // Renders short clips to hear what the plug-in does, through the plug-in itself as a host runs it.
 // The music is made here, from oscillators and noise, so that the clips can be given to anybody.
-// Every clip is at the same loudness. There are three takes:
+// Every clip is at the same loudness, but for two pairs that say otherwise below. There are three
+// takes of the tone and the dynamics, with the Stereo key off, so that what they print is what
+// those two do:
 //
 //   A band with a kick, mixed dull and loose, matched to a finished master of another song, which
 //   is brighter and compressed. The mix as it was; the tone alone (Amount 50 % and 100 %); the
-//   dynamics alone (40 % and 100 %); both, as a session opens (tone 50 %, dynamics 40 %) and
-//   whole; and the reference.
+//   dynamics alone (40 % and 100 %); both, at the Amounts a session opens with (tone 50 %,
+//   dynamics 40 %) and whole; and the reference.
 //
 //   A chord held from end to end over soft drums, matched to the same chord with drums that hit
 //   hard. The dynamics alone, at 40 % and at 100 %. This is the known limit of the dynamics match
@@ -17,18 +19,38 @@
 //   Six seconds of the band. That is enough for the tone and too little for the dynamics: the
 //   tool says so, and there is no dynamics clip of it.
 //
+// And six of the stereo match, with the Tone and the Dynamics keys off, so that the side's gains
+// are all that is heard (pairs 1, 2 and 5 want headphones or two speakers):
+//
+//   1  A narrow mix against a wide master of it: before, Stereo 50 %, Stereo 100 %, the master.
+//   2  A wide mix against a narrower reference: before, 50 %, 100 %, the reference.
+//   3  The side alone of 1 (left less right), before and at 100 %: what the match turned up. The
+//      two keep the loudness they have against each other.
+//   4  The mono sum of 1 (left and right together), before and at 100 %: the same sound twice,
+//      because a side gain is no part of the mono sum. The two are given one gain, and the tool
+//      prints how far apart they are.
+//   5  A mix with wide bass against a master of it with the bass in the centre: before, 100 %,
+//      the master.
+//   6  A mono mix against a wide reference: nothing is widened, and before and after are one file.
+//
 // Prints how far the mix's tone is from the reference's before and after; for each band how far
 // the spread of its levels is from the reference's before and after, and what MATCH found for it
 // (the exponent among it, with how sudden each side's moves are, which is what the exponent is
-// set by); and the highest and the lowest gain each band was given in each clip.
+// set by); the highest and the lowest gain each band was given in each clip; and for the stereo
+// takes each band's side over mid and correlation before, after and in the reference, what MATCH
+// asked and gave, and how far each band's level moved; and last, how far the dynamics alone move
+// a band's width, which the stereo match does not weigh in.
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
 #include "dsp/Loudness.h"
+#include "dsp/StereoSolve.h"
 #include "engine/DynamicsMatch.h"
+#include "ui/ReferencingPanel.h"
 
 #include "dsp/Dynamic.h"
 #include "dsp/Measure.h"
+#include "dsp/Width.h"
 #include "reference/Files.h"
 
 #include <algorithm>
@@ -50,6 +72,7 @@ namespace
     constexpr int renderBlockSize = 32;     // a cell of the bands' gains: every gain a band is given is seen
     constexpr double twoPi = 2.0 * signals::pi;
     constexpr double clipSeconds = 8.0;
+    constexpr double monoApartLimitDb = -120.0;    // the most a stereo match may leave of a difference in the mono sum
 
     using dynamic::numBands;
     using Gains = std::array<float, numBands>;
@@ -250,6 +273,69 @@ namespace
         return out;
     }
 
+    /** A shaker on the sixteenths, wide: the top of two noises, one on each side. */
+    signals::Stereo shaker (const Song& song, double seconds, double level)
+    {
+        signals::Stereo out;
+        const auto count = static_cast<int> (rate * seconds);
+        out.left.resize (static_cast<size_t> (count));
+        out.right.resize (static_cast<size_t> (count));
+
+        std::mt19937 random (song.seed + 101u);
+        std::uniform_real_distribution<double> white (-1.0, 1.0);
+        const auto beat = 60.0 / song.bpm;
+        const auto keep = std::exp (-twoPi * 6000.0 / rate);
+        double low[2] = {};
+
+        for (int i = 0; i < count; ++i)
+        {
+            const auto beats = (i / rate) / beat;
+            const auto inSixteenth = (beats * 4.0 - std::floor (beats * 4.0)) * beat * 0.25;
+            const auto hit = level * (0.25 + 0.75 * std::exp (-inSixteenth * 40.0));
+
+            for (int side = 0; side < 2; ++side)
+            {
+                const auto hiss = white (random);
+                low[side] = keep * low[side] + (1.0 - keep) * hiss;
+                (side == 0 ? out.left : out.right)[static_cast<size_t> (i)] = static_cast<float> (hit * (hiss - low[side]));
+            }
+        }
+
+        return out;
+    }
+
+    /** The song's bass line once more, doubled wide as a chorus leaves it: one saw a little flat
+        on the left, one a little sharp on the right, their tops taken away.
+    */
+    signals::Stereo bassDouble (const Song& song, double seconds, double level)
+    {
+        signals::Stereo out;
+        const auto count = static_cast<int> (rate * seconds);
+        out.left.resize (static_cast<size_t> (count));
+        out.right.resize (static_cast<size_t> (count));
+
+        const auto beat = 60.0 / song.bpm;
+        const auto keep = std::exp (-twoPi * 420.0 / rate);
+        double phase[2] = {}, low[2] = {};
+
+        for (int i = 0; i < count; ++i)
+        {
+            const auto beats = (i / rate) / beat;
+            const auto bar = static_cast<int> (beats / 4.0) % 4;
+            const auto inEighth = (beats * 2.0 - std::floor (beats * 2.0)) * beat * 0.5;
+            const auto played = level * (0.35 + 0.65 * std::exp (-inEighth * 5.0));
+
+            for (int side = 0; side < 2; ++side)
+            {
+                phase[side] += hertz (song.roots[bar]) * (side == 0 ? 0.996 : 1.004) / rate;
+                low[side] = keep * low[side] + (1.0 - keep) * (2.0 * (phase[side] - std::floor (phase[side])) - 1.0);
+                (side == 0 ? out.left : out.right)[static_cast<size_t> (i)] = static_cast<float> (played * low[side]);
+            }
+        }
+
+        return out;
+    }
+
     void filter (signals::Stereo& s, const measure::Biquad& section)
     {
         section.process (s.left);
@@ -348,6 +434,8 @@ namespace
         float toneAmount;
         bool dynamics;
         float dynamicsAmount;
+        bool stereo;
+        float stereoAmount;
     };
 
     /** One mix through the plug-in at one setting. */
@@ -356,17 +444,23 @@ namespace
         signals::Stereo whole;          // all of it, in step with what went in
         signals::Stereo clip;           // its last seconds, for listening
         Gains highest {}, lowest {};    // the gain each band was given within the clip, in dB
+        Gains side {};                  // the gain each band's side had as the clip ended, in dB
     };
 
-    /** One mix in a plug-in of its own: the reference loaded, the mix heard, MATCH pressed. */
+    /** One mix in a plug-in of its own: the reference loaded, the mix heard, MATCH pressed.
+        `toneAtThePress` is the Tone key as MATCH is pressed. The bands are matched for the audio
+        that reaches them, which is my mix through the EQ if that key is on: a take of the stereo
+        match alone has it off, and is then solved for the mix as its clips play it.
+    */
     struct Take
     {
-        Take (const signals::Stereo& mixToUse, const juce::File& referenceFile, double clipLength)
+        Take (const signals::Stereo& mixToUse, const juce::File& referenceFile, double clipLength, bool toneAtThePress = true)
             : mix (mixToUse),
               clipSamples ((static_cast<int> (rate * clipLength) / blockSize) * blockSize)
         {
             processor.setPlayConfigDetails (2, 2, rate, blockSize);
             processor.prepareToPlay (rate, blockSize);
+            set (processor, proref::params::id::toneOn, toneAtThePress ? 1.0f : 0.0f);
             processor.getReferences().load (0, referenceFile);
             loaded = processor.getReferences().waitUntilLoaded (60000);
 
@@ -405,6 +499,8 @@ namespace
             set (processor, proref::params::id::toneAmount, settings.toneAmount);
             set (processor, proref::params::id::dynamicsOn, settings.dynamics ? 1.0f : 0.0f);
             set (processor, proref::params::id::dynamicsAmount, settings.dynamicsAmount);
+            set (processor, proref::params::id::stereoOn, settings.stereo ? 1.0f : 0.0f);
+            set (processor, proref::params::id::stereoAmount, settings.stereoAmount);
             processor.getTone().update();
             processor.getDynamics().update();       // the bands follow the EQ as it is now
             processor.reset();
@@ -437,6 +533,8 @@ namespace
                         result.highest[b] = std::max (result.highest[b], gains[b]);
                         result.lowest[b] = std::min (result.lowest[b], gains[b]);
                     }
+
+                    result.side = processor.getBands().getSideGainsDb();
                 }
             }
 
@@ -485,6 +583,8 @@ namespace
         signals::Stereo audio;
         bool hasGains = false;
         Gains highest {}, lowest {};
+        bool paired = false;            // one of two that keep their loudness against each other
+        double pairLoudness = 0.0;      // the louder of the two, LUFS: the one that is brought to the common loudness
     };
 
     Clip plain (const char* name, signals::Stereo audio)
@@ -584,6 +684,163 @@ namespace
                 std::printf ("  band %d: the exponent is at its limit. Its hits are made as much softer as MATCH may\n", number);
         }
     }
+
+    //==============================================================================
+    // The stereo match.
+
+    /** What there is to read of a signal's width, band by band: through the linear-phase split,
+        which is the one these clips play through, over the sound that counts, as MATCH reads it.
+    */
+    struct Read
+    {
+        width::PerBand sideOverMidDb {}, correlation {}, levelDb {};
+    };
+
+    Read readOf (const signals::Stereo& signal)
+    {
+        const auto measure = width::readThrough (signal, width::Split::fir, rate);
+        Read read;
+        read.sideOverMidDb = width::widthsOf (measure);
+
+        for (size_t b = 0; b < read.correlation.size(); ++b)
+        {
+            const auto sums = width::sumsOf (measure.whole[b]);
+            read.correlation[b] = sums.correlationAfter (1.0);
+            read.levelDb[b] = width::decibels (sums.mid + sums.side);
+        }
+
+        return read;
+    }
+
+    /** A row of side over mid. A band with no side at all has no figure. */
+    void printWidths (const char* what, const width::PerBand& widthsDb)
+    {
+        std::printf ("  %-34s", what);
+
+        for (const auto db : widthsDb)
+        {
+            if (db > -200.0)
+                std::printf (" %7.2f", db);
+            else
+                std::printf (" %7s", "no side");
+        }
+
+        std::printf ("\n");
+    }
+
+    width::PerBand less (const width::PerBand& a, const width::PerBand& b)
+    {
+        width::PerBand difference {};
+
+        for (size_t i = 0; i < difference.size(); ++i)
+            difference[i] = a[i] - b[i];
+
+        return difference;
+    }
+
+    /** Left and right together, and left less right: each as one sound on both speakers. */
+    signals::Stereo monoOf (const signals::Stereo& s)
+    {
+        const auto mid = width::midOf (s);
+        return { mid, mid };
+    }
+
+    signals::Stereo sideOf (const signals::Stereo& s)
+    {
+        const auto side = width::sideOf (s);
+        return { side, side };
+    }
+
+    /** How far under the first of two sounds their difference is, in dB; and whether there is
+        none at all. (Of one channel: both of these are one sound on both speakers.)
+    */
+    double differenceDb (const signals::Stereo& a, const signals::Stereo& b)
+    {
+        auto power = 0.0, difference = 0.0;
+
+        for (int i = 0; i < a.size() && i < b.size(); ++i)
+        {
+            const auto x = static_cast<double> (a.left[static_cast<size_t> (i)]);
+            const auto d = x - static_cast<double> (b.left[static_cast<size_t> (i)]);
+            power += x * x;
+            difference += d * d;
+        }
+
+        return width::decibels (difference) - width::decibels (power);
+    }
+
+    bool sameSamples (const signals::Stereo& a, const signals::Stereo& b)
+    {
+        return a.left == b.left && a.right == b.right;
+    }
+
+    bool anyGain (const Gains& gains)
+    {
+        for (const auto gain : gains)
+            if (gain > 0.0f || gain < 0.0f)
+                return true;
+
+        return false;
+    }
+
+    /** Two clips that keep the loudness they have against each other. */
+    void pair (Clip& a, Clip& b)
+    {
+        a.paired = b.paired = true;
+        a.pairLoudness = b.pairLoudness = std::max (loudnessOf (a.audio), loudnessOf (b.audio));
+    }
+
+    /** What a stereo take did, band by band: side over mid and correlation in my mix, in each
+        render and in the reference; what MATCH asked of each band and gave it, in the window's
+        own words; and how far each band's level and the mix's loudness moved. `half` is the
+        render at 50 %, where there is one. (With no stereo match there is the width alone.)
+    */
+    void printStereo (const char* title, const Take& take, const Render* half, const Render& whole, const signals::Stereo& reference)
+    {
+        using Panel = proref::ui::ReferencingPanel;
+
+        const auto& stereo = take.dynamics.stereo;
+        const auto before = readOf (take.mix), after = readOf (whole.whole), wanted = readOf (reference);
+        const auto line = Panel::stereoLineText (stereo, 0);
+
+        std::printf ("\n%s\n", title);
+        std::printf ("  the window's line: %s\n", line.isEmpty() ? "none (nothing held the match)" : line.toRawUTF8());
+        std::printf ("  %-34s %7s %7s %7s %7s\n", "", "band 1", "band 2", "band 3", "band 4");
+        printWidths ("side over mid, dB: my mix before", before.sideOverMidDb);
+
+        if (half != nullptr)
+            printWidths ("  Stereo 50", readOf (half->whole).sideOverMidDb);
+
+        printWidths ("  Stereo 100", after.sideOverMidDb);
+        printWidths ("  the reference", wanted.sideOverMidDb);
+        printBands ("correlation: my mix before", before.correlation);
+
+        if (half != nullptr)
+            printBands ("  Stereo 50", readOf (half->whole).correlation);
+
+        printBands ("  Stereo 100", after.correlation);
+        printBands ("  the reference", wanted.correlation);
+
+        if (! stereo.matched)
+            return;
+
+        if (half != nullptr)
+            printBands ("level change, dB: Stereo 50", less (readOf (half->whole).levelDb, before.levelDb));
+
+        printBands (half != nullptr ? "  Stereo 100" : "level change, dB: Stereo 100", less (after.levelDb, before.levelDb));
+
+        const auto mixLoudness = loudnessOf (take.mix);
+
+        if (half != nullptr)
+            std::printf ("  the mix's loudness moved by %+.2f LU at Stereo 50 and by %+.2f LU at Stereo 100\n",
+                         loudnessOf (half->whole) - mixLoudness, loudnessOf (whole.whole) - mixLoudness);
+        else
+            std::printf ("  the mix's loudness moved by %+.2f LU at Stereo 100\n", loudnessOf (whole.whole) - mixLoudness);
+
+        for (size_t b = 0; b < stereo.bands[0].size(); ++b)
+            std::printf ("  %s (to the hundredth: asked %+.2f dB, given %+.2f dB)\n", Panel::stereoBandText (stereo.bands[0][b], static_cast<int> (b)).toRawUTF8(),
+                         static_cast<double> (stereo.bands[0][b].askedDb), static_cast<double> (stereo.bands[0][b].sideDb));
+    }
 }
 
 int main (int argc, char* argv[])
@@ -627,14 +884,41 @@ int main (int argc, char* argv[])
     auto chordReference = heldChord (24.0, 6.0, 37);
     signals::scale (chordReference, 0.8 / peakOf (chordReference));
 
+    // The stereo takes: a third song, with a shaker that is on both sides, so that every band
+    // above the lows has a side to turn up or down. It is the wide master of the first pair and
+    // the wide mix of the second; the narrow mix is the same with its side 5 dB down, and the
+    // narrower reference with its side 6 dB down. With nothing else between a mix and its
+    // reference, what the match made of the mix can be read against the reference band by band.
+    const Song stereoSong { 112.0, { 33, 36, 31, 29 }, 3, 41, 0.3 };
+    auto wide = band (stereoSong, 24.0);
+    width::addTo (wide, shaker (stereoSong, 24.0, 0.08));
+
+    // The fifth pair: the bass doubled wide, and a master of it whose side has no lows left.
+    auto wideBass = wide;
+    width::addTo (wideBass, bassDouble (stereoSong, 24.0, 0.3));
+    signals::scale (wideBass, 0.5 / peakOf (wideBass));
+    const auto centredBass = width::fromMidSide (width::midOf (wideBass),
+                                                 width::filtered (width::sideOf (wideBass), { width::Section::highPass (rate, 200.0),
+                                                                                              width::Section::highPass (rate, 200.0) }));
+
+    signals::scale (wide, 0.5 / peakOf (wide));
+    const auto narrow = width::withSideScaled (wide, -5.0);
+    const auto narrower = width::withSideScaled (wide, -6.0);
+    const auto monoMix = monoOf (wide);
+
     files::TempFolder temp;
     const auto referenceFile = temp.file ("Reference.wav");
     const auto chordReferenceFile = temp.file ("Chord reference.wav");
     const auto mineFile = temp.file ("Mine.wav");
     const auto chordFile = temp.file ("Chord.wav");
+    const auto wideFile = temp.file ("Wide master.wav");
+    const auto narrowerFile = temp.file ("Narrower reference.wav");
+    const auto centredBassFile = temp.file ("Centred bass master.wav");
 
     if (! files::write (referenceFile, reference, rate) || ! files::write (chordReferenceFile, chordReference, rate)
-        || ! files::write (mineFile, mine, rate) || ! files::write (chordFile, chord, rate))
+        || ! files::write (mineFile, mine, rate) || ! files::write (chordFile, chord, rate)
+        || ! files::write (wideFile, wide, rate) || ! files::write (narrowerFile, narrower, rate)
+        || ! files::write (centredBassFile, centredBass, rate))
     {
         std::printf ("Could not write the takes.\n");
         return 1;
@@ -659,12 +943,12 @@ int main (int argc, char* argv[])
         return 1;
     }
 
-    const auto toneHalf = bandTake.render ({ true, 50.0f, false, 40.0f });
-    const auto toneWhole = bandTake.render ({ true, 100.0f, false, 40.0f });
-    const auto dynamicsSome = bandTake.render ({ false, 50.0f, true, 40.0f });
-    const auto dynamicsWhole = bandTake.render ({ false, 50.0f, true, 100.0f });
-    const auto bothAsOpened = bandTake.render ({ true, 50.0f, true, 40.0f });
-    const auto bothWhole = bandTake.render ({ true, 100.0f, true, 100.0f });
+    const auto toneHalf = bandTake.render ({ true, 50.0f, false, 40.0f, false, 50.0f });
+    const auto toneWhole = bandTake.render ({ true, 100.0f, false, 40.0f, false, 50.0f });
+    const auto dynamicsSome = bandTake.render ({ false, 50.0f, true, 40.0f, false, 50.0f });
+    const auto dynamicsWhole = bandTake.render ({ false, 50.0f, true, 100.0f, false, 50.0f });
+    const auto bothAsOpened = bandTake.render ({ true, 50.0f, true, 40.0f, false, 50.0f });
+    const auto bothWhole = bandTake.render ({ true, 100.0f, true, 100.0f, false, 50.0f });
 
     const auto tourFirst = clips.size();
     clips.push_back (plain ("1-my-mix-before.wav", bandTake.before()));
@@ -694,8 +978,8 @@ int main (int argc, char* argv[])
         return 1;
     }
 
-    const auto chordSome = chordTake.render ({ false, 50.0f, true, 40.0f });
-    const auto chordWhole = chordTake.render ({ false, 50.0f, true, 100.0f });
+    const auto chordSome = chordTake.render ({ false, 50.0f, true, 40.0f, false, 50.0f });
+    const auto chordWhole = chordTake.render ({ false, 50.0f, true, 100.0f, false, 50.0f });
 
     clips.push_back (plain ("chord-1-before.wav", chordTake.before()));
     clips.push_back (rendered ("chord-2-dynamics-40.wav", chordSome, true));
@@ -714,17 +998,115 @@ int main (int argc, char* argv[])
     }
 
     clips.push_back (plain ("short-1-before.wav", shortTake.before()));
-    clips.push_back (rendered ("short-2-tone-50.wav", shortTake.render ({ true, 50.0f, false, 40.0f }), false));
+    clips.push_back (rendered ("short-2-tone-50.wav", shortTake.render ({ true, 50.0f, false, 40.0f, false, 50.0f }), false));
 
     if (shortTake.dynamics.matched)
     {
         // Not what six seconds are expected to give; if they do, the clip is made like any other.
-        clips.push_back (rendered ("short-3-tone-50-dynamics-40.wav", shortTake.render ({ true, 50.0f, true, 40.0f }), true));
+        clips.push_back (rendered ("short-3-tone-50-dynamics-40.wav", shortTake.render ({ true, 50.0f, true, 40.0f, false, 50.0f }), true));
     }
     else
     {
         shortReason = shortTake.whyNoDynamics();
     }
+
+    //==============================================================================
+    // The stereo match alone: the Tone key off as MATCH is pressed and after, the Dynamics key
+    // off in every render.
+    const Settings stereoHalf { false, 50.0f, false, 40.0f, true, 50.0f };
+    const Settings stereoWhole { false, 50.0f, false, 40.0f, true, 100.0f };
+
+    Take narrowTake (narrow, wideFile, clipSeconds, false);
+    Take wideTake (wide, narrowerFile, clipSeconds, false);
+    Take bassTake (wideBass, centredBassFile, clipSeconds, false);
+    Take monoTake (monoMix, wideFile, clipSeconds, false);
+
+    for (const auto* take : { &narrowTake, &wideTake, &bassTake, &monoTake })
+    {
+        if (! take->loaded || ! take->toneMatched)
+        {
+            std::printf ("A stereo take: MATCH was not made.\n");
+            return 1;
+        }
+    }
+
+    for (const auto* take : { &narrowTake, &wideTake, &bassTake })
+    {
+        if (! take->dynamics.stereo.matched)
+        {
+            std::printf ("A stereo take that has a width to match got no stereo match: %s\n",
+                         proref::ui::ReferencingPanel::stereoLineText (take->dynamics.stereo, 0).toRawUTF8());
+            return 1;
+        }
+    }
+
+    const auto narrowHalf = narrowTake.render (stereoHalf);
+    const auto narrowWhole = narrowTake.render (stereoWhole);
+    const auto wideHalf = wideTake.render (stereoHalf);
+    const auto wideWhole = wideTake.render (stereoWhole);
+    const auto bassWhole = bassTake.render (stereoWhole);
+    const auto monoWhole = monoTake.render (stereoWhole);
+
+    // A clip of the stereo match has to be one: some band's side with a gain as it ended.
+    for (const auto* render : { &narrowHalf, &narrowWhole, &wideHalf, &wideWhole, &bassWhole })
+    {
+        if (! anyGain (render->side))
+        {
+            std::printf ("A stereo clip was rendered with no side gain at work.\n");
+            ok = false;
+        }
+    }
+
+    clips.push_back (plain ("stereo-1-narrow-mix-before.wav", narrowTake.before()));
+    clips.push_back (rendered ("stereo-1-stereo-50.wav", narrowHalf, false));
+    clips.push_back (rendered ("stereo-1-stereo-100.wav", narrowWhole, false));
+    clips.push_back (plain ("stereo-1-wide-master.wav", part (wide, wide.size() - narrowTake.clipSamples, narrowTake.clipSamples)));
+
+    clips.push_back (plain ("stereo-2-wide-mix-before.wav", wideTake.before()));
+    clips.push_back (rendered ("stereo-2-stereo-50.wav", wideHalf, false));
+    clips.push_back (rendered ("stereo-2-stereo-100.wav", wideWhole, false));
+    clips.push_back (plain ("stereo-2-narrower-reference.wav", part (narrower, narrower.size() - wideTake.clipSamples, wideTake.clipSamples)));
+
+    // The side alone of the first pair: the after is at the loudness of every other clip, and
+    // the before as far under it as the match turned the side up. Each brought to that loudness
+    // by itself, the two would sound all but alike.
+    auto sideBefore = plain ("stereo-3-side-of-1-before.wav", sideOf (narrowTake.before()));
+    auto sideAfter = plain ("stereo-3-side-of-1-stereo-100.wav", sideOf (narrowWhole.clip));
+    pair (sideBefore, sideAfter);
+    const auto sideUpBy = loudnessOf (sideAfter.audio) - loudnessOf (sideBefore.audio);
+    clips.push_back (sideBefore);
+    clips.push_back (sideAfter);
+
+    // The mono sum of the first pair: one gain for both, so that what is written differs by
+    // what the plug-in did and by nothing else. It has to be next to nothing: far under what
+    // 24 bits can hold.
+    auto monoBefore = plain ("stereo-4-mono-of-1-before.wav", monoOf (narrowTake.before()));
+    auto monoAfter = plain ("stereo-4-mono-of-1-stereo-100.wav", monoOf (narrowWhole.clip));
+    pair (monoBefore, monoAfter);
+    const auto monoApartDb = differenceDb (monoBefore.audio, monoAfter.audio);
+    const auto monoIsTheSame = sameSamples (monoBefore.audio, monoAfter.audio);
+    clips.push_back (monoBefore);
+    clips.push_back (monoAfter);
+
+    if (monoApartDb > monoApartLimitDb)
+    {
+        std::printf ("The mono sum of the first stereo pair is not the same before and after: %.1f dB under itself.\n", monoApartDb);
+        ok = false;
+    }
+
+    clips.push_back (plain ("stereo-5-wide-bass-before.wav", bassTake.before()));
+    clips.push_back (rendered ("stereo-5-stereo-100.wav", bassWhole, false));
+    clips.push_back (plain ("stereo-5-centred-bass-master.wav", part (centredBass, centredBass.size() - bassTake.clipSamples, bassTake.clipSamples)));
+
+    // A mono mix is not widened: what comes out at Stereo 100 % is the mix, sample for sample,
+    // and there is one file of it.
+    if (monoTake.dynamics.stereo.matched || ! sameSamples (monoWhole.whole, monoTake.mix))
+    {
+        std::printf ("The mono mix did not come out of the stereo match as it went in.\n");
+        ok = false;
+    }
+
+    clips.push_back (plain ("stereo-6-mono-mix-before-and-after.wav", monoTake.before()));
 
     //==============================================================================
     // What can be measured of it, before the clips are brought to one loudness.
@@ -737,19 +1119,22 @@ int main (int argc, char* argv[])
     const auto referenceLevels = dynamic::bandLevels (reference, rate);
     const auto chordReferenceLevels = dynamic::bandLevels (chordReference, rate);
 
-    // All at one loudness, the loudest that leaves every clip clear of full scale.
+    // All at one loudness, the loudest that leaves every clip clear of full scale. (Of two that
+    // keep their loudness against each other, the louder is the one at that loudness.)
     auto level = -14.0;
+    const auto loudnessFor = [] (const Clip& clip) { return clip.paired ? clip.pairLoudness : loudnessOf (clip.audio); };
 
     for (const auto& clip : clips)
-        level = std::min (level, loudnessOf (clip.audio) + 20.0 * std::log10 (0.89 / peakOf (clip.audio)));
+        level = std::min (level, loudnessFor (clip) + 20.0 * std::log10 (0.89 / peakOf (clip.audio)));
 
     for (auto& clip : clips)
     {
-        signals::scale (clip.audio, std::pow (10.0, (level - loudnessOf (clip.audio)) / 20.0));
+        signals::scale (clip.audio, std::pow (10.0, (level - loudnessFor (clip)) / 20.0));
         fadeEnds (clip.audio);
     }
 
-    // One file to play from end to end: before, after as a session opens, the reference.
+    // One file to play from end to end: before, after at the Amounts a session opens with, the
+    // reference.
     signals::Stereo gap;
     gap.left.assign (static_cast<size_t> (rate * 0.6), 0.0f);
     gap.right = gap.left;
@@ -772,7 +1157,7 @@ int main (int argc, char* argv[])
     if (! shortReason.empty())
         std::printf ("no dynamics clip of the short take: %s.\n", shortReason.c_str());
 
-    std::printf ("\nEvery clip at %.1f LUFS.\n", level);
+    std::printf ("\nEvery clip at %.1f LUFS, but stereo-3 before (under it by what the match turned the side up) and the two of stereo-4 (one gain for both).\n", level);
 
     std::printf ("\nThe band. Distance from the reference's tonal balance (RMS over third-octave bands, 40 Hz to 16 kHz):\n");
     std::printf ("  my mix before                      %.2f dB\n", gapBefore);
@@ -813,6 +1198,34 @@ int main (int argc, char* argv[])
                          static_cast<double> (clip.highest[1]), static_cast<double> (clip.lowest[1]),
                          static_cast<double> (clip.highest[2]), static_cast<double> (clip.lowest[2]),
                          static_cast<double> (clip.highest[3]), static_cast<double> (clip.lowest[3]));
+
+    std::printf ("\nThe stereo match alone (Tone and Dynamics off), read through the bands over the whole mix.\n"
+                 "Side over mid: 0 dB is a side as loud as the mid, and a mono band has none. Correlation: 1 is mono.\n");
+    printStereo ("Stereo 1. A narrow mix against a wide master of it:", narrowTake, &narrowHalf, narrowWhole, wide);
+    printStereo ("Stereo 2. A wide mix against a narrower reference:", wideTake, &wideHalf, wideWhole, narrower);
+
+    std::printf ("\nStereo 3. The side alone of 1 is %.2f LU louder at Stereo 100 than before.\n", sideUpBy);
+
+    if (monoIsTheSame)
+        std::printf ("\nStereo 4. The mono sum of 1 at Stereo 100 is the mono sum before, sample for sample.\n");
+    else
+        std::printf ("\nStereo 4. The mono sum of 1 at Stereo 100 differs from the mono sum before by a sound %.1f dB under it\n"
+                     "(the last digit of the sums; the tool fails at %.0f dB).\n", monoApartDb, monoApartLimitDb);
+
+    printStereo ("Stereo 5. A mix with wide bass against a master of it with the bass in the centre:", bassTake, nullptr, bassWhole, centredBass);
+    printStereo ("Stereo 6. A mono mix against a wide reference (no stereo match: the mix comes out sample for sample):", monoTake, nullptr, monoWhole, wide);
+
+    // The stereo match is solved for my mix as it reaches the bands, before the dynamics' gains.
+    // Where a band's loud moments are narrower or wider than its quiet ones, the dynamics then
+    // move its width: by this much in the first two takes.
+    std::printf ("\nThe dynamics and a band's width (the stereo match does not weigh the dynamics in). Side over mid, dB:\n");
+    std::printf ("  %-34s %7s %7s %7s %7s\n", "", "band 1", "band 2", "band 3", "band 4");
+    printWidths ("the band: my mix before", readOf (mine).sideOverMidDb);
+    printWidths ("  dynamics alone, Amount 40", readOf (dynamicsSome.whole).sideOverMidDb);
+    printWidths ("  dynamics alone, Amount 100", readOf (dynamicsWhole.whole).sideOverMidDb);
+    printWidths ("the held chord: my mix before", readOf (chord).sideOverMidDb);
+    printWidths ("  dynamics alone, Amount 40", readOf (chordSome.whole).sideOverMidDb);
+    printWidths ("  dynamics alone, Amount 100", readOf (chordWhole.whole).sideOverMidDb);
 
     return ok ? 0 : 1;
 }
