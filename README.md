@@ -32,7 +32,7 @@ What the stereo match will not do, by design:
 - It stops widening a band where too much of that band would go missing on a mono speaker, sooner in a lower band than in a higher one. The line beside MATCH then reads STEREO: HELD MONO-SAFE. This is held over all of what MATCH heard and in nine of ten of its three-second passages, not at every instant.
 - It does not widen a mix that is mono or nearly so (STEREO: MIX IS NEAR MONO): a side gain cannot make width where there is none. A real stereo mix that is very narrow in every band gets the same line.
 - It makes no stereo match from a reference that is mono or whose channels are out of phase, and it does not narrow a band of your mix whose side is as loud as its mid.
-- It leaves a difference under 0.3 dB alone.
+- It does not act on a difference under 0.3 dB between a band and the reference. Such a band can still be given a small gain: the bands overlap, and the gain keeps the band as wide as it was when a band beside it is moved. On test noise with the second band asked 5 dB wider, the low band was given 1.2 dB less side in Mastering and 1.6 dB less in Low latency, and a sound that only the low band carries is that much narrower. The tooltip of the four bars gives two figures for each band: "asked" is the difference that was measured, "given" is the gain that plays at 100 %.
 
 Five things to know about the stereo match:
 

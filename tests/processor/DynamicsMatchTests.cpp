@@ -2329,8 +2329,13 @@ PROREF_TEST (aSessionSavedWhileTheDynamicsAreSolvedHoldsOnePressOfMatch)
         // Processor::saveWaitMs. The solve of these fifteen seconds takes a fraction of that.
         // Should the machine be so busy that it does not end in time, the save has waited its
         // whole time and holds the EQ with no dynamics (never those of the other reference);
-        // the pair is what is saved once the answer is there.
-        if (p.getDynamics().getView().solving)
+        // the pair is what is saved once the answer is there. Which of the two it holds, the
+        // save itself says: the answer can arrive a moment after the save gave up waiting for
+        // it, and the plug-in asked then is no longer solving.
+        const auto savedAs = xmlOf (state);
+        CHECK (savedAs != nullptr);
+
+        if (savedAs != nullptr && dynamicsIn (*savedAs) == nullptr)
         {
             CHECK_MSG (took >= static_cast<double> (Processor::saveWaitMs) - 1.0, "the save came back after " << took << " ms without the answer");
             const auto early = restored (state);

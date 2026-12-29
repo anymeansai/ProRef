@@ -42,6 +42,7 @@ struct DynamicsData
 struct StereoView
 {
     bool matched = false;                       // there are side gains to play: one of them, in either split, is not 0
+    bool solved = false;                        // the solve ran and no note stopped it. False, too, where no stereo match was ever made: the bands then say nothing
     dsp::StereoNote note = dsp::StereoNote::none;   // why there are none
     std::array<std::array<dsp::StereoBand, dsp::BandLayout::numBands>, 2> bands {};     // [split][band]: linear-phase, then the tree
 };

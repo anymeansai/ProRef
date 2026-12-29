@@ -1263,8 +1263,13 @@ PROREF_TEST (sessionSavedWhileSolvingHoldsOnePress)
         auto state = saved (p);
 
         // (Should the machine be so busy that the answer is not there in time, the save holds
-        // the EQ alone: never anything of the other reference.)
-        if (p.getDynamics().getView().solving)
+        // the EQ alone: never anything of the other reference. Which of the two it holds, the
+        // save itself says. The answer can arrive a moment after the save gave up waiting for
+        // it, and the plug-in asked then is no longer solving.)
+        const auto savedAs = xmlOf (state);
+        CHECK (savedAs != nullptr);
+
+        if (savedAs != nullptr && dynamicsIn (*savedAs) == nullptr)
         {
             const auto early = restored (state);
             CHECK (early->getTone().getMatch().valid && early->getTone().getMatch().referenceName == nameIn (active));
@@ -1995,6 +2000,12 @@ PROREF_TEST (everyModuleOffIsMyMixBitForBit)
 
     // The three knobs at nothing with every key on, as the README says it. The press made an
     // EQ match as well, and that one is heard as soon as the Tone knob alone is up.
+    //
+    // The session was saved with the Tone key off, and the EQ's filter for the key and the knob
+    // as they are set here is made by the EQ's own thread, at its next look. That look is taken
+    // here (settle), so that what is played is the new filter however busy this machine is:
+    // played at once, the three seconds were through before the thread had looked in 7 runs of
+    // 20 on the build machine, and the Tone knob at 100 was then my mix bit for bit.
     for (const auto toneAmount : { 0.0f, 100.0f })
     {
         const auto p = restored (made.state);
@@ -2002,6 +2013,7 @@ PROREF_TEST (everyModuleOffIsMyMixBitForBit)
         setParameter (*p, params::id::toneAmount, toneAmount);
         setParameter (*p, params::id::dynamicsAmount, 0.0f);
         setParameter (*p, params::id::stereoAmount, 0.0f);
+        settle (*p);
         CHECK (p->getTone().getView().matched);
         CHECK_MSG (sameBits (throughPlugIn (*p, input), unchanged) == (toneAmount <= 0.0f),
                    "every key on, the Dynamics and Stereo knobs at nothing, the Tone knob at " << toneAmount);

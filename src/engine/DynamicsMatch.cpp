@@ -408,12 +408,14 @@ void DynamicsMatch::showData()
 
     // The stereo match of the same press. "Matched" is said of what the band engine is given
     // (see stereoProgramOf): an answer of all zeros is no match to play, and its note and its
-    // bands say why.
+    // bands say why. Dynamics with no stereo match beside them (a session saved before there
+    // was one, or a half that could not be read) have no answer at all: `solved` says which.
     view.stereo = {};
 
     if (data.valid)
     {
         view.stereo.matched = data.stereo.valid && data.stereo.atWork();
+        view.stereo.solved = data.stereo.valid;
         view.stereo.note = data.stereo.note;
         view.stereo.bands = data.stereo.bands;
     }

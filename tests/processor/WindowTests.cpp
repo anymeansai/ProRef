@@ -8,6 +8,7 @@
 #include "dsp/Dynamic.h"
 #include "dsp/Width.h"
 #include "processor/PlugIn.h"
+#include "processor/SessionOfM3.h"
 #include "reference/Files.h"
 
 #include "Parameters.h"
@@ -2990,6 +2991,93 @@ PROREF_TEST (windowSaysWhyTheStereoWasHeld)
                      static_cast<double> (answer.stereo.bands[0][0].sideDb), static_cast<double> (answer.stereo.bands[0][1].sideDb),
                      static_cast<double> (answer.stereo.bands[0][2].sideDb), static_cast<double> (answer.stereo.bands[0][3].sideDb),
                      v.panel()->getStereoLine().toRawUTF8());
+    }
+}
+
+PROREF_TEST (sessionWithoutAStereoMatchSaysNothingOfItsBands)
+{
+    // A session that holds an EQ and dynamics and no stereo match: none was ever made for it.
+    // The Stereo cell is dimmed, no line stands beside MATCH, and the bars' tooltip says what
+    // the bars are. Nothing was measured for a stereo match, so nothing is said of any band.
+    const auto opensWithNothingToSay = [] (Window& w, const juce::XmlElement& session, const char* what)
+    {
+        juce::MemoryBlock state;
+        juce::AudioProcessor::copyXmlToBinary (session, state);
+
+        // Opened as a host opens a session: the plug-in first, and then its window.
+        w.close();
+        w.processor.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+        CHECK (w.processor.getReferences().waitUntilLoaded (30000));
+        w.open();
+
+        auto* bars = w.sideBars();
+        CHECK (bars != nullptr && w.panel() != nullptr);
+
+        if (bars == nullptr || w.panel() == nullptr)
+            return;
+
+        w.panel()->refreshNow();
+        const auto view = w.processor.getDynamics().getView();
+        CHECK_MSG (w.processor.getTone().getMatch().valid && view.matched, what << ": the session's EQ and dynamics are not there");
+        CHECK_MSG (! view.stereo.matched && view.stereo.note == dsp::StereoNote::none, what << ": the session opened with a stereo match");
+        CHECK_NEAR (w.value (params::id::stereoOn), 1.0, 0.0);
+        CHECK_MSG (! bars->isMatched() && w.panel()->getStereoLine().isEmpty(), what << ": the line is '" << w.panel()->getStereoLine() << "'");
+        CHECK_MSG (bars->getTooltip() == ui::SideGainView::plainTooltip(), what << ": the tooltip is '" << bars->getTooltip() << "'");
+        CHECK_MSG (bars->getDescription() == ui::SideGainView::plainTooltip(), what << ": the description is '" << bars->getDescription() << "'");
+    };
+
+    // Saved by the build before there was a stereo match (SessionOfM3.h, as that build wrote
+    // it). Its slot's file is not on this machine: the slot comes back with what it had kept.
+    {
+        Window w;
+        auto old = juce::parseXML (m3session::text());
+        CHECK (old != nullptr && old->getChildByName ("Dynamics") != nullptr && ! old->getChildByName ("Dynamics")->hasAttribute ("stereo"));
+
+        if (old == nullptr)
+            return;
+
+        if (auto* references = old->getChildByName ("References"))
+            if (auto* slot = references->getChildByName ("Slot"))
+                slot->setAttribute ("path", w.temp.file ("not there.wav").getFullPathName());
+
+        opensWithNothingToSay (w, *old, "a session of the build before");
+    }
+
+    // Saved by this build with a stereo match that says something of every band, and then
+    // its stereo half damaged on the way: the half is dropped alone, and with it what it said.
+    {
+        Window w;
+        matchStereo (w);
+        w.panel()->refreshNow();
+        CHECK (w.sideBars() != nullptr && w.sideBars()->getTooltip().startsWith ("The full match, at 100 %. Low band: asked "));
+
+        juce::MemoryBlock state;
+        w.processor.getStateInformation (state);
+        auto session = juce::AudioProcessor::getXmlFromBinary (state.getData(), static_cast<int> (state.getSize()));
+        CHECK (session != nullptr && session->getChildByName ("Dynamics") != nullptr && session->getChildByName ("Dynamics")->hasAttribute ("stereo"));
+
+        if (session == nullptr || session->getChildByName ("Dynamics") == nullptr)
+            return;
+
+        // As it was saved, it opens saying what it said.
+        {
+            Window v;
+            v.close();
+            v.processor.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+            CHECK (v.processor.getReferences().waitUntilLoaded (30000));
+            v.open();
+            CHECK (v.panel() != nullptr && v.sideBars() != nullptr);
+
+            if (v.panel() != nullptr && v.sideBars() != nullptr)
+            {
+                v.panel()->refreshNow();
+                CHECK (v.processor.getDynamics().getView().stereo.matched && v.sideBars()->isMatched());
+                CHECK_MSG (v.sideBars()->getTooltip() == w.sideBars()->getTooltip(), "the tooltip is '" << v.sideBars()->getTooltip() << "'");
+            }
+        }
+
+        session->getChildByName ("Dynamics")->setAttribute ("stereo", "not a stereo match");
+        opensWithNothingToSay (w, *session, "a session whose stereo half cannot be read");
     }
 }
 

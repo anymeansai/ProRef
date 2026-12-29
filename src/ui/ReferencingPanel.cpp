@@ -788,8 +788,9 @@ juce::String ReferencingPanel::stereoBandText (const dsp::StereoBand& band, int 
 
 juce::String ReferencingPanel::stereoTooltip (const engine::StereoView& stereo, int split)
 {
-    // With no answer to tell of, what the bars are.
-    if (stereo.note != dsp::StereoNote::none)
+    // With no answer to tell of, what the bars are: a note stopped the solve, or none was ever
+    // made (the bands are then as they are born, and "too little sound" would be said of each).
+    if (! stereo.solved || stereo.note != dsp::StereoNote::none)
         return SideGainView::plainTooltip();
 
     juce::String text ("The full match, at 100 %.");

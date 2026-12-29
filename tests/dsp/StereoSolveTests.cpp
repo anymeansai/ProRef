@@ -1960,6 +1960,23 @@ PROREF_TEST (monoMixIsNotWidened)
 
         show ("near mono, the reference's only wider band too short to say", solution, Split::fir);
     }
+
+    // The note is one answer for both latency modes, and either split's reading gives it. A
+    // mix that reads next to mono through one split's band shapes and not through the other's
+    // has the note, and no gain in either mode. (On made-up sums: a free side 40 dB under the
+    // mid in one split's four bands, 12 dB under in the other's.)
+    for (const auto monoIn : bothSplits)
+    {
+        auto mine = bandsAlone ({ -12.0, -12.0, -12.0, -12.0 });
+        (monoIn == Split::fir ? mine.fir : mine.tree) = bandsAlone ({ -40.0, -40.0, -40.0, -40.0 }).fir;
+
+        const auto solution = solve (mine, referenceAsking (mine, { 0.0, 6.0, 6.0, 6.0 }));
+        CHECK_MSG (solution.valid && solution.note == StereoNote::mixIsMono, "near mono through the " << nameOf (monoIn) << " split alone: no note");
+        CHECK_MSG (everyGainIsExactlyZero (solution), "near mono through the " << nameOf (monoIn) << " split alone: a band is given a gain");
+
+        for (const auto split : bothSplits)
+            CHECK (everyReasonIs (solution, split, StereoReason::nearMono));
+    }
 }
 
 PROREF_TEST (nearMonoBandsFadeIntoWidening)
@@ -2691,6 +2708,8 @@ PROREF_TEST (monoReferenceGivesNoStereoMatch)
     auto asked = referenceAsking (mine, { -3.0, -3.0, -3.0, -3.0 });
     asked.wholeDb = { -40.01f, -39.0f };
     CHECK (solve (mine, asked).note == StereoNote::referenceIsMono);
+    asked.wholeDb = { -39.0f, -40.01f };
+    CHECK_MSG (solve (mine, asked).note == StereoNote::referenceIsMono, "the tree's reading alone does not make a reference mono");
     asked.wholeDb = { -39.99f, -39.99f };
     CHECK (solve (mine, asked).valid && solve (mine, asked).note == StereoNote::none && solve (mine, asked).atWork());
 }
@@ -2712,8 +2731,35 @@ PROREF_TEST (outOfPhaseReferenceGivesNoStereoMatch)
     auto asked = referenceAsking (mine, { 3.0, 3.0, 3.0, 3.0 });
     asked.wholeDb = { -5.0f, 0.01f };
     CHECK (solve (mine, asked).note == StereoNote::referenceOutOfPhase);
+    asked.wholeDb = { 0.01f, -5.0f };
+    CHECK_MSG (solve (mine, asked).note == StereoNote::referenceOutOfPhase, "the linear-phase reading alone does not make a reference out of phase");
     asked.wholeDb = { 0.0f, 0.0f };
     CHECK (solve (mine, asked).valid && solve (mine, asked).note == StereoNote::none && solve (mine, asked).atWork());
+}
+
+PROREF_TEST (referenceCorrelationIsOfItsTwoChannels)
+{
+    // The correlation a reference keeps (the meter shows it while the reference is not heard)
+    // is that of its left and right channels as they were pushed: the sum of left times right
+    // over the root of the two channels' own sums, worked out here sample by sample. One
+    // channel being quieter than the other does not change it. A figure that took one channel's
+    // level for both would read half of it with the right channel 6 dB down, and +1 with it
+    // 6 dB up.
+    const auto music = width::music (20.0, 47, { -8.0, -8.0, -8.0, -8.0 });
+    const auto equallyLoud = width::channelsOf (music).correlation();
+    CHECK (equallyLoud > 0.6 && equallyLoud < 0.85);
+
+    for (const auto rightDb : { 0.0, -6.0, -12.0, 6.0 })
+    {
+        const auto signal = withRightChannel (music, signals::dbToGain (rightDb));
+        const auto byHand = width::channelsOf (signal).correlation();
+        const auto reference = width::measureReference (signal);
+        CHECK (reference.valid && reference.hasCorrelation);
+        CHECK_NEAR (byHand, equallyLoud, 0.001);
+        CHECK_NEAR (reference.correlation, byHand, 0.002);
+        std::printf ("    right channel at %+.0f dB: the reference keeps %+.3f, by hand %+.3f (limit 0.002)\n", rightDb,
+                     static_cast<double> (reference.correlation), byHand);
+    }
 }
 
 PROREF_TEST (referenceWithAMonoBandNarrowsThatBand)
@@ -2864,6 +2910,40 @@ PROREF_TEST (thinBandGetsNoStereoInstruction)
 
     std::printf ("    the top band counts %.1f s and is left alone; the other three are within %.3f dB of their factors (limit 0.03)\n",
                  static_cast<double> (mine.fir.seconds[3]), worst);
+
+    // What a reference has too little of is kept for each split by itself: the two splits count
+    // their own cells. On made-up measures, the reference's top band too short through one split
+    // only: its profile says so of that split and not of the other, and the match leaves the
+    // top band alone in that split's answer and matches it in the other's (3 dB narrower here).
+    for (const auto thinIn : bothSplits)
+    {
+        const auto mix = bandsAlone ({ -12.0, -12.0, -12.0, -12.0 });
+        auto theirs = bandsAlone ({ -15.0, -15.0, -15.0, -15.0 });
+        auto& shortOne = thinIn == Split::fir ? theirs.fir : theirs.tree;
+        shortOne.thin[3] = true;
+        shortOne.seconds[3] = 2.0f;
+
+        const auto profile = measureReferenceStereo (theirs.fir, theirs.tree, { 1.0, 1.0, 0.5 });
+        const auto solution = solve (mix, profile);
+        CHECK (profile.valid && solution.valid && solution.note == StereoNote::none);
+
+        for (const auto split : bothSplits)
+        {
+            const auto& kept = profile.bands[indexOf (split)][3];
+            const auto& given = solution.bands[indexOf (split)][3];
+            const auto tooShort = split == thinIn;
+
+            CHECK_MSG (kept.thin == tooShort, "too short through the " << nameOf (thinIn) << " split: the profile's " << nameOf (split) << " top band says " << kept.thin);
+            CHECK_NEAR (kept.seconds, tooShort ? 2.0 : 20.0, 0.05);
+
+            if (tooShort)
+                CHECK_MSG (isExactlyZero (given.sideDb) && given.reason == StereoReason::thin,
+                           nameOf (split) << ": the top band is given " << given.sideDb << " dB, " << nameOf (given.reason));
+            else
+                CHECK_MSG (std::abs (static_cast<double> (given.sideDb) + 3.0) < 0.02 && given.reason == StereoReason::matched,
+                           nameOf (split) << ": the top band is given " << given.sideDb << " dB, " << nameOf (given.reason));
+        }
+    }
 }
 
 PROREF_TEST (stereoSolutionSurvivesPacking)
@@ -3565,6 +3645,46 @@ PROREF_TEST (bandOverItsCeilingDoesNotStopItsNeighbours)
                 std::printf ("    %s: every band on the output within %.3f dB of the reference (limit 0.03); the top reads %+.3f dB against before\n",
                              nameOf (split), worst, after[3] - before[3]);
             }
+        }
+    }
+
+    // Which neighbour gives way, where two are widened beside a band that is over its ceiling
+    // and cannot be narrowed: the one whose side is the larger share of that band's side. On
+    // made-up sums: band 3 at +1 dB S/M, bands 2 and 4 asked 4 dB wider. A fifth of band 3's
+    // side is band 4's and a five-hundredth is band 2's, so band 4 is the one that raises it.
+    // (The other way round it is band 2 that has more of band 3 in it, a tenth of its side
+    // against a thousandth of band 4's: that is not what is asked here.) Band 4 is held to what
+    // raises band 3 by the room, and band 2 keeps all it was asked.
+    {
+        static constexpr PerBand widthsDb { -20.0, -14.0, 1.0, -10.0 };
+        static constexpr std::array<PerBand, bandCount> shares {{ { 1.0, 0.0, 0.0, 0.0 },
+                                                                  { 0.0, 0.9, 0.1, 0.0 },
+                                                                  { 0.0, 0.002, 0.798, 0.2 },
+                                                                  { 0.0, 0.0, 0.001, 0.999 } }};
+        const auto mine = bandsSharing (widthsDb, shares);
+        StereoSolveStats stats;
+        const auto solution = solve (mine, referenceAsking (mine, { 0.0, 4.0, 0.0, 4.0 }), &stats);
+        CHECK (solution.valid && solution.note == StereoNote::none);
+
+        for (const auto split : bothSplits)
+        {
+            const auto& bands = solution.bands[indexOf (split)];
+            const auto& third = mine.of (split).whole[2];
+            const auto raised = width::outputWidthOf (third, gainsOf (solution, split)) - width::widthOf (third);
+            show ("band 3 over its ceiling between two widened bands", solution, split);
+
+            CHECK (! stats.lastResort[indexOf (split)] && stats.lowered[indexOf (split)] > 0);
+            CHECK (isExactlyZero (bands[0].sideDb) && isExactlyZero (bands[2].sideDb));
+            CHECK_MSG (bands[3].sideDb < bands[1].sideDb, nameOf (split) << ": band 2 is given " << bands[1].sideDb << " dB and band 4 " << bands[3].sideDb << " dB");
+            CHECK_MSG (bands[1].sideDb >= 4.0f && bands[1].reason == StereoReason::matched,
+                       nameOf (split) << ": band 2 is given " << bands[1].sideDb << " dB, " << nameOf (bands[1].reason));
+            CHECK_MSG (bands[3].sideDb > 0.0f && bands[3].sideDb < 0.5f && bands[3].reason == StereoReason::ceiling,
+                       nameOf (split) << ": band 4 is given " << bands[3].sideDb << " dB, " << nameOf (bands[3].reason));
+            CHECK_MSG (raised <= roomDb && raised > 0.02, nameOf (split) << ": band 3 reads " << raised << " dB more than it did");
+
+            if (split == Split::fir)
+                std::printf ("    band 2 keeps %+.2f dB, band 4 is held at %+.2f dB; band 3 reads %+.3f dB more than before (room 0.05)\n",
+                             static_cast<double> (bands[1].sideDb), static_cast<double> (bands[3].sideDb), raised);
         }
     }
 }
