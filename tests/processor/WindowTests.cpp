@@ -3007,6 +3007,18 @@ PROREF_TEST (stereoViewFollowsTheLatencyMode)
     matchStereo (w);
     const auto minus = minusSign();
 
+    /** The latency mode, moved as a customer moves it. The bands go the way the EQ goes, and
+        the EQ's own thread makes the filter of the new mode a few milliseconds after the
+        switch. This test plays at once, so that work is done here and not waited for: with
+        no wait at all and without this, the engine was still on the other mode's bands when
+        the test looked.
+    */
+    const auto toMode = [&w] (float mode)
+    {
+        w.set (params::id::latencyMode, mode);
+        w.processor.getTone().update();
+    };
+
     // An answer whose two halves differ. By the linear-phase split's bands the high band is
     // held where it is mono-safe. By the tree's it is given what was asked, and the band under
     // it is held near what was asked. (Made by hand: a real match's two answers are close, and
@@ -3044,7 +3056,7 @@ PROREF_TEST (stereoViewFollowsTheLatencyMode)
     saysTheLinearPhaseAnswer();
 
     // Low latency, and no new press: the tree's.
-    w.set (params::id::latencyMode, 1.0f);
+    toMode (1.0f);
     w.panel()->refreshNow();
     CHECK_MSG (w.panel()->getStereoLine().isEmpty(), "in Low latency the line is '" << w.panel()->getStereoLine() << "'");
     CHECK_MSG (bars->getTooltip().contains ("High band: asked +5.8 dB, given +5.6 dB.")
@@ -3056,7 +3068,7 @@ PROREF_TEST (stereoViewFollowsTheLatencyMode)
     CHECK (bars->getShownHeld() == Held ({ false, false, true, false }));
 
     // And back: the linear-phase split's again.
-    w.set (params::id::latencyMode, 0.0f);
+    toMode (0.0f);
     w.panel()->refreshNow();
     plays (linearPhase, "Mastering again");
     saysTheLinearPhaseAnswer();
@@ -3078,7 +3090,7 @@ PROREF_TEST (stereoViewFollowsTheLatencyMode)
     CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
     saysTheLinearPhaseAnswer();
 
-    w.set (params::id::latencyMode, 1.0f);
+    toMode (1.0f);
     w.playAndLook (part (stereoMaterial().mine, 0.0, 0.25));
     CHECK (! bars->isMatched());
     CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
@@ -3087,7 +3099,7 @@ PROREF_TEST (stereoViewFollowsTheLatencyMode)
     CHECK (w.panel()->getStereoLine().isEmpty() && bars->getShownHeld() == Held {});
     CHECK_MSG (bars->getTooltip().contains ("High band: asked 0.0 dB, given 0.0 dB."), "the tooltip is '" << bars->getTooltip() << "'");
 
-    w.set (params::id::latencyMode, 0.0f);
+    toMode (0.0f);
     w.panel()->refreshNow();
     CHECK (bars->isMatched());
     CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
