@@ -92,6 +92,27 @@ struct DynamicsProgram
     std::array<BandProgram, BandLayout::numBands> bands {};
 };
 
+/** The stereo match's instruction: each band's side gain in dB at an Amount of 100 %, first for
+    the linear-phase split's bands and then for the tree's. It holds nothing for the mid: a side
+    gain turns what differs between left and right up or down.
+*/
+struct StereoProgram
+{
+    bool valid = false;                                              // some gain is not 0
+    std::array<std::array<float, 2>, BandLayout::numBands> sideDb {};
+};
+
+/** Everything the band engine is given by one press of MATCH: one program, so that the two
+    halves of one press arrive together and take over together.
+*/
+struct EngineProgram
+{
+    DynamicsProgram dynamics;
+    StereoProgram stereo;
+
+    bool valid() const noexcept     { return dynamics.valid || stereo.valid; }
+};
+
 /** A gain in decibels as what a sample is multiplied by. */
 inline float gainFromDb (float db) noexcept
 {

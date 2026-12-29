@@ -1,5 +1,7 @@
 #include "BandEngine.h"
 
+#include "dsp/StereoSolve.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +16,34 @@ namespace
         full scale, and its gain is exactly nothing.
     */
     const dsp::BandProgram noProgram {};
+
+    /** True if the stereo half gives a band of this split a side gain: 0 is the linear-phase
+        split, 1 the tree. (Written so that a gain that is not a number counts as none.)
+    */
+    bool movesTheSide (const dsp::StereoProgram& stereo, size_t split) noexcept
+    {
+        for (const auto& band : stereo.sideDb)
+            if (band[split] < 0.0f || band[split] > 0.0f)
+                return true;
+
+        return false;
+    }
+
+    /** True if a stereo half's gains are ones to play: every gain in it is a number that a side
+        gain may be, and one of them is not 0. The audio thread turns each gain into a factor
+        without looking at it again, so a gain that is no such number is stopped here. And a
+        half whose gains are all 0, given alone, would be a program to play: Low latency would
+        then give the tree's bands in my signal's place, for nothing.
+    */
+    bool hasGainsToPlay (const dsp::StereoProgram& stereo) noexcept
+    {
+        for (const auto& band : stereo.sideDb)
+            for (const auto db : band)
+                if (! (db >= dsp::StereoLayout::narrowMaxDb && db <= dsp::StereoLayout::widenMaxDb))
+                    return false;
+
+        return movesTheSide (stereo, 0) || movesTheSide (stereo, 1);
+    }
 
     /** One sample of what a path gives. `dry` is my signal as that path has it (late, in
         Mastering), `mix` how much of the gains is heard, out of `fade`.
@@ -51,6 +81,8 @@ void BandEngine::Band::reset() noexcept
     dynamics.reset();
     from = goal = 1.0f;
     goalDb = heldDb = 0.0f;
+    sideFrom = sideGoal = 1.0f;
+    sideGoalDb = heldSideDb = 0.0f;
     crossLeft = 0;
     position = 0;
 }
@@ -60,6 +92,9 @@ BandEngine::BandEngine()
     paths[1].tree = true;
 
     for (auto& shown : shownDb)
+        shown.store (0.0f);
+
+    for (auto& shown : shownSideDb)
         shown.store (0.0f);
 }
 
@@ -135,16 +170,38 @@ void BandEngine::prepare (double sampleRate, int maxBlockSize)
 }
 
 //==============================================================================
-void BandEngine::giveDynamics (std::unique_ptr<dsp::DynamicsProgram> program)
+void BandEngine::give (std::unique_ptr<dsp::EngineProgram> program)
 {
     const juce::ScopedLock sl (giveLock);
 
-    // "None" travels as nothing at all, so that the audio thread never looks into a program
-    // that is not to be played.
-    if (program != nullptr && ! program->valid)
-        program.reset();
+    if (program != nullptr)
+    {
+        // A stereo half whose gains are not ones to play is no stereo half. (One that does not
+        // say it is valid is none as it is: the audio thread reads `valid` before anything else
+        // of a half, and nothing else of one that is not.)
+        if (! hasGainsToPlay (program->stereo))
+            program->stereo = {};
+
+        // "None" travels as nothing at all, so that the audio thread never looks into a program
+        // that is not to be played.
+        if (! program->valid())
+            program.reset();
+    }
 
     handoff.give (std::move (program));
+}
+
+void BandEngine::giveDynamics (std::unique_ptr<dsp::DynamicsProgram> program)
+{
+    if (program == nullptr)
+    {
+        give (nullptr);
+        return;
+    }
+
+    auto whole = std::make_unique<dsp::EngineProgram>();
+    whole->dynamics = *program;
+    give (std::move (whole));
 }
 
 void BandEngine::collect()
@@ -159,6 +216,16 @@ std::array<float, dsp::BandLayout::numBands> BandEngine::getGainsDb() const noex
 
     for (size_t b = 0; b < gains.size(); ++b)
         gains[b] = shownDb[b].load (std::memory_order_relaxed);
+
+    return gains;
+}
+
+std::array<float, dsp::BandLayout::numBands> BandEngine::getSideGainsDb() const noexcept
+{
+    std::array<float, numBands> gains {};
+
+    for (size_t b = 0; b < gains.size(); ++b)
+        gains[b] = shownSideDb[b].load (std::memory_order_relaxed);
 
     return gains;
 }
@@ -209,7 +276,8 @@ void BandEngine::takeProgram() noexcept
     if (held != nullptr)
     {
         // Another program while one is played. Each band goes from the gain it has to the
-        // gain the new one gives it over a few cells, in dB: the two may be far apart.
+        // gain the new one gives it over a few cells, in dB: the two may be far apart. Its side
+        // gain goes the same way in the same cells, so that one press of MATCH is one swap.
         if (started)
         {
             for (auto& path : paths)
@@ -220,6 +288,7 @@ void BandEngine::takeProgram() noexcept
                 for (auto& band : path.bands)
                 {
                     band.heldDb = band.goalDb;
+                    band.heldSideDb = band.sideGoalDb;
                     band.crossLeft = swapCells;
                 }
             }
@@ -230,8 +299,18 @@ void BandEngine::takeProgram() noexcept
 
     // The gain computers are not started again: they have been listening all along, and go on
     // from where they stand (dsp::BandDynamics::listen).
+    const auto first = held == nullptr;
     held = node;
     clearing = false;
+
+    // A program where there was none: nothing of the bands is heard at this moment (a program
+    // is only let go once it is not), and they come in over the fade. Their side gains are put
+    // where the program has them at once, so that the fade brings in bands that stand still.
+    // Left to the next cell's end, each would go there in one cell while the fade has begun.
+    if (first && started)
+        for (auto& path : paths)
+            if (path.state == Path::State::running)
+                putSideOnItsGoal (path);
 }
 
 void BandEngine::letGoIfUnheard() noexcept
@@ -315,33 +394,79 @@ void BandEngine::setGoals (bool bypass, const BandControls& controls) noexcept
 {
     // (Written so that an Amount that is not a number is none.)
     const auto amount = controls.dynamicsOn && controls.dynamicsAmount > 0.0f ? std::min (controls.dynamicsAmount, 1.0f) : 0.0f;
+    moveTo (dynamicsRamp, amount);
 
-    if (amount < amountTo || amount > amountTo)
-    {
-        amountFrom = amountAfter (0);
-        amountTo = amount;
-        amountPosition = 0;
-    }
+    // The Stereo Amount likewise, and one that is without end is none too: it scales decibels.
+    const auto width = controls.stereoOn && std::isfinite (controls.stereoAmount) && controls.stereoAmount > 0.0f
+                         ? std::min (controls.stereoAmount, 1.0f) : 0.0f;
+    moveTo (stereoRamp, width);
 
-    // Mastering: with the key off, or an Amount of nothing, the gains are not heard at all, and
-    // the output is my signal bit for bit. Low latency: the key and the Amount do not move the
-    // mix. They take the Amount to nothing, and with it every gain: the output stays the sum
-    // of the bands, which is my signal with its phase turned. Crossing that with my signal
-    // itself, as the mix does, makes a dip at each crossover for the length of the fade, and
-    // a key that is pressed often must not do that.
+    // Mastering: with both keys off, or Amounts of nothing, the gains are not heard at all, and
+    // the output is my signal bit for bit. Each half of the program is heard for itself: the
+    // dynamics with their key and Amount, the side gains with theirs, and those only if the
+    // linear-phase split's bands have one (the tree's may have where these have none). While
+    // one half keeps the bands heard, the other's key and Amount do what they do in Low
+    // latency: that half goes and comes over its own Amount's 30 ms, and the mix stays. (So the
+    // Dynamics key under side gains that are heard is not the fade it is without them, where
+    // the bands are faded against my signal at the same time: for those 30 ms the two are not
+    // the same sound. The tests hold each of the two against clicks, in their own cases.)
+    // Low latency: the keys and the Amounts do not move the mix. They take the Amounts to
+    // nothing, and with them every gain: the output stays the sum of the bands, which is my
+    // signal with its phase turned. Crossing that with my signal itself, as the mix does,
+    // makes a dip at each crossover for the length of the fade, and a key that is pressed
+    // often must not do that.
     const auto on = held != nullptr && ! clearing && ! bypass;
-    paths[0].mixGoal = on && amount > 0.0f ? fadeSamples : 0;
+    const auto dynamicsHeard = on && held->value->dynamics.valid && amount > 0.0f;
+    const auto stereoHeard = on && held->value->stereo.valid && width > 0.0f && movesTheSide (held->value->stereo, 0);
+    paths[0].mixGoal = dynamicsHeard || stereoHeard ? fadeSamples : 0;
     paths[1].mixGoal = on ? fadeSamples : 0;
 }
 
-float BandEngine::amountAfter (int samples) const noexcept
+void BandEngine::moveTo (Ramp& ramp, float amount) const noexcept
 {
-    const auto position = amountPosition + samples;
+    if (amount < ramp.to || amount > ramp.to)
+    {
+        // A new Amount: a straight move from where the Amount stands, over the fade.
+        ramp.from = amountAfter (ramp, 0);
+        ramp.to = amount;
+        ramp.position = 0;
+    }
+}
+
+float BandEngine::amountAfter (const Ramp& ramp, int samples) const noexcept
+{
+    const auto position = ramp.position + samples;
 
     if (position >= fadeSamples)
-        return amountTo;
+        return ramp.to;
 
-    return amountFrom + (amountTo - amountFrom) * static_cast<float> (position) / static_cast<float> (fadeSamples);
+    return ramp.from + (ramp.to - ramp.from) * static_cast<float> (position) / static_cast<float> (fadeSamples);
+}
+
+float BandEngine::sideDbFor (const Path& path, size_t b, float amount) const noexcept
+{
+    // The Amount scales the decibels. With no stereo half, and at an Amount of nothing, the
+    // gain is exactly 0 dB, which gainFromDb() makes exactly 1.
+    if (held == nullptr || ! held->value->stereo.valid)
+        return 0.0f;
+
+    return amount * held->value->stereo.sideDb[b][path.tree ? 1 : 0];
+}
+
+void BandEngine::putSideOnItsGoal (Path& path) noexcept
+{
+    // A path that starts to run has its side gains where they belong from its first sample.
+    // Left to the first cell's end, each would go there in one cell, and that move would be
+    // heard for as far as the path is crossed in by then. Nothing is taken from the other
+    // path: its side gains are the other split's.
+    const auto amount = amountAfter (stereoRamp, 0);
+
+    for (size_t b = 0; b < path.bands.size(); ++b)
+    {
+        auto& band = path.bands[b];
+        band.sideGoalDb = band.heldSideDb = sideDbFor (path, b, amount);
+        band.sideFrom = band.sideGoal = dsp::gainFromDb (band.sideGoalDb);
+    }
 }
 
 //==============================================================================
@@ -377,14 +502,18 @@ void BandEngine::process (float* left, float* right, int numSamples, bool lowLat
     if (fresh)
     {
         // Nothing was heard that a jump could be heard against.
-        amountFrom = amountTo;
-        amountPosition = fadeSamples;
+        for (auto* ramp : { &dynamicsRamp, &stereoRamp })
+        {
+            ramp->from = ramp->to;
+            ramp->position = fadeSamples;
+        }
     }
 
     if (! started)
     {
         auto& path = paths[static_cast<size_t> (playing)];
         path.mix = path.mixGoal;
+        putSideOnItsGoal (path);
         started = true;
     }
 
@@ -530,6 +659,14 @@ void BandEngine::play (Path& path, int count) noexcept
 
     // Mastering adds up only what the gains change, (gain - 1) of each band: my signal itself
     // is added to that as it came, with nothing rounded. Low latency adds up the bands.
+    //
+    // The side gain is one more term for each band: (side - 1) of the band's side, half of left
+    // less right, after the dynamics' gain, added to the left and taken from the right. So in
+    // what left and right share it cancels, but for rounding, and at a side gain of exactly 1
+    // the term is exactly nothing. It is added in statements of its own, after the dynamics' two
+    // as they stood before there was a side gain: written into those two, a compiler that fuses
+    // a multiply and an add into one step may round the dynamics' own sum differently, and the
+    // output with no stereo match would then not be the bits it was before.
     const auto own = path.tree ? 0.0f : 1.0f;
     const auto length = static_cast<float> (cellSamples);
     auto* wetLeft = path.wet[0].data();
@@ -546,8 +683,12 @@ void BandEngine::play (Path& path, int count) noexcept
         for (int i = 0; i < count; ++i)
         {
             const auto gain = band.from + (band.goal - band.from) * static_cast<float> (band.position + 1) / length;
+            const auto side = band.sideFrom + (band.sideGoal - band.sideFrom) * static_cast<float> (band.position + 1) / length;
+            const auto more = gain * (side - 1.0f) * (0.5f * (l[i] - r[i]));
             wetLeft[i] += (gain - own) * l[i];
             wetRight[i] += (gain - own) * r[i];
+            wetLeft[i] += more;
+            wetRight[i] -= more;
             ++band.position;
 
             if (band.meter.add (l[i] * l[i] + r[i] * r[i]))
@@ -558,8 +699,14 @@ void BandEngine::play (Path& path, int count) noexcept
 
 void BandEngine::endCell (const Path& path, Band& band, size_t b, int sample) noexcept
 {
-    const auto& program = held != nullptr ? held->value->bands[b] : noProgram;
-    auto db = band.dynamics.advance (band.meter.up, band.meter.down, program, amountAfter (sample + 1), path.tree);
+    // A program may hold a stereo half alone: the dynamics then go on listening as they do
+    // with no program at all, and their gain is exactly nothing.
+    const auto& program = held != nullptr && held->value->dynamics.valid ? held->value->dynamics.bands[b] : noProgram;
+    auto db = band.dynamics.advance (band.meter.up, band.meter.down, program, amountAfter (dynamicsRamp, sample + 1), path.tree);
+
+    // The side gain does not move with the music: it is the program's number for this band in
+    // this split, as far as the Stereo Amount says.
+    auto sideDb = sideDbFor (path, b, amountAfter (stereoRamp, sample + 1));
 
     if (band.crossLeft > 0)
     {
@@ -567,18 +714,25 @@ void BandEngine::endCell (const Path& path, Band& band, size_t b, int sample) no
         --band.crossLeft;
 
         if (band.crossLeft > 0)
+        {
             db = band.heldDb + (db - band.heldDb) * static_cast<float> (swapCells - band.crossLeft) / static_cast<float> (swapCells);
+            sideDb = band.heldSideDb + (sideDb - band.heldSideDb) * static_cast<float> (swapCells - band.crossLeft) / static_cast<float> (swapCells);
+        }
     }
 
     band.from = band.goal;
     band.goalDb = db;
     band.goal = dsp::gainFromDb (db);
+    band.sideFrom = band.sideGoal;
+    band.sideGoalDb = sideDb;
+    band.sideGoal = dsp::gainFromDb (sideDb);
     band.position = 0;
 }
 
 void BandEngine::moveOn (int count) noexcept
 {
-    amountPosition = std::min (fadeSamples, amountPosition + count);
+    dynamicsRamp.position = std::min (fadeSamples, dynamicsRamp.position + count);
+    stereoRamp.position = std::min (fadeSamples, stereoRamp.position + count);
 
     // The fades of what was running in these samples.
     for (auto& path : paths)
@@ -630,6 +784,8 @@ void BandEngine::moveOn (int count) noexcept
                 band.reset();
         }
 
+        putSideOnItsGoal (path);
+
         // The incoming path is not heard yet, so its gains may be in full at once. The one that
         // plays is heard: its gains come in over the fade.
         path.mix = index == incoming ? path.mixGoal : 0;
@@ -672,6 +828,14 @@ void BandEngine::publish() noexcept
 
         shownDb[b].store (db, std::memory_order_relaxed);
     }
+
+    // The side gains are the playing path's: the other path's, on the way from one mode to the
+    // other, are another split's and take their place when that path plays.
+    const auto& now = paths[static_cast<size_t> (playing)];
+    const auto heard = now.state == Path::State::running && now.mix > 0;
+
+    for (size_t b = 0; b < shownSideDb.size(); ++b)
+        shownSideDb[b].store (heard ? now.bands[b].sideGoalDb : 0.0f, std::memory_order_relaxed);
 }
 
 //==============================================================================
@@ -708,6 +872,9 @@ void BandEngine::processLocked (float* left, float* right, int numSamples, bool 
         for (auto& shown : shownDb)
             shown.store (0.0f, std::memory_order_relaxed);
 
+        for (auto& shown : shownSideDb)
+            shown.store (0.0f, std::memory_order_relaxed);
+
         locked = true;
         lockedLowLatency = lowLatency;
         started = true;
@@ -738,12 +905,15 @@ void BandEngine::reset() noexcept
     playing = 0;
     incoming = -1;
     cross = crossGoal = 0;
-    amountFrom = amountTo = 0.0f;
-    amountPosition = fadeSamples;
+    dynamicsRamp = { 0.0f, 0.0f, fadeSamples };
+    stereoRamp = { 0.0f, 0.0f, fadeSamples };
     started = false;
     locked = false;
 
     for (auto& shown : shownDb)
+        shown.store (0.0f, std::memory_order_relaxed);
+
+    for (auto& shown : shownSideDb)
         shown.store (0.0f, std::memory_order_relaxed);
 }
 
