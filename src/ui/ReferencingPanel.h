@@ -4,6 +4,7 @@
 #include "BandGainView.h"
 #include "Knob.h"
 #include "MetersView.h"
+#include "SideGainView.h"
 #include "WaveformView.h"
 #include "Widgets.h"
 #include "engine/DynamicsMatch.h"
@@ -56,10 +57,10 @@ private:
     juce::uint32 since = 0;
 };
 
-/** Everything under the header: the A/B switch and the level match, the analyzer, the reference
-    slots with the waveform and region of the active one, the meters, and along the foot the
-    modules that change the sound: so far the EQ match and the dynamics match, and the MATCH key
-    that makes both.
+/** Everything under the header: the A/B switch and the level match, the MATCH key that makes
+    every match with what it has to say, the analyzer, the reference slots with the waveform and
+    region of the active one, the meters, and along the foot the modules that change the sound:
+    so far the EQ match, the dynamics match and the stereo match.
 
     It reads the processor's measurements thirty times a second and never makes the audio thread
     wait. Audio files dropped anywhere on it go into the reference slots.
@@ -87,15 +88,27 @@ public:
     /** What the level read-out beside the level match shows. */
     juce::String getLevelReadout() const        { return levelText; }
 
-    /** What the read-out under MATCH says, and the label in front of it: "MATCH", "MATCHING"
-        while the dynamics are being solved, "MATCHED TO" before the reference's name. And whether
-        what it says is a note: why the last press of MATCH did less than was asked, shown for a
-        few seconds in the colour that warns.
+    /** What the read-out beside MATCH says, and the label in front of it: "MATCH", "MATCHING"
+        while the dynamics and the stereo match are being solved, "MATCHED TO" before the
+        reference's name. And whether what it says is a note: why the last press of MATCH did
+        less than was asked, shown for a few seconds in the colour that warns.
     */
     juce::String getMatchReadout() const        { return matchText; }
     juce::String getMatchLabel() const          { return matchLabel; }
     bool isMatchReadoutANote() const            { return matchTextIsNote; }
     juce::String getLatencyReadout() const      { return latencyText; }
+
+    /** What the right end of the read-out says of the stereo match as it stands, in the latency
+        mode as it is: why there is none, or what held it. Nothing where nothing held it, and
+        nothing while a note is shown (a note has the whole glass).
+    */
+    juce::String getStereoLine() const          { return matchTextIsNote ? juce::String() : stereoLine; }
+
+    /** The room kept for that line at the read-out's right end, in pixels. */
+    static constexpr int stereoLineRoom = 204;
+
+    /** The read-out's glass, in the panel's own coordinates. */
+    static juce::Rectangle<int> getMatchReadoutBounds();
 
     /** How wide the read-out's text may be beside its label as it is now, in pixels; a longer
         one is drawn shortened. And the line of key hints under the latency mode. (For the tests:
@@ -104,8 +117,23 @@ public:
     float getMatchReadoutRoom() const;
     static juce::String getKeyHints();
 
-    /** What the read-out says for a few seconds when MATCH made no dynamics match. */
+    /** What the read-out says for a few seconds when MATCH made no dynamics match, and so no
+        stereo match either.
+    */
     static juce::String noteText (engine::DynamicsView::Note);
+
+    /** The stereo line for a match's stereo half as one split solved it (0: the linear-phase
+        split, 1: the tree): the first that applies. And every line there is.
+    */
+    static juce::String stereoLineText (const engine::StereoView&, int split);
+    static juce::StringArray stereoLines();
+
+    /** One band of a stereo match in a sentence, for the side bars' tooltip; whether a guard
+        held it (its bar then has a cap); and the whole tooltip.
+    */
+    static juce::String stereoBandText (const dsp::StereoBand&, int band);
+    static bool stereoBandIsHeld (const dsp::StereoBand&) noexcept;
+    static juce::String stereoTooltip (const engine::StereoView&, int split);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -137,6 +165,9 @@ public:
     static constexpr const char* dynamicsId = "dynamics";
     static constexpr const char* dynamicsOnId = "dynamics-on";
     static constexpr const char* dynamicsGainId = "dynamics-gain";
+    static constexpr const char* stereoId = "stereo";
+    static constexpr const char* stereoOnId = "stereo-on";
+    static constexpr const char* stereoGainId = "stereo-gain";
     static constexpr const char* matchId = "match";
     static constexpr const char* matchClearId = "match-clear";
     static constexpr const char* latencyModeId = "latency-mode";
@@ -188,14 +219,19 @@ private:
     KeyButton dynamicsKey;
     BandGainView gainView;
 
-    // What makes both, and what both share.
+    // The stereo match.
+    KnobSlider stereoKnob;
+    KeyButton stereoKey;
+    SideGainView sideView;
+
+    // What makes all three, and what they share.
     KeyButton matchEqKey, matchClearKey;
     Segmented latencySelector;
 
     std::unique_ptr<juce::ParameterAttachment> listenAttachment, matchAttachment, monitorAttachment, modeAttachment;
     std::unique_ptr<juce::ParameterAttachment> toneOnAttachment, smoothAttachment, latencyAttachment, regionLowAttachment, regionHighAttachment;
-    std::unique_ptr<juce::ParameterAttachment> dynamicsOnAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment, dynamicsAttachment;
+    std::unique_ptr<juce::ParameterAttachment> dynamicsOnAttachment, stereoOnAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment, dynamicsAttachment, stereoAttachment;
     std::unique_ptr<juce::FileChooser> chooser;
 
     reference::ReferenceLibrary::Slot activeSlot;
@@ -209,6 +245,12 @@ private:
 
     bool dynamicsMatched = false, dynamicsSolving = false;
     int dynamicsRevision = -1;
+
+    // The stereo half as it is shown: of the split the latency mode uses, picked at every look.
+    bool stereoMatched = false;
+    int stereoSplit = -1;
+    std::array<bool, SideGainView::numBands> stereoHeld {};
+    juce::String stereoLine;
     int dynamicsNoteSerial = 0;             // of the last note of the dynamics that was shown, or was there when the window opened
     std::uint32_t blocksSeen = 0;           // the engine's count of blocks when it was last seen to have moved
     juce::uint32 blocksSeenAt = 0;          // and when that was

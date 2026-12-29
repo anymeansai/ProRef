@@ -4,6 +4,7 @@
 #include "CaptureBuffer.h"
 #include "dsp/Loudness.h"
 #include "dsp/Spectrum.h"
+#include "dsp/StereoMeter.h"
 
 #include <juce_core/juce_core.h>
 
@@ -19,6 +20,10 @@ struct MeterSnapshot
 {
     dsp::LoudnessReadings mine, reference;
     bool referencePlaying = false;
+
+    // How wide my signal is band by band (only while a window is open) and how alike its
+    // channels are; of the reference the correlation alone, while it plays.
+    dsp::StereoMeter::Reading mineStereo, referenceStereo;
 };
 
 /** What the analyzer shows. "Mine" is my signal as it leaves the plug-in, "input" as it arrives. */
@@ -132,6 +137,7 @@ private:
     mutable juce::CriticalSection stateLock;    // the meters and spectra: this thread, prepare() and getCapture()
     double sampleRate = 0.0;
     dsp::LoudnessMeter mineMeter, referenceMeter;
+    dsp::StereoMeter mineStereo, referenceStereo;
     dsp::LiveTrace mineTrace, referenceTrace;
     dsp::LongTermFramer inputFramer, mineFramer;
     SpectrumHistory inputHistory, mineHistory;

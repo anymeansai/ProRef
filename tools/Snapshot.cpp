@@ -2,9 +2,10 @@
 //
 // Renders the interface to PNG files without putting a window on screen: the window at work (a
 // mix playing, a reference loaded and heard), the same with my mix heard and the dynamics match
-// moving its four bands, the window as it first opens, the window waiting for a licence key, and
-// the knob on its own (the part the rest of the skin is built around). Nothing reaches the network
-// or the user's own settings.
+// moving its four bands, the window with a stereo match that was held mono-safe in one band, the
+// window as it first opens, the window waiting for a licence key, and the knob on its own (the
+// part the rest of the skin is built around). Nothing reaches the network or the user's own
+// settings.
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
@@ -16,6 +17,7 @@
 #include "ui/LookAndFeel.h"
 #include "ui/ReferencingPanel.h"
 
+#include "dsp/Width.h"
 #include "reference/Files.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -141,6 +143,21 @@ namespace
             processor.processBlock (block, midi);
             processor.getAnalysis().drain();
         }
+    }
+
+    /** Says what the stereo match in a picture answers in Mastering, and what the engine is
+        playing of it: the side bars, and whether the Stereo cell is lit, are read against these.
+    */
+    void printSideGains (const char* picture, proref::Processor& processor)
+    {
+        const auto view = processor.getDynamics().getView();
+        const auto& answer = view.stereo.bands[0];
+        const auto played = processor.getBands().getSideGainsDb();
+
+        std::printf ("%s: the stereo match answers %+.2f %+.2f %+.2f %+.2f dB, and %+.2f %+.2f %+.2f %+.2f dB are played\n", picture,
+                     static_cast<double> (answer[0].sideDb), static_cast<double> (answer[1].sideDb),
+                     static_cast<double> (answer[2].sideDb), static_cast<double> (answer[3].sideDb),
+                     static_cast<double> (played[0]), static_cast<double> (played[1]), static_cast<double> (played[2]), static_cast<double> (played[3]));
     }
 
     /** A transport that is never asked: the locked window is only drawn. */
@@ -325,7 +342,62 @@ int main (int argc, char* argv[])
             ok = false;
         }
 
+        printSideGains ("window-dynamics.png", processor);
         ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window-dynamics.png")) && ok;
+
+        editor.reset();
+        processor.releaseResources();
+    }
+
+    // The stereo match at work. The reference is wide at the top, wider than is mono-safe; my
+    // mix is a little wider than it in the lows and narrower everywhere else. So the low band
+    // is narrowed, the two in the middle are widened, and the high band is widened as far as
+    // is mono-safe and no further: its bar has a cap, and the read-out says so. The picture is
+    // taken while my mix plays, with the knob at the 50 % it has as a session opens: A's width
+    // markers stand between where my mix was and B's.
+    {
+        constexpr double rate = 48000.0;
+        using Split = width::Split;
+        files::TempFolder temp;
+        const auto file = temp.folder.getChildFile ("Wide Chorus (Master).wav");
+        ok = files::write (file, width::scaleBandSides (music (rate, 95.0, 7, 0.0, 0.44, true), { 0.0, 0.0, 0.0, 11.0 }, Split::fir, rate), rate) && ok;
+
+        proref::Processor processor;
+        processor.setPlayConfigDetails (2, 2, rate, 512);
+        processor.prepareToPlay (rate, 512);
+
+        std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+        editor->setSize (proref::Editor::baseWidth, proref::Editor::baseHeight);
+
+        processor.getReferences().load (0, file);
+        ok = processor.getReferences().waitUntilLoaded (30000) && ok;
+        pump (50);
+        processor.getReferences().findLoudest();
+        pump (50);
+
+        const auto mine = width::scaleBandSides (music (rate, 34.0, 21, 0.42, 0.21, false), { 3.0, -4.5, -4.5, 5.5 }, Split::fir, rate);
+        play (processor, mine);
+
+        ok = processor.matchNow() == proref::Processor::MatchOutcome::matched && ok;
+        processor.getDynamics().update();
+
+        const auto view = processor.getDynamics().getView();
+
+        if (! view.stereo.matched || view.stereo.bands[0][3].reason != proref::dsp::StereoReason::ceiling)
+        {
+            std::printf ("FAILED  the stereo match is not the one the picture is of: its high band was not held mono-safe\n");
+            ok = false;
+        }
+
+        // The window looks right after the last block: the side bars show what is being played.
+        pump (50);
+        play (processor, mine);
+
+        if (auto* panel = dynamic_cast<proref::ui::ReferencingPanel*> (find (*editor, proref::Editor::controlsId)))
+            panel->refreshNow();
+
+        printSideGains ("window-stereo.png", processor);
+        ok = writePng (editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), folder.getChildFile ("window-stereo.png")) && ok;
 
         editor.reset();
         processor.releaseResources();

@@ -105,6 +105,10 @@ void Analysis::prepare (double newSampleRate)
 
         mineMeter.prepare (newSampleRate);
         referenceMeter.prepare (newSampleRate);
+
+        // The widths are of my signal only: a reference's are in its saved profile.
+        mineStereo.prepare (newSampleRate, true);
+        referenceStereo.prepare (newSampleRate, false);
         mineTrace.prepare (newSampleRate);
         referenceTrace.prepare (newSampleRate);
         inputFramer.prepare (newSampleRate);
@@ -210,6 +214,9 @@ void Analysis::drain()
         mineArrived = true;
         mineMeter.process (scratchLeft.data(), scratchRight.data(), count);
 
+        // The widths take a band split of their own: only while a window is there to show them.
+        mineStereo.push (scratchLeft.data(), scratchRight.data(), count, analyzer);
+
         if (analyzer)
             mineTrace.process (scratchLeft.data(), scratchRight.data(), count);
 
@@ -237,12 +244,14 @@ void Analysis::drain()
         {
             // It has just started (again): its readings start afresh.
             referenceMeter.reset();
+            referenceStereo.reset();
             referenceTrace.reset();
             referencePlaying = true;
         }
 
         lastReferenceAudio = now;
         referenceMeter.process (scratchLeft.data(), scratchRight.data(), count);
+        referenceStereo.push (scratchLeft.data(), scratchRight.data(), count, false);
 
         if (analyzer)
             referenceTrace.process (scratchLeft.data(), scratchRight.data(), count);
@@ -260,10 +269,14 @@ void Analysis::drain()
     {
         const juce::ScopedLock snapshot (snapshotLock);
         meters.mine = mine;
+        meters.mineStereo = mineStereo.read();
         meters.referencePlaying = referencePlaying;
 
         if (referencePlaying)
+        {
             meters.reference = referenceMeter.read();
+            meters.referenceStereo = referenceStereo.read();
+        }
 
         if (analyzer)
         {

@@ -6,16 +6,20 @@
 
 #include "TestFramework.h"
 #include "dsp/Dynamic.h"
+#include "dsp/Width.h"
 #include "processor/PlugIn.h"
 #include "reference/Files.h"
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
+#include "dsp/StereoSolve.h"
 #include "engine/DynamicsMatch.h"
 #include "ui/BandGainView.h"
 #include "ui/Editor.h"
 #include "ui/Knob.h"
+#include "ui/MetersView.h"
 #include "ui/ReferencingPanel.h"
+#include "ui/SideGainView.h"
 #include "ui/Skin.h"
 #include "ui/Widgets.h"
 
@@ -121,6 +125,7 @@ namespace
         ui::MetersView* meters() const                          { return dynamic_cast<ui::MetersView*> (get (Panel::metersId)); }
         ui::AnalyzerView* analyzer() const                      { return dynamic_cast<ui::AnalyzerView*> (get (Panel::analyzerId)); }
         ui::BandGainView* bars() const                          { return dynamic_cast<ui::BandGainView*> (get (Panel::dynamicsGainId)); }
+        ui::SideGainView* sideBars() const                      { return dynamic_cast<ui::SideGainView*> (get (Panel::stereoGainId)); }
         juce::Component* content() const                        { return editor->getChildComponent (0); }
 
         void click (const juce::String& id)
@@ -347,6 +352,135 @@ namespace
     }
 
     using Note = engine::DynamicsView::Note;
+
+    //==============================================================================
+    /** Something for the stereo match to do: twenty seconds of my music, and for a reference the
+        same with each band's side scaled by the linear-phase split's own shapes. The low band is
+        asked to be 6 dB narrower, the two in the middle 3 dB wider and 4 dB narrower, and the
+        high band, which is wide already, 7 dB wider: wider than is mono-safe there. Made once.
+    */
+    struct StereoMaterial
+    {
+        StereoMaterial()
+            : mine (width::music (20.0, 7, { -12.0, -12.0, -12.0, -3.0 }, rate)),
+              reference (width::scaleBandSides (mine, { -6.0, 3.0, -4.0, 7.0 }, width::Split::fir, rate))
+        {
+        }
+
+        signals::Stereo mine, reference;
+    };
+
+    const StereoMaterial& stereoMaterial()
+    {
+        static const StereoMaterial made;
+        return made;
+    }
+
+    /** A stereo match made as a customer makes one, with the module on and its knob at 100 %. */
+    void matchStereo (Window& w)
+    {
+        const auto& m = stereoMaterial();
+        w.load (0, "wide.wav", m.reference);
+        w.set (params::id::stereoOn, 1.0f);
+        w.set (params::id::stereoAmount, 100.0f);
+        w.play (m.mine);
+        w.match();
+        CHECK (w.processor.getDynamics().getView().matched && w.processor.getDynamics().getView().stereo.matched);
+    }
+
+    using Reason = dsp::StereoReason;
+    using FourBands = std::array<dsp::StereoBand, ui::SideGainView::numBands>;
+    using Held = std::array<bool, ui::SideGainView::numBands>;
+
+    /** One band of a stereo answer: given `sideDb` where `askedDb` was asked, of a band of mine
+        whose side is `mineDb` over its mid.
+    */
+    dsp::StereoBand stereoBand (Reason reason, float sideDb, float askedDb, float mineDb = -12.0f)
+    {
+        const auto ratio = std::pow (10.0f, mineDb * 0.1f);
+
+        dsp::StereoBand band;
+        band.reason = reason;
+        band.sideDb = sideDb;
+        band.askedDb = askedDb;
+        band.mineDb = mineDb;
+        band.referenceDb = mineDb + askedDb;
+        band.afterDb = mineDb + sideDb;
+        band.mineRho = (1.0f - ratio) / (1.0f + ratio);
+        return band;
+    }
+
+    /** A stereo answer: the bands of the linear-phase split and the tree's, and the note. */
+    dsp::StereoSolution stereoAnswer (const FourBands& linearPhase, const FourBands& tree, dsp::StereoNote note = dsp::StereoNote::none)
+    {
+        dsp::StereoSolution answer;
+        answer.note = note;
+        answer.valid = note == dsp::StereoNote::none || note == dsp::StereoNote::mixIsMono;
+        answer.bands = { linearPhase, tree };
+        return answer;
+    }
+
+    dsp::StereoSolution stereoAnswer (const FourBands& bands, dsp::StereoNote note = dsp::StereoNote::none)
+    {
+        return stereoAnswer (bands, bands, note);
+    }
+
+    /** Puts a stereo answer beside the dynamics the plug-in has matched, as a session that is
+        opened does, plays a little of my mix through it and has the window look. The answer is
+        one a session can hold: it is given as it comes back from its saved form.
+    */
+    void giveStereo (Window& w, const dsp::StereoSolution& answer)
+    {
+        const auto kept = engine::DynamicsMatch::unpackStereo (engine::DynamicsMatch::packStereo (answer));
+        CHECK (kept.valid == answer.valid && kept.note == answer.note);
+
+        for (size_t split = 0; split < kept.bands.size(); ++split)
+        {
+            for (size_t b = 0; b < kept.bands[split].size(); ++b)
+            {
+                CHECK (kept.bands[split][b].reason == answer.bands[split][b].reason);
+                CHECK_NEAR (kept.bands[split][b].sideDb, answer.bands[split][b].sideDb, 0.011);
+            }
+        }
+
+        auto data = w.processor.getDynamics().getData();
+        CHECK (data.valid);
+        data.stereo = kept;
+        w.processor.getDynamics().setData (data);
+        w.processor.getDynamics().update();
+        w.playAndLook (part (stereoMaterial().mine, 0.0, 0.25));
+    }
+
+    /** The minus sign the window prints. */
+    juce::String minusSign()
+    {
+        return juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92"));
+    }
+
+    float brightnessOf (juce::Colour colour)
+    {
+        return colour.getBrightness() * colour.getFloatAlpha();
+    }
+
+    /** Whether two pictures differ in every pixel of these areas, and in no other pixel of `within`. */
+    bool differExactlyIn (const juce::Image& a, const juce::Image& b, juce::Rectangle<int> within, std::initializer_list<juce::Rectangle<int>> areas)
+    {
+        for (int y = within.getY(); y < within.getBottom(); ++y)
+        {
+            for (int x = within.getX(); x < within.getRight(); ++x)
+            {
+                auto inAnArea = false;
+
+                for (const auto& area : areas)
+                    inAnArea = inAnArea || area.contains (x, y);
+
+                if ((a.getPixelAt (x, y) != b.getPixelAt (x, y)) != inAnArea)
+                    return false;
+            }
+        }
+
+        return true;
+    }
 }
 
 //==============================================================================
@@ -358,6 +492,7 @@ PROREF_TEST (windowHasEveryControlNamedAndInPlace)
                             Panel::waveformId, Panel::metersId, Panel::playId, Panel::playModeId, Panel::findLoudestId,
                             Panel::loadId, Panel::clearId, Panel::trimId, Panel::toneId, Panel::toneOnId, Panel::toneSmoothId,
                             Panel::dynamicsId, Panel::dynamicsOnId, Panel::dynamicsGainId,
+                            Panel::stereoId, Panel::stereoOnId, Panel::stereoGainId,
                             Panel::matchId, Panel::matchClearId, Panel::latencyModeId };
 
     for (int i = 1; i <= reference::ReferenceLibrary::numSlots; ++i)
@@ -921,21 +1056,24 @@ PROREF_TEST (dynamicsControlsUseTheSharedSkin)
     CHECK_MSG (w.get (Panel::toneSmoothId)->getBounds() == juce::Rectangle<int> (152, 596, 192, 32), w.get (Panel::toneSmoothId)->getBounds().toString());
     CHECK_MSG (w.get (Panel::latencyModeId)->getBounds() == juce::Rectangle<int> (836, 598, 190, 32), w.get (Panel::latencyModeId)->getBounds().toString());
 
+    // MATCH and CLEAR MATCH stood at the end of this strip (538, 532 and 682, 539) until the
+    // stereo match took their place. They have a row of their own over the analyzer now: these
+    // two places changed on purpose, and matchRowAndStereoCellAreWhereTheyBelong holds the row.
     if (auto* match = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchId)))
-        CHECK_MSG (match->getKeyBounds() == juce::Rectangle<int> (538, 532, 132, 46), match->getKeyBounds().toString());
+        CHECK_MSG (match->getKeyBounds() == juce::Rectangle<int> (28, 66, 132, 32), match->getKeyBounds().toString());
 
-    // CLEAR MATCH ends where everything in the main column ends: the slot's CLEAR key over it,
-    // the waveform, the analyzer.
+    // What ends where everything in the main column ends is their read-out: the slot's CLEAR
+    // key, the waveform, the analyzer.
     auto* clear = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchClearId));
     auto* slotClear = dynamic_cast<ui::KeyButton*> (w.get (Panel::clearId));
     CHECK (clear != nullptr && slotClear != nullptr && w.waveform() != nullptr && w.analyzer() != nullptr);
 
     if (clear != nullptr && slotClear != nullptr && w.waveform() != nullptr && w.analyzer() != nullptr)
     {
-        CHECK_MSG (clear->getKeyBounds() == juce::Rectangle<int> (682, 539, 138, 32), clear->getKeyBounds().toString());
-        CHECK_MSG (clear->getKeyBounds().getRight() == slotClear->getKeyBounds().getRight(),
-                   "CLEAR MATCH ends at " << clear->getKeyBounds().getRight() << ", CLEAR at " << slotClear->getKeyBounds().getRight());
-        CHECK (clear->getKeyBounds().getRight() == w.waveform()->getRight() && clear->getKeyBounds().getRight() == w.analyzer()->getRight());
+        const auto end = Panel::getMatchReadoutBounds().getRight();
+        CHECK_MSG (clear->getKeyBounds() == juce::Rectangle<int> (172, 66, 138, 32), clear->getKeyBounds().toString());
+        CHECK_MSG (end == slotClear->getKeyBounds().getRight(), "the read-out ends at " << end << ", CLEAR at " << slotClear->getKeyBounds().getRight());
+        CHECK (end == w.waveform()->getRight() && end == w.analyzer()->getRight());
     }
 
     // The bars' glass stands under its key, exactly as wide; only the glass takes the mouse, so
@@ -1542,27 +1680,51 @@ PROREF_TEST (stripTextsFitTheirRooms)
     ui::Skin skin;
     skin.setTheme (w.editor->getTheme());
 
-    // The read-out under MATCH. With a note in it, its label is "MATCH".
+    // The read-out beside MATCH: a glass of 498 px, 12 px kept free at each end, the label, 14 px
+    // and then the text. With a note in it its label is "MATCH", and the text has all the rest.
+    // (Until the stereo match the read-out stood in the strip, 282 px wide, and a note had 150
+    // to 282 px: its place, its room and the three notes' words changed on purpose.)
+    static constexpr float glassWidth = 498.0f, glassPad = 12.0f, gap = 14.0f;
+    CHECK (Panel::getMatchReadoutBounds().getWidth() == 498 && Panel::stereoLineRoom == 204);
     CHECK (w.panel()->getMatchLabel() == "MATCH");
     const auto room = w.panel()->getMatchReadoutRoom();
-    CHECK_MSG (room > 150.0f && room < 282.0f, "the read-out's room is " << room << " px");
+    CHECK_NEAR (room, glassWidth - 2.0f * glassPad - gap - skin.getTextWidth (ui::TextRole::menuHeader, "MATCH"), 0.01);
+    CHECK_MSG (room > 400.0f && room < glassWidth, "the read-out's room is " << room << " px");
 
     for (const auto note : { Note::needsMyMix, Note::needsReferenceAudio, Note::needsLongerReference })
     {
         const auto text = Panel::noteText (note);
         const auto width = skin.getTextWidth (ui::TextRole::label, text);
         CHECK_MSG (text.isNotEmpty() && width <= room, text << " is " << width << " px wide, its room " << room << " px");
-        std::printf ("    %-28s %6.1f px of %.1f\n", text.toRawUTF8(), static_cast<double> (width), static_cast<double> (room));
+        std::printf ("    %-40s %6.1f px of %.1f\n", text.toRawUTF8(), static_cast<double> (width), static_cast<double> (room));
     }
 
-    CHECK (Panel::noteText (Note::needsMyMix) == "DYNAMICS NEED 10 s OF MIX");
-    CHECK (Panel::noteText (Note::needsReferenceAudio) == "DYNAMICS NEED THE FILE");
-    CHECK (Panel::noteText (Note::needsLongerReference) == "DYNAMICS NEED A 10 s REGION");
+    CHECK (Panel::noteText (Note::needsMyMix) == "DYNAMICS AND STEREO NEED 10 s OF MIX");
+    CHECK (Panel::noteText (Note::needsReferenceAudio) == "DYNAMICS AND STEREO NEED THE FILE");
+    CHECK (Panel::noteText (Note::needsLongerReference) == "DYNAMICS AND STEREO NEED A 10 s REGION");
     CHECK (Panel::noteText (Note::none).isEmpty());
 
-    for (const auto* text : { "LOAD A REFERENCE FIRST", "PLAY YOUR MIX FIRST", "PLAY YOUR MIX", "59 s OF YOUR MIX READY" })
+    for (const auto* text : { "LOAD A REFERENCE FIRST", "PLAY YOUR MIX FIRST" })
         CHECK_MSG (skin.getTextWidth (ui::TextRole::label, text) <= room,
                    text << " is " << skin.getTextWidth (ui::TextRole::label, text) << " px wide, its room " << room << " px");
+
+    // The stereo line: the last 204 px before the glass's free end, in every wording there is.
+    const auto lines = Panel::stereoLines();
+    CHECK (lines.size() == 8);
+
+    for (const auto& line : lines)
+    {
+        const auto width = skin.getTextWidth (ui::TextRole::label, line);
+        CHECK_MSG (line.isNotEmpty() && width <= static_cast<float> (Panel::stereoLineRoom), line << " is " << width << " px wide, its room " << Panel::stereoLineRoom << " px");
+        std::printf ("    %-40s %6.1f px of %d\n", line.toRawUTF8(), static_cast<double> (width), Panel::stereoLineRoom);
+    }
+
+    // What the read-out says while nothing is matched can stand beside a stereo line too (a
+    // session can hold dynamics and a stereo match with no EQ): it fits what a line leaves.
+    for (const auto* text : { "PLAY YOUR MIX", "59 s OF YOUR MIX READY" })
+        CHECK_MSG (skin.getTextWidth (ui::TextRole::label, text) <= room - static_cast<float> (Panel::stereoLineRoom) - gap,
+                   text << " is " << skin.getTextWidth (ui::TextRole::label, text) << " px wide, its room beside a stereo line "
+                        << room - static_cast<float> (Panel::stereoLineRoom) - gap << " px");
 
     // The latency mode: each caption fits half the selector less 12, and the segment it is given.
     auto* latency = dynamic_cast<ui::Segmented*> (w.get (Panel::latencyModeId));
@@ -1607,6 +1769,78 @@ PROREF_TEST (stripTextsFitTheirRooms)
     // The power keys: "ON" beside its lamp, in a key of 52 (the lamp takes 26 of it).
     CHECK_MSG (skin.getTextWidth (ui::TextRole::label, "ON") <= 52.0f - 26.0f - 6.0f,
                "ON is " << skin.getTextWidth (ui::TextRole::label, "ON") << " px wide");
+
+    // The name and the stereo line side by side, as they are painted. The pictures are of the
+    // read-out's glass alone, and what is looked for is in which columns two of them differ.
+    {
+        Window v;
+        const auto& m = dynamicMaterial();
+        const auto glass = [&v] { return picture (*v.panel()).getClippedImage (Panel::getMatchReadoutBounds()); };
+
+        struct Columns { int first = -1, last = -1, pixels = 0; };
+
+        const auto differing = [] (const juce::Image& a, const juce::Image& b)
+        {
+            Columns columns;
+
+            for (int x = 0; x < a.getWidth(); ++x)
+            {
+                for (int y = 0; y < a.getHeight(); ++y)
+                {
+                    if (a.getPixelAt (x, y) != b.getPixelAt (x, y))
+                    {
+                        columns.first = columns.first < 0 ? x : columns.first;
+                        columns.last = x;
+                        ++columns.pixels;
+                    }
+                }
+            }
+
+            return columns;
+        };
+
+        // A match to a reference with a short name: an answer with nothing to say of the
+        // stereo match, and one with the widest line there is.
+        const FourBands still { stereoBand (Reason::matched, 0.0f, 0.0f), stereoBand (Reason::matched, 0.0f, 0.0f),
+                                stereoBand (Reason::matched, 0.0f, 0.0f), stereoBand (Reason::matched, 0.0f, 0.0f) };
+        v.load (0, "X.wav", m.reference);
+        v.play (part (m.mine, 0.0, 12.0));
+        v.match();
+        giveStereo (v, stereoAnswer (still));
+        CHECK (v.panel()->getMatchLabel() == "MATCHED TO" && v.panel()->getMatchReadout() == "X");
+        CHECK (v.panel()->getStereoLine().isEmpty());
+
+        const auto labelWidth = skin.getTextWidth (ui::TextRole::menuHeader, "MATCHED TO");
+        const auto whole = glassWidth - 2.0f * glassPad - gap - labelWidth;
+        CHECK_NEAR (v.panel()->getMatchReadoutRoom(), whole, 0.01);
+        const auto shortNameAlone = glass();
+
+        giveStereo (v, stereoAnswer (FourBands {}, dsp::StereoNote::referenceIsMono));
+        CHECK (v.panel()->getStereoLine() == "STEREO: REFERENCE IS MONO");
+        CHECK_NEAR (v.panel()->getMatchReadoutRoom(), whole - static_cast<float> (Panel::stereoLineRoom) - gap, 0.01);
+        const auto shortNameAndLine = glass();
+
+        // The line is in its 204 px, right up to their end, and the 12 px after them are free.
+        static constexpr int lineFrom = 498 - 12 - 204, lineTo = 498 - 12;
+        const auto line = differing (shortNameAlone, shortNameAndLine);
+        CHECK_MSG (line.pixels > 100 && line.first >= lineFrom && line.last < lineTo && line.last >= lineTo - 3,
+                   "the line is painted in columns " << line.first << " to " << line.last << " of the glass (" << line.pixels << " pixels)");
+
+        // A name far too long for the glass, beside the same line: it is cut short, it uses
+        // its room, and it ends before the 14 px that are kept free between it and the line.
+        v.load (1, "A reference whose name goes on for longer than any glass has room for (master).wav", m.reference);
+        v.match();
+        giveStereo (v, stereoAnswer (FourBands {}, dsp::StereoNote::referenceIsMono));
+        CHECK (v.panel()->getStereoLine() == "STEREO: REFERENCE IS MONO");
+        CHECK (skin.getTextWidth (ui::TextRole::label, v.panel()->getMatchReadout()) > glassWidth);
+
+        const auto nameFrom = static_cast<int> (std::floor (glassPad + labelWidth + gap)) - 1;
+        const auto name = differing (shortNameAndLine, glass());
+        CHECK_MSG (name.pixels > 100 && name.first >= nameFrom && name.last < lineFrom - static_cast<int> (gap) && name.last >= lineFrom - static_cast<int> (gap) - 24,
+                   "the long name is painted in columns " << name.first << " to " << name.last << " of the glass; its room is " << nameFrom << " to "
+                        << lineFrom - static_cast<int> (gap));
+        std::printf ("    the stereo line in columns %d to %d of the glass, a long name beside it in %d to %d\n", line.first, line.last, name.first, name.last);
+    }
 }
 
 PROREF_TEST (windowSaysMatchingWhileTheDynamicsAreSolved)
@@ -1671,7 +1905,7 @@ PROREF_TEST (windowSaysWhyTheDynamicsWereNotMatched)
     CHECK (w.processor.getTone().getView().matched && ! w.processor.getDynamics().getView().matched);
     CHECK (w.button (Panel::matchId)->getToggleState());
     CHECK (serial() == 1);
-    CHECK (w.panel()->getMatchReadout() == "DYNAMICS NEED 10 s OF MIX");
+    CHECK (w.panel()->getMatchReadout() == "DYNAMICS AND STEREO NEED 10 s OF MIX");
     CHECK (w.panel()->isMatchReadoutANote() && w.panel()->getMatchLabel() == "MATCH");
 
     // Pressed again with still too little: the same note, and it is said again. (The press
@@ -1679,7 +1913,7 @@ PROREF_TEST (windowSaysWhyTheDynamicsWereNotMatched)
     w.play (part (m.mine, 8.0, 1.0));
     w.click (Panel::matchId);
     CHECK (serial() == 2);
-    CHECK (w.panel()->getMatchReadout() == "DYNAMICS NEED 10 s OF MIX");
+    CHECK (w.panel()->getMatchReadout() == "DYNAMICS AND STEREO NEED 10 s OF MIX");
     CHECK (w.panel()->isMatchReadoutANote());
 
     // Enough of my mix, and a region of six seconds: too little of the reference. That is found
@@ -1697,7 +1931,7 @@ PROREF_TEST (windowSaysWhyTheDynamicsWereNotMatched)
     w.panel()->refreshNow();
     CHECK (serial() == 3);
     CHECK (w.processor.getDynamics().getView().note == Note::needsLongerReference);
-    CHECK (w.panel()->getMatchReadout() == "DYNAMICS NEED A 10 s REGION");
+    CHECK (w.panel()->getMatchReadout() == "DYNAMICS AND STEREO NEED A 10 s REGION");
     CHECK (w.panel()->isMatchReadoutANote() && w.panel()->getMatchLabel() == "MATCH");
     CHECK (w.processor.getTone().getView().matched);
 
@@ -1714,7 +1948,7 @@ PROREF_TEST (windowSaysWhyTheDynamicsWereNotMatched)
         CHECK (w.panel()->isMatchReadoutANote());
     }
 
-    CHECK (Panel::noteText (Note::needsReferenceAudio) == "DYNAMICS NEED THE FILE");
+    CHECK (Panel::noteText (Note::needsReferenceAudio) == "DYNAMICS AND STEREO NEED THE FILE");
 
     // A press that MATCH itself can do nothing with says its own: there is no dynamics note to
     // show for it.
@@ -2055,4 +2289,1795 @@ PROREF_TEST (windowOpensAndClosesWhileAudioRuns)
         if (w.waveform() != nullptr)
             CHECK_NEAR (w.waveform()->getShownRegion().end, 3.0 + i * 0.25, 0.01);
     }
+}
+
+//==============================================================================
+// The stereo match in the window: MATCH's own row, the Stereo cell and its bars, what the read-out
+// and the tooltip say of a match, and the meters' WIDTH and CORRELATION rows.
+
+PROREF_TEST (matchRowAndStereoCellAreWhereTheyBelong)
+{
+    Window w;
+    auto* match = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchId));
+    auto* clear = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchClearId));
+    auto* slotClear = dynamic_cast<ui::KeyButton*> (w.get (Panel::clearId));
+    auto* knob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::stereoId));
+    auto* key = dynamic_cast<ui::KeyButton*> (w.get (Panel::stereoOnId));
+    auto* dynamicsKnob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::dynamicsId));
+    auto* dynamicsKey = dynamic_cast<ui::KeyButton*> (w.get (Panel::dynamicsOnId));
+    auto* toneKnob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::toneId));
+    auto* toneKey = dynamic_cast<ui::KeyButton*> (w.get (Panel::toneOnId));
+    auto* listenA = w.get (Panel::listenAId);
+    auto* bars = w.sideBars();
+    auto* gainBars = w.bars();
+
+    const auto allThere = match != nullptr && clear != nullptr && slotClear != nullptr && knob != nullptr && key != nullptr
+                       && dynamicsKnob != nullptr && dynamicsKey != nullptr && toneKnob != nullptr && toneKey != nullptr && listenA != nullptr
+                       && bars != nullptr && gainBars != nullptr && w.analyzer() != nullptr && w.waveform() != nullptr;
+    CHECK (allThere);
+
+    if (! allThere)
+        return;
+
+    // MATCH, CLEAR MATCH and the read-out: a row of their own between the top row and the
+    // analyzer, which begins 44 px lower than it did and ends where it ended.
+    const auto readout = Panel::getMatchReadoutBounds();
+    CHECK_MSG (match->getKeyBounds() == juce::Rectangle<int> (28, 66, 132, 32), match->getKeyBounds().toString());
+    CHECK_MSG (clear->getKeyBounds() == juce::Rectangle<int> (172, 66, 138, 32), clear->getKeyBounds().toString());
+    CHECK_MSG (readout == juce::Rectangle<int> (322, 66, 498, 32), readout.toString());
+    CHECK_MSG (w.analyzer()->getBounds() == juce::Rectangle<int> (28, 110, 792, 220), w.analyzer()->getBounds().toString());
+
+    // The row begins where the analyzer under it begins and ends where it ends, which is where
+    // the waveform and the slot's CLEAR key end.
+    CHECK (match->getKeyBounds().getX() == w.analyzer()->getX());
+    CHECK (readout.getRight() == w.analyzer()->getRight() && readout.getRight() == w.waveform()->getRight());
+    CHECK (readout.getRight() == slotClear->getKeyBounds().getRight());
+
+    // Twelve pixels between the A/B switch over it and the row, and twelve between the row and
+    // the analyzer.
+    if (auto* abSwitch = listenA->getParentComponent())
+    {
+        CHECK_MSG (readout.getY() - abSwitch->getBottom() == 12, "the A/B switch ends at " << abSwitch->getBottom() << ", the row begins at " << readout.getY());
+        CHECK (abSwitch->getX() == match->getKeyBounds().getX());
+    }
+
+    CHECK (w.analyzer()->getY() - readout.getBottom() == 12);
+
+    // The Stereo cell stands where MATCH stood, and is laid out as the Dynamics cell is, 182 px
+    // further right.
+    CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (538, 514, 112, 134), knob->getBounds().toString());
+    CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (650, 532, 52, 32), key->getKeyBounds().toString());
+    CHECK_MSG (bars->getGlassBounds() == juce::Rectangle<int> (650, 574, 52, 54), bars->getGlassBounds().toString());
+    CHECK (knob->getBounds() == dynamicsKnob->getBounds().translated (182, 0));
+    CHECK (key->getKeyBounds() == dynamicsKey->getKeyBounds().translated (182, 0));
+    CHECK (bars->getGlassBounds() == gainBars->getGlassBounds().translated (182, 0));
+
+    // Tone and Dynamics are where they were.
+    CHECK_MSG (toneKnob->getBounds() == juce::Rectangle<int> (28, 514, 112, 134), toneKnob->getBounds().toString());
+    CHECK_MSG (toneKey->getKeyBounds() == juce::Rectangle<int> (152, 532, 52, 32), toneKey->getKeyBounds().toString());
+    CHECK_MSG (w.get (Panel::toneSmoothId)->getBounds() == juce::Rectangle<int> (152, 596, 192, 32), w.get (Panel::toneSmoothId)->getBounds().toString());
+    CHECK_MSG (dynamicsKnob->getBounds() == juce::Rectangle<int> (356, 514, 112, 134), dynamicsKnob->getBounds().toString());
+    CHECK_MSG (dynamicsKey->getKeyBounds() == juce::Rectangle<int> (468, 532, 52, 32), dynamicsKey->getKeyBounds().toString());
+
+    // A line after each cell, one pixel wide, as high as the keys and what is under them: the
+    // new one at 711 is drawn as the two before it are. (The panel paints nothing else there:
+    // its picture is clear round the lines.)
+    const auto image = picture (*w.panel());
+    const auto line = image.getPixelAt (353, 580);
+    CHECK (line.getAlpha() > 0);
+
+    for (const auto x : { 353, 529, 711 })
+    {
+        for (const auto y : { 532, 580, 627 })
+            CHECK_MSG (image.getPixelAt (x, y) == line, "the line at " << x << ", " << y << " is " << image.getPixelAt (x, y).toString());
+
+        CHECK_MSG (image.getPixelAt (x, 531).getAlpha() == 0 && image.getPixelAt (x, 628).getAlpha() == 0, "the line at " << x << " is longer than its cell");
+        CHECK_MSG (image.getPixelAt (x - 1, 580).getAlpha() == 0 && image.getPixelAt (x + 1, 580).getAlpha() == 0, "the line at " << x << " is wider than a pixel");
+    }
+
+    // After it the strip is free, as far as the main column goes. (From 520 down: the keys of
+    // the row over the strip throw their shadow as far as that.)
+    auto painted = 0;
+
+    for (int y = 520; y < 648; ++y)
+        for (int x = 714; x < 820; ++x)
+            painted += image.getPixelAt (x, y).getAlpha() > 0 ? 1 : 0;
+
+    CHECK_MSG (painted == 0, painted << " pixels are painted in the strip after the Stereo cell");
+}
+
+PROREF_TEST (stereoControlsUseTheSharedSkin)
+{
+    // The stereo match's controls are the skin's own knob and key, the very ones the dynamics
+    // have: nothing is drawn for this module alone but its four bars.
+    Window w;
+    auto* knob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::stereoId));
+    auto* otherKnob = dynamic_cast<ui::KnobSlider*> (w.get (Panel::dynamicsId));
+    auto* key = dynamic_cast<ui::KeyButton*> (w.get (Panel::stereoOnId));
+    auto* otherKey = dynamic_cast<ui::KeyButton*> (w.get (Panel::dynamicsOnId));
+    auto* bars = w.sideBars();
+    CHECK (knob != nullptr && otherKnob != nullptr && key != nullptr && otherKey != nullptr && bars != nullptr);
+
+    if (knob == nullptr || otherKnob == nullptr || key == nullptr || otherKey == nullptr || bars == nullptr)
+        return;
+
+    CHECK (knob->getKnobSize() == ui::KnobSize::small && knob->getCaption() == "STEREO");
+    CHECK (knob->getTitle() == "Stereo amount" && key->getTitle() == "Stereo on" && bars->getTitle() == "Side gain per band");
+    CHECK (knob->getTooltip() == "How much of the reference's width per band your mix is given. At 50 % every band's side gain is half of the full match, "
+                                 "in dB. Your mix in mono does not change.");
+    CHECK (key->getTooltip() == "Switch the stereo match on or off.");
+    CHECK (bars->getTooltip() == "What the stereo match gives each band's side. Low band on the left; up is wider, down is narrower.");
+    CHECK (bars->getTooltip() == ui::SideGainView::plainTooltip());
+
+    // The bars' glass stands under its key, exactly as wide. Only the glass takes the mouse, and
+    // it lies clear of the knob and of the key: neither is drawn again when the bars are.
+    CHECK (bars->getGlassBounds().getX() == key->getKeyBounds().getX() && bars->getGlassBounds().getWidth() == key->getKeyBounds().getWidth());
+    CHECK (bars->hitTest (ember::keyMargin + 2, ember::keyMargin + 2));
+    CHECK (! bars->hitTest (ember::keyMargin - 2, bars->getHeight() / 2));
+    CHECK (! bars->hitTest (bars->getWidth() / 2, ember::keyMargin - 2));
+    CHECK_MSG (! bars->getGlassBounds().intersects (knob->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the knob " << knob->getBounds().toString());
+    CHECK_MSG (! bars->getGlassBounds().intersects (key->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the key " << key->getBounds().toString());
+
+    // How many pixels of the two keys differ, and of the two knobs above their captions.
+    const auto rows = juce::roundToInt (knob->getCaptionCentreY()) - 12;
+    CHECK (rows > 60);
+    const auto keys = [key, otherKey] { return pixelsThatDiffer (picture (*key), picture (*otherKey)); };
+    const auto knobs = [knob, otherKnob, rows] { return pixelsThatDiffer (picture (*knob), picture (*otherKnob), rows); };
+
+    // Both dimmed: nothing is matched as a session opens. The key is the Dynamics key to the
+    // pixel, on and off, and the knob is the Dynamics knob at the same value.
+    w.set (params::id::stereoOn, 1.0f);
+    w.set (params::id::dynamicsOn, 1.0f);
+    w.set (params::id::stereoAmount, 50.0f);
+    w.set (params::id::dynamicsAmount, 50.0f);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (otherKnob->getAlpha(), 0.45, 0.001);
+    CHECK_MSG (keys() == 0, keys() << " pixels of the two keys differ, both on and dimmed");
+    CHECK_MSG (knobs() == 0, knobs() << " pixels of the two knobs differ, both dimmed");
+    const auto dimmedAndOn = picture (*key);
+
+    w.set (params::id::stereoOn, 0.0f);
+    w.set (params::id::dynamicsOn, 0.0f);
+    CHECK_MSG (keys() == 0, keys() << " pixels of the two keys differ, both off and dimmed");
+    const auto dimmedAndOff = picture (*key);
+    CHECK (pixelsThatDiffer (dimmedAndOn, dimmedAndOff) > 0);
+
+    // Turned, the knob is another picture: the comparison is of knobs that draw their value.
+    w.set (params::id::stereoAmount, 90.0f);
+    CHECK (knobs() > 0);
+    w.set (params::id::dynamicsAmount, 90.0f);
+    CHECK (knobs() == 0);
+
+    // Both lit: a match with dynamics and a stereo half in it. The same again. (A key that is
+    // on is drawn the same with a match behind it or without: it is the key that is off that
+    // shows there is nothing to switch on, further down.)
+    matchStereo (w);
+    w.set (params::id::dynamicsOn, 1.0f);
+    w.set (params::id::dynamicsAmount, 100.0f);
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (otherKnob->getAlpha(), 1.0, 0.001);
+    CHECK_MSG (keys() == 0, keys() << " pixels of the two keys differ, both on and lit");
+    CHECK_MSG (knobs() == 0, knobs() << " pixels of the two knobs differ, both lit");
+    CHECK (pixelsThatDiffer (picture (*key), dimmedAndOn) == 0);
+
+    w.set (params::id::stereoOn, 0.0f);
+    w.set (params::id::dynamicsOn, 0.0f);
+    w.set (params::id::stereoAmount, 25.0f);
+    w.set (params::id::dynamicsAmount, 25.0f);
+    CHECK_MSG (keys() == 0, keys() << " pixels of the two keys differ, both off with a match behind them");
+    CHECK_MSG (knobs() == 0, knobs() << " pixels of the two knobs differ at 25 %");
+    CHECK (pixelsThatDiffer (picture (*key), dimmedAndOff) > 0);
+}
+
+PROREF_TEST (stereoControlsAreDimmedUntilAMatch)
+{
+    Window w;
+    auto* knob = w.get (Panel::stereoId);
+    auto* dynamicsKnob = w.get (Panel::dynamicsId);
+    auto* key = w.button (Panel::stereoOnId);
+    auto* clear = w.button (Panel::matchClearId);
+    auto* bars = w.sideBars();
+    CHECK (knob != nullptr && dynamicsKnob != nullptr && key != nullptr && clear != nullptr && bars != nullptr);
+
+    if (knob == nullptr || dynamicsKnob == nullptr || key == nullptr || clear == nullptr || bars == nullptr)
+        return;
+
+    const auto view = [&w] { return w.processor.getDynamics().getView(); };
+
+    /** The key as it draws while it is off, which is when a key shows that it is dimmed. */
+    const auto keyWhenOff = [&w, key]
+    {
+        w.set (params::id::stereoOn, 0.0f);
+        const auto image = picture (*key);
+        w.set (params::id::stereoOn, 1.0f);
+        return image;
+    };
+
+    // As a session opens there is no stereo match to scale: the knob and the bars are dimmed as
+    // the Dynamics' are, the key is the dimmed key, and CLEAR MATCH has nothing to clear.
+    w.set (params::id::stereoOn, 1.0f);
+    w.set (params::id::stereoAmount, 100.0f);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (! bars->isMatched() && ! clear->isEnabled());
+    const auto dimmedKey = keyWhenOff();
+
+    // Eight seconds of my mix: enough for the EQ, and not for the dynamics and the stereo match
+    // that come with them. The cell stays dimmed, and CLEAR MATCH has the EQ to clear.
+    const auto& m = stereoMaterial();
+    w.load (0, "wide.wav", m.reference);
+    w.play (part (m.mine, 0.0, 8.0));
+    w.match();
+    CHECK (w.processor.getTone().getView().matched && ! view().matched && ! view().stereo.matched);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (pixelsThatDiffer (keyWhenOff(), dimmedKey) == 0);
+    CHECK (clear->isEnabled());
+
+    // Not matched: nothing is lit, whatever plays.
+    w.play (part (m.mine, 8.0, 2.0));
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    // Enough of it: MATCH is pressed, and until the answer is there the cell stays dimmed.
+    w.play (part (m.mine, 10.0, 8.0));
+    w.processor.getDynamics().shutdown();        // the solver's thread: the answer comes when this test asks for it
+    w.click (Panel::matchId);
+    CHECK (view().solving && ! view().stereo.matched);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (view().matched && view().stereo.matched);
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 1.0, 0.001);
+    CHECK (bars->isMatched() && clear->isEnabled());
+    CHECK (pixelsThatDiffer (keyWhenOff(), dimmedKey) > 0);
+
+    // And with my mix playing through it, its bars are lit.
+    w.playAndLook (part (m.mine, 0.0, 0.5));
+    CHECK (largest (bars->getShownGains()) > 1.0f);
+
+    // A match whose stereo half gives every band nothing (my mix was next to mono): the
+    // dynamics are lit, the Stereo cell is not, and no bar is.
+    const auto kept = w.processor.getDynamics().getData();
+    CHECK (kept.valid && kept.stereo.valid && kept.stereo.atWork());
+    giveStereo (w, stereoAnswer (FourBands {}, dsp::StereoNote::mixIsMono));
+    CHECK (view().matched && ! view().stereo.matched);
+    CHECK_NEAR (dynamicsKnob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (! bars->isMatched() && clear->isEnabled());
+    CHECK (pixelsThatDiffer (keyWhenOff(), dimmedKey) == 0);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    // The answer it had, back: lit again.
+    w.processor.getDynamics().setData (kept);
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    CHECK (bars->isMatched());
+
+    // CLEAR MATCH clears the stereo match with the rest: the cell is dimmed, its key is the
+    // dimmed key, CLEAR MATCH has nothing left to clear, and no band's side is given anything.
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! w.processor.getTone().getView().matched && ! view().matched && ! view().stereo.matched);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
+    CHECK (! bars->isMatched() && ! clear->isEnabled());
+    CHECK (pixelsThatDiffer (keyWhenOff(), dimmedKey) == 0);
+
+    w.playAndLook (part (m.mine, 0.0, 0.25));
+    CHECK_NEAR (largest (w.processor.getBands().getSideGainsDb()), 0.0, 1.0e-6);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    // A stereo match and its dynamics with no EQ beside them (as a session can hold): the cell
+    // wakes, and CLEAR MATCH clears it.
+    w.processor.getDynamics().setData (kept);
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (view().stereo.matched && ! w.processor.getTone().getView().matched);
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    CHECK (clear->isEnabled());
+
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! view().matched && ! view().stereo.matched);
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK (! clear->isEnabled());
+
+    // The window opened on a plug-in that has a stereo match shows it at once.
+    w.processor.getDynamics().setData (kept);
+    w.processor.getDynamics().update();
+    w.close();
+    w.open();
+    CHECK (w.get (Panel::stereoId) != nullptr && w.sideBars() != nullptr);
+
+    if (w.get (Panel::stereoId) != nullptr && w.sideBars() != nullptr)
+    {
+        CHECK_NEAR (w.get (Panel::stereoId)->getAlpha(), 1.0, 0.001);
+        CHECK (w.sideBars()->isMatched());
+    }
+}
+
+PROREF_TEST (sideGainBarsFollowTheEngine)
+{
+    Window w;
+    auto* bars = w.sideBars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    matchStereo (w);
+    const auto& m = stereoMaterial();
+    const auto answer = w.processor.getDynamics().getView().stereo.bands[0];        // Mastering plays the linear-phase split's
+    const auto sides = [&w] { return w.processor.getBands().getSideGainsDb(); };
+
+    // My mix plays with the knob at 100 %: the engine gives each band's side what the match
+    // answered, and each bar is what the engine gives. Exactly: a side gain stands still while
+    // the music plays, and a bar has no fall to be behind by.
+    w.playAndLook (part (m.mine, 0.0, 1.0));
+    auto engine = sides();
+
+    for (size_t b = 0; b < engine.size(); ++b)
+        CHECK_MSG (std::abs (engine[b] - answer[b].sideDb) <= 0.001f, "band " << b + 1 << ": the engine gives " << engine[b] << " dB, the answer was " << answer[b].sideDb << " dB");
+
+    CHECK (bars->getShownGains() == engine);
+    CHECK_MSG (largest (engine) > 3.0f, "the largest side gain is " << largest (engine) << " dB: nothing to see");
+    std::printf ("    the answer: %+.2f %+.2f %+.2f %+.2f dB; the bars: %+.2f %+.2f %+.2f %+.2f dB\n",
+                 static_cast<double> (answer[0].sideDb), static_cast<double> (answer[1].sideDb), static_cast<double> (answer[2].sideDb), static_cast<double> (answer[3].sideDb),
+                 static_cast<double> (bars->getShownGains()[0]), static_cast<double> (bars->getShownGains()[1]),
+                 static_cast<double> (bars->getShownGains()[2]), static_cast<double> (bars->getShownGains()[3]));
+
+    // The high band was asked for more width than is mono-safe, and held: its bar has a cap.
+    CHECK (answer[3].reason == Reason::ceiling);
+    CHECK (bars->getShownHeld() == Held ({ false, false, false, true }));
+
+    /** Where the cap of a bar that goes up belongs, in the view. The glass lies 6 px inside the
+        view and the tracks 6 px inside the glass; a track is 7 px wide and the next begins 11 px
+        on. The middle line is 27 px down the glass, and 12 dB are the 21 px from it to a
+        track's end. The cap is 2 px high, with one pixel between it and the row its bar ends in.
+    */
+    const auto capOver = [] (int band, float gainDb)
+    {
+        static constexpr int glassAt = 6, tracksAt = 6, pitch = 11, trackWidth = 7, capHeight = 2;
+        static constexpr float middle = 27.0f, reach = 21.0f, fullScaleDb = 12.0f;
+        const auto barEnd = static_cast<int> (std::floor (middle - gainDb / fullScaleDb * reach));
+        return juce::Rectangle<int> (glassAt + tracksAt + band * pitch, glassAt + barEnd - 1 - capHeight, trackWidth, capHeight);
+    };
+
+    /** How many pixels of an area of the bars are painted in the colour the caps have. */
+    const auto alert = [bars] (juce::Rectangle<int> area)
+    {
+        const auto image = picture (*bars);
+        auto count = 0;
+
+        for (int y = area.getY(); y < area.getBottom(); ++y)
+            for (int x = area.getX(); x < area.getRight(); ++x)
+                count += image.getPixelAt (x, y) == ember::col::alert ? 1 : 0;
+
+        return count;
+    };
+
+    const auto cap = bars->getCapBounds (3);
+    CHECK_MSG (cap == capOver (3, engine[3]), "the cap is at " << cap.toString() << ", its place is " << capOver (3, engine[3]).toString());
+    CHECK (bars->getCapBounds (0).isEmpty() && bars->getCapBounds (1).isEmpty() && bars->getCapBounds (2).isEmpty());
+
+    // It is painted there, in the skin's alert colour, and nothing else on the glass is.
+    CHECK_MSG (alert (cap) == 14, alert (cap) << " of the cap's 14 pixels are painted");
+    CHECK_MSG (alert (bars->getLocalBounds()) == 14, alert (bars->getLocalBounds()) << " pixels of the glass have the caps' colour");
+
+    // The knob at 50 %: half of every gain, in dB. The bars are the engine's again, and the cap
+    // has come down with its bar.
+    w.set (params::id::stereoAmount, 50.0f);
+    w.playAndLook (part (m.mine, 1.0, 0.5));
+    engine = sides();
+
+    for (size_t b = 0; b < engine.size(); ++b)
+        CHECK_MSG (std::abs (engine[b] - 0.5f * answer[b].sideDb) <= 0.01f, "band " << b + 1 << " at 50 %: the engine gives " << engine[b] << " dB of " << answer[b].sideDb << " dB");
+
+    CHECK (bars->getShownGains() == engine);
+    CHECK (bars->getCapBounds (3) == capOver (3, engine[3]) && bars->getCapBounds (3).getY() > cap.getY());
+    CHECK (alert (bars->getCapBounds (3)) == 14 && alert (bars->getLocalBounds()) == 14);
+
+    // The knob at nothing: no band's side is given anything, no bar is lit and there is no cap.
+    w.set (params::id::stereoAmount, 0.0f);
+    w.playAndLook (part (m.mine, 1.5, 0.5));
+    CHECK_NEAR (largest (sides()), 0.0, 1.0e-6);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+    CHECK (bars->getShownHeld() == Held {} && alert (bars->getLocalBounds()) == 0);
+
+    // Switched off with the knob at 100 %: the same. And on again: lit at once, cap and all.
+    w.set (params::id::stereoAmount, 100.0f);
+    w.set (params::id::stereoOn, 0.0f);
+    w.playAndLook (part (m.mine, 2.0, 0.5));
+    CHECK_NEAR (largest (sides()), 0.0, 1.0e-6);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+    CHECK (bars->getShownHeld() == Held {} && alert (bars->getLocalBounds()) == 0);
+    CHECK (bars->isMatched());
+
+    w.set (params::id::stereoOn, 1.0f);
+    w.playAndLook (part (m.mine, 2.5, 0.5));
+    CHECK (bars->getShownGains() == sides() && largest (bars->getShownGains()) > 3.0f);
+    CHECK (bars->getShownHeld() == Held ({ false, false, false, true }) && bars->getCapBounds (3) == cap);
+
+    // CLEAR MATCH: nothing lit, at once.
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (! bars->isMatched());
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+    CHECK (bars->getShownHeld() == Held {} && alert (bars->getLocalBounds()) == 0);
+}
+
+PROREF_TEST (sideGainBarsGoDarkWhenTheHostStopsCalling)
+{
+    // A host that calls the plug-in no more once it is stopped leaves the engine's last word
+    // standing: side gains of several dB with nothing playing. The side bars go dark then, with
+    // the gain bars beside them, and are back with the first block the host plays. A side gain
+    // does not fall as a dynamics gain does: the bars are what they were, and then dark.
+    Window w;
+    auto* bars = w.sideBars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    matchStereo (w);
+    const auto& m = stereoMaterial();
+
+    // Playing: each bar is what the engine gives its band's side, and the held band has its cap.
+    // The test's clock is read after the last block and before the window looks at it: the
+    // window counts its quarter second from that look, so what is timed here is not shorter
+    // than what the window timed.
+    w.feed (part (m.mine, 0.0, 1.0));
+    const auto before = juce::Time::getMillisecondCounter();
+    w.panel()->refreshNow();
+    const auto engine = w.processor.getBands().getSideGainsDb();
+    const auto playing = bars->getShownGains();
+    CHECK_MSG (largest (engine) > 3.0f, "the largest side gain is " << largest (engine) << " dB: nothing to see");
+    CHECK (playing == engine);
+    CHECK (bars->getShownHeld() == Held ({ false, false, false, true }));
+
+    // The host stops calling. This follows the window's own clock, the one it goes by, until the
+    // bars are dark: they stay for a quarter of a second (a host's blocks do not come evenly),
+    // and nothing but what was playing is ever seen on the way.
+    juce::uint32 letGoAfter = 0;
+    auto somethingBetween = false;
+
+    for (int tries = 0; tries < 1500 && largest (bars->getShownGains()) > 0.0f; ++tries)
+    {
+        pump (4);
+        const auto shown = bars->getShownGains();
+
+        if (shown != playing)
+        {
+            if (letGoAfter == 0)
+                letGoAfter = juce::Time::getMillisecondCounter() - before;
+
+            somethingBetween = somethingBetween || largest (shown) > 0.0f;
+        }
+    }
+
+    const auto darkAfter = juce::Time::getMillisecondCounter() - before;
+    CHECK_MSG (! (largest (bars->getShownGains()) > 0.0f), "the host has stopped, and a bar still shows " << largest (bars->getShownGains()) << " dB after " << darkAfter << " ms");
+    CHECK_MSG (letGoAfter >= 250, "the bars were let go of " << letGoAfter << " ms after the last block");
+    CHECK_MSG (! somethingBetween, "the bars showed gains that were never played on their way to dark");
+    CHECK_MSG (darkAfter < 4000, "the bars were dark " << darkAfter << " ms after the last block");
+    CHECK (bars->getShownHeld() == Held {} && bars->getCapBounds (3).isEmpty());
+    std::printf ("    the host stops with the sides at %+.2f %+.2f %+.2f %+.2f dB: the bars are dark after %d ms\n",
+                 static_cast<double> (engine[0]), static_cast<double> (engine[1]), static_cast<double> (engine[2]), static_cast<double> (engine[3]),
+                 static_cast<int> (letGoAfter));
+
+    // It is the window that let go of them: the engine's last word is what it was.
+    CHECK (w.processor.getBands().getSideGainsDb() == engine);
+
+    // They stay dark for as long as nothing plays.
+    pump (300);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    // The host plays again: with its first block the bars and the cap are there.
+    w.playAndLook (part (m.mine, 1.0, 0.02));
+    CHECK (bars->getShownGains() == w.processor.getBands().getSideGainsDb() && largest (bars->getShownGains()) > 3.0f);
+    CHECK (bars->getShownHeld() == Held ({ false, false, false, true }));
+
+    // A window opened on a plug-in whose host is stopped shows no side gains either, whatever
+    // the engine last said; they are there with the first block.
+    w.close();
+    w.open();
+    bars = w.sideBars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    w.panel()->refreshNow();
+    CHECK (bars->isMatched());
+    CHECK (largest (w.processor.getBands().getSideGainsDb()) > 3.0f);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+
+    w.playAndLook (part (m.mine, 1.02, 0.02));
+    CHECK (bars->getShownGains() == w.processor.getBands().getSideGainsDb() && largest (bars->getShownGains()) > 3.0f);
+}
+
+PROREF_TEST (windowSaysWhyTheStereoWasHeld)
+{
+    Window w;
+    auto* bars = w.sideBars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    const auto minus = minusSign();
+    const auto view = [&w] { return w.processor.getDynamics().getView(); };
+
+    // A match as a customer makes one. The high band is asked for more width than is mono-safe:
+    // the read-out says so, the band's bar has a cap, and the tooltip tells what was asked and
+    // what was given.
+    matchStereo (w);
+    {
+        const auto high = view().stereo.bands[0][3];
+        CHECK (high.reason == Reason::ceiling && high.sideDb > 1.0f && high.sideDb < high.askedDb);
+        CHECK_MSG (w.panel()->getStereoLine() == "STEREO: HELD MONO-SAFE", "the line is '" << w.panel()->getStereoLine() << "'");
+        CHECK (bars->getTooltip().startsWith ("The full match, at 100 %. Low band: asked "));
+        CHECK_MSG (bars->getTooltip().endsWith ("High band: asked " + ui::formatSigned (high.askedDb) + " dB, given " + ui::formatSigned (high.sideDb) + " dB, held mono-safe."),
+                   "the tooltip is '" << bars->getTooltip() << "'");
+        CHECK (bars->getDescription() == bars->getTooltip());
+
+        w.playAndLook (part (stereoMaterial().mine, 0.0, 0.5));
+        CHECK (bars->getShownHeld() == Held ({ false, false, false, true }));
+        std::printf ("    %s\n    %s\n", w.panel()->getStereoLine().toRawUTF8(), bars->getTooltip().toRawUTF8());
+    }
+
+    // Every case there is, each on an answer made for it: the line word for word, which bars
+    // have a cap, and what the tooltip says of the band.
+    const auto narrowed = stereoBand (Reason::matched, -2.0f, -2.0f);
+    const auto widened = stereoBand (Reason::matched, 2.0f, 2.0f);
+    const auto atCeiling = stereoBand (Reason::ceiling, 2.9f, 5.8f, -6.0f);
+
+    struct Case
+    {
+        const char* what;
+        FourBands bands;
+        juce::String line;
+        Held caps;
+        juce::StringArray sentences;
+    };
+
+    const std::vector<Case> cases
+    {
+        { "a band held where it is mono-safe", { narrowed, widened, widened, atCeiling }, "STEREO: HELD MONO-SAFE", { false, false, false, true },
+          { "High band: asked +5.8 dB, given +2.9 dB, held mono-safe.", "Low band: asked " + minus + "2.0 dB, given " + minus + "2.0 dB.",
+            "Low-mid band: asked +2.0 dB, given +2.0 dB.", "High-mid band: asked +2.0 dB, given +2.0 dB." } },
+
+        { "a band widened as far as any is", { narrowed, widened, stereoBand (Reason::limit, 6.0f, 9.0f, -20.0f), widened }, "STEREO: AT ITS LIMIT", { false, false, true, false },
+          { "High-mid band: asked +9.0 dB, given +6.0 dB, at its limit." } },
+
+        { "a band narrowed as far as any is", { stereoBand (Reason::limit, -12.0f, -15.0f), widened, widened, widened }, "STEREO: AT ITS LIMIT", { true, false, false, false },
+          { "Low band: asked " + minus + "15.0 dB, given " + minus + "12.0 dB, at its limit." } },
+
+        { "one band at its limit and one mono-safe", { narrowed, stereoBand (Reason::limit, 6.0f, 9.0f, -20.0f), widened, atCeiling }, "STEREO: HELD MONO-SAFE",
+          { false, true, false, true }, { "Low-mid band: asked +9.0 dB, given +6.0 dB, at its limit.", "High band: asked +5.8 dB, given +2.9 dB, held mono-safe." } },
+
+        { "a band with one channel only", { narrowed, widened, atCeiling, stereoBand (Reason::oneChannel, 0.0f, 0.0f, 0.0f) }, "STEREO: ONE CHANNEL ONLY",
+          { false, false, true, true }, { "High band: one channel only, left alone." } },
+
+        { "a band of mine 3.5 dB side over mid", { narrowed, widened, stereoBand (Reason::sideOverMid, 0.0f, -8.0f, 3.5f), atCeiling }, "STEREO: MIX OUT OF PHASE",
+          { false, false, true, true }, { "High-mid band: side as loud as mid, not narrowed." } },
+
+        { "a band of mine 2.5 dB side over mid", { narrowed, widened, stereoBand (Reason::sideOverMid, 0.0f, -8.0f, 2.5f), widened }, "",
+          { false, false, true, false }, { "High-mid band: side as loud as mid, not narrowed." } },
+
+        { "a band of mine 3 dB side over mid, and no more", { narrowed, widened, stereoBand (Reason::sideOverMid, 0.0f, -8.0f, 3.0f), widened }, "",
+          { false, false, true, false }, { "High-mid band: side as loud as mid, not narrowed." } },
+
+        { "a band of mine 3.01 dB side over mid", { narrowed, widened, stereoBand (Reason::sideOverMid, 0.0f, -8.0f, 3.01f), widened }, "STEREO: MIX OUT OF PHASE",
+          { false, false, true, false }, { "High-mid band: side as loud as mid, not narrowed." } },
+
+        { "channels with nothing in common", { narrowed, stereoBand (Reason::sideOverMid, 0.0f, -6.0f, 0.0f), stereoBand (Reason::sideOverMid, 0.0f, -6.0f, 0.0f), widened }, "",
+          { false, true, true, false }, { "Low-mid band: side as loud as mid, not narrowed." } },
+
+        { "the guards that say nothing in the read-out",
+          { stereoBand (Reason::lowBand, 0.0f, 3.0f), stereoBand (Reason::nearMono, 1.0f, 4.0f, -22.0f), stereoBand (Reason::overlap, -5.0f, -2.0f), stereoBand (Reason::thin, 0.0f, 0.0f) },
+          "", { true, true, true, false },
+          { "Low band: never widened.", "Low-mid band: near mono, widened less.", "High-mid band: asked " + minus + "2.0 dB, given " + minus + "5.0 dB, held near what was asked.",
+            "High band: too little sound to match." } },
+
+        { "a band asked for nothing that its neighbours moved", { narrowed, widened, stereoBand (Reason::overlap, -0.4f, 0.0f), stereoBand (Reason::noSide, 0.0f, 0.0f, -90.0f) }, "",
+          { false, false, true, false }, { "High-mid band: asked 0.0 dB, given " + minus + "0.4 dB, held near what was asked.", "High band: no side to match." } }
+    };
+
+    for (const auto& c : cases)
+    {
+        giveStereo (w, stereoAnswer (c.bands));
+        CHECK_MSG (view().stereo.matched && bars->isMatched(), c.what << ": the answer is not shown as a match");
+        CHECK_MSG (w.panel()->getStereoLine() == c.line, c.what << ": the line is '" << w.panel()->getStereoLine() << "'");
+        CHECK_MSG (bars->getShownHeld() == c.caps, c.what << ": the caps are " << bars->getShownHeld()[0] << bars->getShownHeld()[1] << bars->getShownHeld()[2] << bars->getShownHeld()[3]);
+
+        for (const auto& sentence : c.sentences)
+            CHECK_MSG (bars->getTooltip().contains (sentence), c.what << ": the tooltip is '" << bars->getTooltip() << "'");
+    }
+
+    // The whole tooltip, once: what the numbers are of, and then a sentence a band, low band first.
+    giveStereo (w, stereoAnswer (cases.front().bands));
+    CHECK_MSG (bars->getTooltip() == "The full match, at 100 %. Low band: asked " + minus + "2.0 dB, given " + minus + "2.0 dB. Low-mid band: asked +2.0 dB, given +2.0 dB. "
+                                     "High-mid band: asked +2.0 dB, given +2.0 dB. High band: asked +5.8 dB, given +2.9 dB, held mono-safe.",
+               "the tooltip is '" << bars->getTooltip() << "'");
+
+    // The cap of a band that was given nothing lies on the middle line: 27 px down the glass,
+    // which is 6 px inside the view, on the third track (each 11 px on from the one before).
+    giveStereo (w, stereoAnswer (cases[6].bands));
+    CHECK_MSG (bars->getCapBounds (2) == juce::Rectangle<int> (6 + 6 + 2 * 11, 6 + 27 - 1, 7, 2), "the cap is at " << bars->getCapBounds (2).toString());
+
+    // No stereo match at all, and why: the line says it, the cell is dimmed, and the bars'
+    // tooltip says what the bars are.
+    struct NoMatch
+    {
+        dsp::StereoNote note;
+        const char* line;
+    };
+
+    for (const auto& none : { NoMatch { dsp::StereoNote::needsTheFile, "STEREO NEEDS THE FILE" }, NoMatch { dsp::StereoNote::referenceIsMono, "STEREO: REFERENCE IS MONO" },
+                              NoMatch { dsp::StereoNote::referenceOutOfPhase, "STEREO: REF OUT OF PHASE" }, NoMatch { dsp::StereoNote::mixIsMono, "STEREO: MIX IS NEAR MONO" } })
+    {
+        giveStereo (w, stereoAnswer (FourBands {}, none.note));
+        CHECK_MSG (w.panel()->getStereoLine() == none.line, "the line is '" << w.panel()->getStereoLine() << "', not '" << none.line << "'");
+        CHECK (view().matched && ! view().stereo.matched && ! bars->isMatched());
+        CHECK (bars->getTooltip() == ui::SideGainView::plainTooltip());
+        CHECK (bars->getShownHeld() == Held {});
+    }
+
+    // An answer that gives every band nothing because nothing was asked: no line, a dimmed
+    // cell, and the tooltip tells the four bands.
+    const auto asIs = stereoBand (Reason::matched, 0.0f, 0.0f);
+    giveStereo (w, stereoAnswer ({ asIs, asIs, asIs, asIs }));
+    CHECK (w.panel()->getStereoLine().isEmpty() && ! bars->isMatched());
+    CHECK (bars->getTooltip().contains ("High band: asked 0.0 dB, given 0.0 dB."));
+
+    // A note has the whole glass: while one shows, the line does not. When the note has had
+    // its time (the window's own clock, which this follows) the line is there again.
+    giveStereo (w, stereoAnswer (cases.front().bands));
+    CHECK (w.panel()->getStereoLine() == "STEREO: HELD MONO-SAFE");
+    const auto roomBesideTheLine = w.panel()->getMatchReadoutRoom();
+
+    const auto slot = w.processor.getReferences().getSlot (0);
+    w.processor.getDynamics().cannotMatch (Note::needsMyMix, slot.hash, slot.region);
+    w.panel()->refreshNow();
+    CHECK (w.panel()->isMatchReadoutANote() && w.panel()->getMatchReadout() == "DYNAMICS AND STEREO NEED 10 s OF MIX");
+    CHECK (view().stereo.matched);
+    CHECK (w.panel()->getStereoLine().isEmpty());
+    CHECK (w.panel()->getMatchReadoutRoom() > roomBesideTheLine + static_cast<float> (Panel::stereoLineRoom));
+
+    for (int tries = 0; tries < 500 && w.panel()->isMatchReadoutANote(); ++tries)
+        pump (20);
+
+    CHECK (! w.panel()->isMatchReadoutANote());
+    CHECK (w.panel()->getStereoLine() == "STEREO: HELD MONO-SAFE");
+
+    // CLEAR MATCH takes the line away with the match.
+    w.click (Panel::matchClearId);
+    w.panel()->refreshNow();
+    CHECK (w.panel()->getStereoLine().isEmpty());
+    CHECK (bars->getTooltip() == ui::SideGainView::plainTooltip());
+
+    // And a match as a customer makes one of a mix whose two channels have nothing in common
+    // (side as loud as mid in every band): that is wide, not out of phase, and nothing is said.
+    {
+        Window v;
+        const auto apart = noise (14.0, 31, 0.25);
+        v.load (0, "narrower.wav", width::withSideScaled (apart, -6.0));
+        v.set (params::id::stereoOn, 1.0f);
+        v.play (apart);
+        v.match();
+        const auto answer = v.processor.getDynamics().getView();
+        CHECK (answer.matched);
+
+        for (const auto& split : answer.stereo.bands)
+        {
+            for (const auto& band : split)
+            {
+                CHECK_MSG (! dsp::readsOutOfPhase (band), "a band reads " << band.mineDb << " dB side over mid");
+                CHECK_MSG (band.reason == Reason::thin || std::abs (band.mineDb) < 1.0f, "a band reads " << band.mineDb << " dB side over mid");
+            }
+        }
+
+        CHECK_MSG (v.panel()->getStereoLine().isEmpty(), "the line is '" << v.panel()->getStereoLine() << "'");
+        std::printf ("    channels with nothing in common: side over mid %+.2f %+.2f %+.2f %+.2f dB, given %+.2f %+.2f %+.2f %+.2f dB; the line: '%s'\n",
+                     static_cast<double> (answer.stereo.bands[0][0].mineDb), static_cast<double> (answer.stereo.bands[0][1].mineDb),
+                     static_cast<double> (answer.stereo.bands[0][2].mineDb), static_cast<double> (answer.stereo.bands[0][3].mineDb),
+                     static_cast<double> (answer.stereo.bands[0][0].sideDb), static_cast<double> (answer.stereo.bands[0][1].sideDb),
+                     static_cast<double> (answer.stereo.bands[0][2].sideDb), static_cast<double> (answer.stereo.bands[0][3].sideDb),
+                     v.panel()->getStereoLine().toRawUTF8());
+    }
+}
+
+PROREF_TEST (stereoViewFollowsTheLatencyMode)
+{
+    // MATCH solves the stereo match for both latency modes at once, and the mode is a switch
+    // that is moved with no new press: what the window says is of the answer that plays.
+    Window w;
+    auto* bars = w.sideBars();
+    CHECK (bars != nullptr);
+
+    if (bars == nullptr)
+        return;
+
+    matchStereo (w);
+    const auto minus = minusSign();
+
+    // An answer whose two halves differ. By the linear-phase split's bands the high band is
+    // held where it is mono-safe. By the tree's it is given what was asked, and the band under
+    // it is held near what was asked. (Made by hand: a real match's two answers are close, and
+    // which side of a ceiling each falls is not for a test of the window to rest on.)
+    const FourBands linearPhase { stereoBand (Reason::matched, -6.0f, -4.4f), stereoBand (Reason::matched, 3.0f, 2.4f),
+                                  stereoBand (Reason::matched, -3.9f, -1.9f), stereoBand (Reason::ceiling, 2.9f, 5.8f, -6.0f) };
+    const FourBands tree { stereoBand (Reason::matched, -6.3f, -4.4f), stereoBand (Reason::matched, 3.3f, 2.4f),
+                           stereoBand (Reason::overlap, -4.7f, -1.7f), stereoBand (Reason::matched, 5.6f, 5.8f, -6.0f) };
+    giveStereo (w, stereoAnswer (linearPhase, tree));
+    const auto revision = w.processor.getDynamics().getView().revision;
+
+    /** My mix plays on, the window looks: the bars are the engine's, and the engine's are this answer's. */
+    const auto plays = [&w, bars] (const FourBands& answer, const char* mode)
+    {
+        w.playAndLook (part (stereoMaterial().mine, 0.0, 0.25));
+        const auto engine = w.processor.getBands().getSideGainsDb();
+
+        for (size_t b = 0; b < engine.size(); ++b)
+            CHECK_MSG (std::abs (engine[b] - answer[b].sideDb) <= 0.011f, mode << ", band " << b + 1 << ": the engine gives " << engine[b] << " dB, the answer is " << answer[b].sideDb << " dB");
+
+        CHECK_MSG (bars->getShownGains() == engine, mode << ": the bars are not the engine's");
+    };
+
+    const auto saysTheLinearPhaseAnswer = [&w, bars]
+    {
+        CHECK_MSG (w.panel()->getStereoLine() == "STEREO: HELD MONO-SAFE", "the line is '" << w.panel()->getStereoLine() << "'");
+        CHECK (bars->getShownHeld() == Held ({ false, false, false, true }));
+        CHECK_MSG (bars->getTooltip().contains ("High band: asked +5.8 dB, given +2.9 dB, held mono-safe.") && ! bars->getTooltip().contains ("held near what was asked"),
+                   "the tooltip is '" << bars->getTooltip() << "'");
+    };
+
+    // Mastering: the linear-phase split's answer.
+    CHECK (w.value (params::id::latencyMode) < 0.5f);
+    plays (linearPhase, "Mastering");
+    saysTheLinearPhaseAnswer();
+
+    // Low latency, and no new press: the tree's.
+    w.set (params::id::latencyMode, 1.0f);
+    w.panel()->refreshNow();
+    CHECK_MSG (w.panel()->getStereoLine().isEmpty(), "in Low latency the line is '" << w.panel()->getStereoLine() << "'");
+    CHECK_MSG (bars->getTooltip().contains ("High band: asked +5.8 dB, given +5.6 dB.")
+                   && bars->getTooltip().contains ("High-mid band: asked " + minus + "1.7 dB, given " + minus + "4.7 dB, held near what was asked.")
+                   && ! bars->getTooltip().contains ("held mono-safe"),
+               "in Low latency the tooltip is '" << bars->getTooltip() << "'");
+    CHECK (bars->getDescription() == bars->getTooltip());
+    plays (tree, "Low latency");
+    CHECK (bars->getShownHeld() == Held ({ false, false, true, false }));
+
+    // And back: the linear-phase split's again.
+    w.set (params::id::latencyMode, 0.0f);
+    w.panel()->refreshNow();
+    plays (linearPhase, "Mastering again");
+    saysTheLinearPhaseAnswer();
+
+    // Nobody pressed MATCH, and nothing was solved again: it is the answer it was.
+    CHECK (w.processor.getDynamics().getView().revision == revision);
+
+    // An answer that gives the tree's bands nothing: in Low latency there is no stereo match to
+    // scale, and the cell is dimmed as it is before any match; in Mastering it is lit.
+    const auto asIs = stereoBand (Reason::matched, 0.0f, 0.0f);
+    giveStereo (w, stereoAnswer (linearPhase, FourBands { asIs, asIs, asIs, asIs }));
+    auto* knob = w.get (Panel::stereoId);
+    CHECK (knob != nullptr);
+
+    if (knob == nullptr)
+        return;
+
+    CHECK (bars->isMatched());
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    saysTheLinearPhaseAnswer();
+
+    w.set (params::id::latencyMode, 1.0f);
+    w.playAndLook (part (stereoMaterial().mine, 0.0, 0.25));
+    CHECK (! bars->isMatched());
+    CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (largest (w.processor.getBands().getSideGainsDb()), 0.0, 1.0e-6);
+    CHECK_NEAR (largest (bars->getShownGains()), 0.0, 1.0e-6);
+    CHECK (w.panel()->getStereoLine().isEmpty() && bars->getShownHeld() == Held {});
+    CHECK_MSG (bars->getTooltip().contains ("High band: asked 0.0 dB, given 0.0 dB."), "the tooltip is '" << bars->getTooltip() << "'");
+
+    w.set (params::id::latencyMode, 0.0f);
+    w.panel()->refreshNow();
+    CHECK (bars->isMatched());
+    CHECK_NEAR (knob->getAlpha(), 1.0, 0.001);
+    plays (linearPhase, "Mastering, a third time");
+    saysTheLinearPhaseAnswer();
+}
+
+PROREF_TEST (metersShowWidthAndCorrelation)
+{
+    using Meters = ui::MetersView;
+    const auto minus = minusSign();
+
+    // The view by itself, given readings whose places are known to the pixel.
+    {
+        ui::Skin skin;
+        Meters view (skin);
+        view.setBounds (0, 0, 256, 436);
+
+        const auto widthRow = view.getRowBounds (Meters::width);
+        const auto correlationRow = view.getRowBounds (Meters::correlation);
+
+        /** A band's track: four of 48 px, 8 px apart, from 16 px inside the glass; 6 px high, 30 px down the row. */
+        const auto track = [widthRow] (int band)
+        {
+            return juce::Rectangle<int> (widthRow.getX() + 16 + band * 56, widthRow.getY() + 30, 48, 6);
+        };
+
+        /** Mine, 3 px wide: from 4 px over the track to its middle. The reference's: from the middle to 4 px under it. */
+        const auto markerOn = [track] (int band, int offset, bool ofReference)
+        {
+            return juce::Rectangle<int> (track (band).getX() + offset, track (band).getY() + (ofReference ? 3 : -4), 3, 7);
+        };
+
+        /** A correlation bar, 164 px from 16 px inside the glass and 4 px high: mine 26 px down the row, the reference's 38. Its marker reaches 2 px over and under it. */
+        const auto correlationMarker = [correlationRow] (int offset, bool ofReference)
+        {
+            return juce::Rectangle<int> (correlationRow.getX() + 16 + offset, correlationRow.getY() + (ofReference ? 38 : 26) - 2, 3, 8);
+        };
+
+        // Nothing read: no marker anywhere, and no number.
+        for (int b = 0; b < Meters::numBands; ++b)
+        {
+            CHECK (view.getWidthPosition (b, false) < 0.0f && view.getWidthPosition (b, true) < 0.0f);
+            CHECK (view.getWidthMarker (b, false).isEmpty() && view.getWidthMarker (b, true).isEmpty());
+        }
+
+        CHECK (view.getReading (Meters::correlation, false) == "--" && view.getReading (Meters::correlation, true) == "--");
+        CHECK (view.getCorrelationMarker (false).isEmpty() && view.getCorrelationMarker (true).isEmpty());
+        CHECK (view.getReading (Meters::width, false).isEmpty() && view.getReading (Meters::width, true).isEmpty());
+        const auto nothingRead = picture (view);
+
+        // My mix: a side 24 dB under its mid, 12 dB under it, and as loud as it; the fourth
+        // band has nothing to read. The markers stand at the left end of their tracks, in the
+        // middle (45 px to move in: the half pixel goes to the right) and at the right end.
+        engine::MeterSnapshot snapshot;
+        snapshot.mineStereo.hasWidth = { true, true, true, false };
+        snapshot.mineStereo.widthDb = { -24.0f, -12.0f, 0.0f, -6.0f };
+        view.update (snapshot);
+
+        CHECK_NEAR (view.getWidthPosition (0, false), 0.0, 1.0e-6);
+        CHECK_NEAR (view.getWidthPosition (1, false), 0.5, 1.0e-6);
+        CHECK_NEAR (view.getWidthPosition (2, false), 1.0, 1.0e-6);
+        CHECK (view.getWidthPosition (3, false) < 0.0f && view.getWidthMarker (3, false).isEmpty());
+        CHECK_MSG (view.getWidthMarker (0, false) == markerOn (0, 0, false), view.getWidthMarker (0, false).toString());
+        CHECK_MSG (view.getWidthMarker (1, false) == markerOn (1, 23, false), view.getWidthMarker (1, false).toString());
+        CHECK_MSG (view.getWidthMarker (2, false) == markerOn (2, 45, false), view.getWidthMarker (2, false).toString());
+
+        // They are painted on those pixels, and nothing else in the row has changed.
+        const auto mineRead = picture (view);
+        CHECK (differExactlyIn (nothingRead, mineRead, widthRow, { markerOn (0, 0, false), markerOn (1, 23, false), markerOn (2, 45, false) }));
+
+        // Past either end of the scale, a marker stands at that end.
+        snapshot.mineStereo.hasWidth = { true, true, true, true };
+        snapshot.mineStereo.widthDb = { -90.0f, 6.0f, -24.1f, 0.1f };
+        view.update (snapshot);
+        CHECK (view.getWidthMarker (0, false) == markerOn (0, 0, false) && view.getWidthMarker (1, false) == markerOn (1, 45, false));
+        CHECK (view.getWidthMarker (2, false) == markerOn (2, 0, false) && view.getWidthMarker (3, false) == markerOn (3, 45, false));
+
+        snapshot.mineStereo.hasWidth = { true, true, true, false };
+        snapshot.mineStereo.widthDb = { -24.0f, -12.0f, 0.0f, -6.0f };
+        view.update (snapshot);
+
+        // The reference's, as a match measured its region by the linear-phase split's bands
+        // (the tree's are not what is shown); none for a band there was too little of. Before
+        // there is a reference, nothing of it is shown.
+        dsp::ReferenceStereo theirs;
+        theirs.valid = true;
+        theirs.hasCorrelation = true;
+        theirs.correlation = -1.0f;
+
+        for (size_t b = 0; b < theirs.bands[0].size(); ++b)
+        {
+            theirs.bands[0][b].widthDb = snapshot.mineStereo.widthDb[b];
+            theirs.bands[0][b].thin = b == 3;
+            theirs.bands[1][b].widthDb = -18.0f;
+            theirs.bands[1][b].thin = false;
+        }
+        view.setReferenceStereo (theirs);
+        CHECK (view.getWidthMarker (0, true).isEmpty() && view.getReading (Meters::correlation, true) == "--");
+        CHECK (differExactlyIn (mineRead, picture (view), view.getLocalBounds(), {}));
+
+        reference::Profile profile;
+        profile.valid = true;
+        view.setReference (profile);
+        view.setReferenceStereo (theirs);
+        CHECK_MSG (view.getWidthMarker (0, true) == markerOn (0, 0, true), view.getWidthMarker (0, true).toString());
+        CHECK_MSG (view.getWidthMarker (1, true) == markerOn (1, 23, true), view.getWidthMarker (1, true).toString());
+        CHECK_MSG (view.getWidthMarker (2, true) == markerOn (2, 45, true), view.getWidthMarker (2, true).toString());
+        CHECK (view.getWidthMarker (3, true).isEmpty() && view.getWidthPosition (3, true) < 0.0f);
+
+        const auto bothRead = picture (view);
+        CHECK (differExactlyIn (mineRead, bothRead, widthRow, { markerOn (0, 0, true), markerOn (1, 23, true), markerOn (2, 45, true) }));
+
+        // CORRELATION. Mine as it is read: +1 at the right end of its bar, printed with its
+        // sign and two decimals. The reference's while it does not play: its region's, here -1,
+        // at the left end.
+        snapshot.mineStereo.hasCorrelation = true;
+        snapshot.mineStereo.correlation = 1.0f;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, false) == "+1.00" && view.getReading (Meters::correlation, true) == minus + "1.00");
+        CHECK_MSG (view.getCorrelationMarker (false) == correlationMarker (161, false), view.getCorrelationMarker (false).toString());
+        CHECK_MSG (view.getCorrelationMarker (true) == correlationMarker (0, true), view.getCorrelationMarker (true).toString());
+
+        // Nought: the middle of the bar. And a reading in between.
+        snapshot.mineStereo.correlation = 0.0f;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, false) == "0.00");
+        CHECK_MSG (view.getCorrelationMarker (false) == correlationMarker (81, false), view.getCorrelationMarker (false).toString());
+        CHECK_NEAR (view.getCorrelationPosition (false), 0.5, 1.0e-6);
+
+        snapshot.mineStereo.correlation = -0.5f;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, false) == minus + "0.50");
+        CHECK_MSG (view.getCorrelationMarker (false) == correlationMarker (40, false), view.getCorrelationMarker (false).toString());
+
+        snapshot.mineStereo.correlation = 0.62f;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, false) == "+0.62");
+
+        // Painted: both markers and both numbers, in the row and nowhere else.
+        const auto correlationsRead = picture (view);
+        CHECK (pixelsThatDiffer (bothRead, correlationsRead) > 0);
+        CHECK (differExactlyIn (bothRead, correlationsRead, view.getLocalBounds().withBottom (correlationRow.getY()), {}));
+        CHECK (differExactlyIn (bothRead, correlationsRead, view.getLocalBounds().withTop (correlationRow.getBottom()), {}));
+
+        // The reference as it plays: its own reading, at +0.5 three quarters of the way along.
+        // With nothing to read while it plays (a silent stretch), no number: not its region's.
+        snapshot.referencePlaying = true;
+        snapshot.referenceStereo.hasCorrelation = true;
+        snapshot.referenceStereo.correlation = 0.5f;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, true) == "+0.50");
+        CHECK_MSG (view.getCorrelationMarker (true) == correlationMarker (121, true), view.getCorrelationMarker (true).toString());
+
+        snapshot.referenceStereo.hasCorrelation = false;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, true) == "--" && view.getCorrelationMarker (true).isEmpty());
+
+        // Stopped again: its region's again. And with the reference gone, nothing of it.
+        snapshot.referencePlaying = false;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, true) == minus + "1.00");
+
+        view.clearReference();
+        CHECK (view.getReading (Meters::correlation, true) == "--" && view.getCorrelationMarker (true).isEmpty());
+
+        for (int b = 0; b < Meters::numBands; ++b)
+            CHECK (view.getWidthMarker (b, true).isEmpty());
+
+        // My mix with no correlation to read (silence, or one channel only).
+        snapshot.mineStereo.hasCorrelation = false;
+        view.update (snapshot);
+        CHECK (view.getReading (Meters::correlation, false) == "--" && view.getCorrelationMarker (false).isEmpty());
+    }
+
+    // Through the plug-in: what plays is what is read.
+    Window w;
+    auto* meters = w.meters();
+    CHECK (meters != nullptr);
+
+    if (meters == nullptr)
+        return;
+
+    const auto correlation = [meters] (bool ofReference) { return meters->getReading (Meters::correlation, ofReference); };
+    CHECK (correlation (false) == "--" && correlation (true) == "--");
+
+    // Both channels the same.
+    auto same = noise (2.0, 5, 0.25);
+    same.right = same.left;
+    w.play (same);
+    CHECK_MSG (correlation (false) == "+1.00", "equal channels read " << correlation (false));
+    CHECK_NEAR (meters->getCorrelationPosition (false), 1.0, 1.0e-4);
+
+    // One the other upside down.
+    auto inverted = same;
+
+    for (auto& sample : inverted.right)
+        sample = -sample;
+
+    w.play (inverted);
+    CHECK_MSG (correlation (false) == minus + "1.00", "inverted channels read " << correlation (false));
+    CHECK_NEAR (meters->getCorrelationPosition (false), 0.0, 1.0e-4);
+
+    // Two sines of different pitch: nought, within 0.02.
+    auto sines = signals::sine (rate, 440.0, -12.0, 2.0);
+    sines.right = signals::sine (rate, 587.33, -12.0, 2.0).left;
+    w.play (sines);
+    {
+        const auto read = w.processor.getAnalysis().getMeters().mineStereo;
+        CHECK (read.hasCorrelation);
+        CHECK_MSG (std::abs (read.correlation) < 0.02f, "two sines of different pitch read " << read.correlation);
+        CHECK (correlation (false) == ui::formatSigned (read.correlation, 2));
+        std::printf ("    two sines of different pitch: %+.4f, printed %s\n", static_cast<double> (read.correlation), correlation (false).toRawUTF8());
+    }
+
+    // One channel only, and silence: nothing to read.
+    auto oneSided = same;
+    std::fill (oneSided.right.begin(), oneSided.right.end(), 0.0f);
+    w.play (oneSided);
+    CHECK_MSG (correlation (false) == "--", "one channel only reads " << correlation (false));
+    CHECK (meters->getCorrelationMarker (false).isEmpty());
+
+    w.play (same);
+    CHECK (correlation (false) == "+1.00");
+    auto silent = same;
+    std::fill (silent.left.begin(), silent.left.end(), 0.0f);
+    std::fill (silent.right.begin(), silent.right.end(), 0.0f);
+    w.play (silent);
+    CHECK_MSG (correlation (false) == "--", "silence reads " << correlation (false));
+
+    // The widths are of the last three seconds: there are some until the silence is that long.
+    CHECK (! meters->getWidthMarker (1, false).isEmpty());
+    w.play (silent);
+
+    for (int b = 0; b < Meters::numBands; ++b)
+        CHECK (meters->getWidthMarker (b, false).isEmpty());
+}
+
+PROREF_TEST (metersShowAMatchedMixStandingOnItsReference)
+{
+    // The widths through the plug-in: mine as it leaves, and the reference's as the match
+    // measured its region. (The slot's news comes to the window through the message loop.)
+    using Meters = ui::MetersView;
+    Window w;
+    auto* meters = w.meters();
+    CHECK (meters != nullptr);
+
+    if (meters == nullptr)
+        return;
+
+    const auto correlation = [meters] (bool ofReference) { return meters->getReading (Meters::correlation, ofReference); };
+    matchStereo (w);
+
+    for (int tries = 0; tries < 200 && meters->getWidthPosition (0, true) < 0.0f; ++tries)
+        pump (10);
+
+    const auto& m = stereoMaterial();
+    w.play (part (m.mine, 0.0, 4.0));
+    const auto mine = w.processor.getAnalysis().getMeters().mineStereo;
+    const auto theirs = w.processor.getReferences().getSlot (0).stereo;
+    CHECK (theirs.valid && theirs.hasCorrelation && mine.hasCorrelation);
+
+    const auto along = [] (float widthDb) { return juce::jlimit (0.0f, 1.0f, (widthDb + 24.0f) / 24.0f); };
+
+    for (int b = 0; b < Meters::numBands; ++b)
+    {
+        const auto index = static_cast<size_t> (b);
+        CHECK (mine.hasWidth[index] && ! theirs.bands[0][index].thin);
+        CHECK_NEAR (meters->getWidthPosition (b, false), along (mine.widthDb[index]), 1.0e-6);
+        CHECK_NEAR (meters->getWidthPosition (b, true), along (theirs.bands[0][index].widthDb), 1.0e-6);
+        std::printf ("    band %d: my mix leaves at %+.2f dB side over mid, the reference is at %+.2f dB; the markers at %d and %d px\n", b + 1,
+                     static_cast<double> (mine.widthDb[index]), static_cast<double> (theirs.bands[0][index].widthDb),
+                     meters->getWidthMarker (b, false).getX(), meters->getWidthMarker (b, true).getX());
+    }
+
+    // Mastering, the knob at 100 %: in the bands no guard held, my mix leaves as wide as the
+    // reference is, and my marker stands over the reference's, within a pixel. The high band
+    // was held where it is mono-safe: my marker stands left of the reference's.
+    for (int b = 0; b < 3; ++b)
+        CHECK_MSG (std::abs (meters->getWidthMarker (b, false).getX() - meters->getWidthMarker (b, true).getX()) <= 1,
+                   "band " << b + 1 << ": my marker at " << meters->getWidthMarker (b, false).getX() << " px, the reference's at " << meters->getWidthMarker (b, true).getX() << " px");
+
+    CHECK (w.processor.getDynamics().getView().stereo.bands[0][3].reason == Reason::ceiling);
+    CHECK_MSG (meters->getWidthMarker (3, false).getX() < meters->getWidthMarker (3, true).getX(),
+               "the high band: my marker at " << meters->getWidthMarker (3, false).getX() << " px, the reference's at " << meters->getWidthMarker (3, true).getX() << " px");
+
+    // The correlations: mine as it plays; the reference's, while it is not heard, its region's.
+    CHECK (correlation (false) == ui::formatSigned (mine.correlation, 2));
+    CHECK_MSG (correlation (true) == ui::formatSigned (theirs.correlation, 2), "the reference's correlation is printed " << correlation (true));
+
+    // Heard, the reference's is read as it plays.
+    w.set (params::id::listenB, 1.0f);
+    w.play (part (m.mine, 4.0, 2.0));
+    {
+        const auto live = w.processor.getAnalysis().getMeters();
+        CHECK (live.referencePlaying && live.referenceStereo.hasCorrelation);
+        CHECK_MSG (correlation (true) == ui::formatSigned (live.referenceStereo.correlation, 2), "heard, the reference's correlation is printed " << correlation (true));
+        std::printf ("    the reference's correlation: %+.3f over its region, %+.3f as it plays\n", static_cast<double> (theirs.correlation),
+                     static_cast<double> (live.referenceStereo.correlation));
+    }
+
+    w.set (params::id::listenB, 0.0f);
+
+    // Another region of the reference: what was measured was of the region before, and is not
+    // shown for this one. (The module that would measure it by itself in a moment is stopped.)
+    w.processor.getDynamics().shutdown();
+    w.processor.getReferences().setRegion (0, { 2.0, 14.0 });
+    pump (30);
+
+    for (int b = 0; b < Meters::numBands; ++b)
+        CHECK_MSG (meters->getWidthMarker (b, true).isEmpty(), "band " << b + 1 << " still has the reference's marker");
+
+    // A clear takes everything of the reference's away.
+    w.click (Panel::clearId);
+    CHECK (correlation (true) == "--" && meters->getCorrelationMarker (true).isEmpty());
+}
+
+PROREF_TEST (metersRowsKeepToTheirOwnHeight)
+{
+    using Meters = ui::MetersView;
+    ui::Skin skin;
+    Meters view (skin);
+    view.setBounds (0, 0, 256, 436);
+    const auto glass = ui::ScreenFrame::glassOf (view.getLocalBounds());
+
+    // Seven rows of 50 px, the first 40 px under the glass's top, each right under the one
+    // before, and the foot with its key under the last.
+    CHECK (Meters::numRows == 7 && Meters::rowHeight == 50 && Meters::rowsTop == 40);
+
+    for (int r = 0; r < Meters::numRows; ++r)
+        CHECK_MSG (view.getRowBounds (static_cast<Meters::Row> (r)) == juce::Rectangle<int> (glass.getX(), glass.getY() + 40 + 50 * r, glass.getWidth(), 50),
+                   "row " << r + 1 << " is at " << view.getRowBounds (static_cast<Meters::Row> (r)).toString());
+
+    CHECK (view.getRowBounds (Meters::correlation).getBottom() <= view.getResetKey().getY());
+    CHECK (view.getResetKey().getBottom() <= glass.getBottom());
+
+    /** Everything the view is given. */
+    struct Shown
+    {
+        engine::MeterSnapshot meters;
+        reference::Profile profile;
+        dsp::ReferenceStereo stereo;
+    };
+
+    /** Every reading there is, each number made of `level` and each marker and bar `along` its way. */
+    const auto shown = [] (double level, float along)
+    {
+        Shown s;
+        s.meters.referencePlaying = true;
+
+        for (auto* side : { &s.meters.mine, &s.meters.reference })
+        {
+            side->momentary = -48.0 + 48.0 * static_cast<double> (along);
+            side->shortTerm = level;
+            side->integrated = level;
+            side->range = -level;
+            side->truePeak = level;
+            side->peakToShortTerm = -level;
+        }
+
+        for (auto* side : { &s.meters.mineStereo, &s.meters.referenceStereo })
+        {
+            side->hasCorrelation = true;
+            side->correlation = 2.0f * along - 1.0f;
+            side->hasWidth.fill (true);
+            side->widthDb.fill (-24.0f + 24.0f * along);
+        }
+
+        s.profile.valid = true;
+        s.profile.integrated = level;
+        s.profile.range = -level;
+        s.profile.truePeak = level;
+
+        s.stereo.valid = true;
+        s.stereo.hasCorrelation = true;
+        s.stereo.correlation = 2.0f * along - 1.0f;
+
+        for (auto& band : s.stereo.bands[0])
+            band.widthDb = -24.0f + 24.0f * along;
+
+        return s;
+    };
+
+    /** The same with one row's readings taken from another. */
+    const auto withRowOf = [] (Shown s, const Shown& other, Meters::Row row)
+    {
+        switch (row)
+        {
+            case Meters::shortTerm:
+                s.meters.mine.shortTerm = other.meters.mine.shortTerm;
+                s.meters.mine.momentary = other.meters.mine.momentary;
+                s.meters.reference.shortTerm = other.meters.reference.shortTerm;
+                s.meters.reference.momentary = other.meters.reference.momentary;
+                break;
+
+            case Meters::integrated:
+                s.meters.mine.integrated = other.meters.mine.integrated;
+                s.profile.integrated = other.profile.integrated;
+                break;
+
+            case Meters::range:
+                s.meters.mine.range = other.meters.mine.range;
+                s.profile.range = other.profile.range;
+                break;
+
+            case Meters::truePeak:
+                s.meters.mine.truePeak = other.meters.mine.truePeak;
+                s.profile.truePeak = other.profile.truePeak;
+                break;
+
+            case Meters::peakToLoudness:
+                s.meters.mine.peakToShortTerm = other.meters.mine.peakToShortTerm;
+                s.meters.reference.peakToShortTerm = other.meters.reference.peakToShortTerm;
+                break;
+
+            case Meters::width:
+                s.meters.mineStereo.widthDb = other.meters.mineStereo.widthDb;
+                s.stereo.bands = other.stereo.bands;
+                break;
+
+            case Meters::correlation:
+                s.meters.mineStereo.correlation = other.meters.mineStereo.correlation;
+                s.meters.referenceStereo.correlation = other.meters.referenceStereo.correlation;
+                break;
+
+            case Meters::numRows:
+                break;
+        }
+
+        return s;
+    };
+
+    const auto pictureOf = [&view] (const Shown& s)
+    {
+        view.setReference (s.profile);
+        view.setReferenceStereo (s.stereo);
+        view.update (s.meters);
+        return picture (view);
+    };
+
+    // Every reading at its fullest (the widest numbers, the momentary bars full, every marker
+    // at the right end), and the same with one row's readings changed, row by row: what is
+    // painted differently is inside that row's 50 px, every pixel of it.
+    const auto full = shown (-88.8, 1.0f);
+    const auto other = shown (-11.1, 0.25f);
+    const auto fullPicture = pictureOf (full);
+
+    for (int r = 0; r < Meters::numRows; ++r)
+    {
+        const auto row = static_cast<Meters::Row> (r);
+        const auto bounds = view.getRowBounds (row);
+        const auto changed = pictureOf (withRowOf (full, other, row));
+        auto inside = 0, outside = 0, top = view.getHeight(), bottom = -1;
+
+        for (int y = 0; y < view.getHeight(); ++y)
+        {
+            for (int x = 0; x < view.getWidth(); ++x)
+            {
+                if (fullPicture.getPixelAt (x, y) != changed.getPixelAt (x, y))
+                {
+                    ++(bounds.contains (x, y) ? inside : outside);
+                    top = std::min (top, y);
+                    bottom = std::max (bottom, y);
+                }
+            }
+        }
+
+        CHECK_MSG (inside > 20 && outside == 0, "row " << r + 1 << ": " << inside << " pixels changed inside its 50 px and " << outside << " outside them (rows "
+                                                       << top - bounds.getY() << " to " << bottom - bounds.getY() << " of it)");
+        std::printf ("    row %d: its readings are painted in rows %d to %d of its 50\n", r + 1, top - bounds.getY(), bottom - bounds.getY());
+    }
+
+    // And what is there whatever is read (the captions, the tracks) keeps clear of the lines
+    // between the rows: along each line no pixel is brighter than 0.26 (measured: 0.20, on the
+    // line under the header), while each row has a pixel brighter than 0.4 in it.
+    auto brightestLine = 0.0f;
+
+    for (int r = 0; r <= Meters::numRows; ++r)
+    {
+        const auto y = glass.getY() + Meters::rowsTop + Meters::rowHeight * r;
+
+        for (int x = glass.getX() + 4; x < glass.getRight() - 4; ++x)
+            brightestLine = std::max (brightestLine, brightnessOf (fullPicture.getPixelAt (x, y)));
+    }
+
+    CHECK_MSG (brightestLine < 0.26f, "along a line between two rows a pixel is " << brightestLine << " bright");
+
+    for (int r = 0; r < Meters::numRows; ++r)
+    {
+        const auto bounds = view.getRowBounds (static_cast<Meters::Row> (r));
+        auto brightest = 0.0f;
+
+        for (int y = bounds.getY() + 1; y < bounds.getBottom(); ++y)
+            for (int x = bounds.getX() + 4; x < bounds.getRight() - 4; ++x)
+                brightest = std::max (brightest, brightnessOf (fullPicture.getPixelAt (x, y)));
+
+        CHECK_MSG (brightest > 0.4f, "row " << r + 1 << ": its brightest pixel is " << brightest);
+    }
+
+    std::printf ("    along the lines between the rows the brightest pixel is %.2f (limit 0.26); text is 0.4 and over\n", static_cast<double> (brightestLine));
+}
+
+//==============================================================================
+// What is drawn, and when it is asked to be drawn again: the side bars and the two new rows of
+// the meters, each by itself.
+
+namespace
+{
+    /** What a view asks to have drawn again. A component's repaint() goes to its cached image
+        first, so this needs no window.
+    */
+    struct AskedToDraw final : public juce::CachedComponentImage
+    {
+        void paint (juce::Graphics&) override {}
+        bool invalidateAll() override                                 { ++times; whole = true; return false; }
+        bool invalidate (const juce::Rectangle<int>& area) override   { ++times; whole = false; last = area; return false; }
+        void releaseResources() override {}
+
+        /** How often since this was last asked. */
+        int since() noexcept
+        {
+            const auto count = times;
+            times = 0;
+            return count;
+        }
+
+        int times = 0;
+        bool whole = false;
+        juce::Rectangle<int> last;
+    };
+}
+
+PROREF_TEST (sideGainBarsAreDrawnUpForWiderAndDownForNarrower)
+{
+    using Gains = std::array<float, ui::SideGainView::numBands>;
+    ui::SideGainView bars;
+    bars.setGlassBounds ({ 10, 10, 52, 54 });
+    CHECK (bars.getGlassBounds() == juce::Rectangle<int> (10, 10, 52, 54));
+    CHECK (bars.getBounds() == juce::Rectangle<int> (10, 10, 52, 54).expanded (ember::keyMargin));
+
+    // Without a match nothing is lit, whatever it is given.
+    bars.setGains (Gains { 3.0f, -4.0f, 1.0f, 2.0f });
+    CHECK (bars.getShownGains() == Gains {});
+    CHECK_NEAR (bars.getAlpha(), 0.45, 0.001);
+    const auto unmatched = picture (bars);
+
+    // With one: a gain is shown as it is given, at once (a side gain stands still while the
+    // music plays, so a bar has nothing to fall from), and one under a tenth of a dB not at all.
+    bars.setMatched (true);
+    CHECK_NEAR (bars.getAlpha(), 1.0, 0.001);
+    CHECK (bars.getShownGains() == Gains {});
+    const auto resting = picture (bars);
+
+    bars.setGains (Gains { 12.0f, -12.0f, 0.05f, 6.0f });
+    CHECK (bars.getShownGains() == Gains ({ 12.0f, -12.0f, 0.0f, 6.0f }));
+    const auto lit = picture (bars);
+
+    // As it is drawn. The glass lies inside the view's margin and the tracks 6 px inside the
+    // glass, 7 px wide and 11 px from one to the next; the middle line is 27 px down the glass
+    // and 12 dB are the 21 px from it to a track's end. The low band on the left; up is wider,
+    // down is narrower; nothing lit where there is no gain. (Measured: a lit bar is 0.75 and
+    // more brighter than its track, and the places looked at beside it not brighter at all.)
+    const auto glass = bars.getLocalBounds().reduced (ember::keyMargin);
+    const auto top = glass.getY() + 6, bottom = glass.getBottom() - 6, middle = glass.getY() + 27;
+    CHECK (middle - top == 21 && bottom - middle == 21);
+
+    const auto brighter = [&resting, &glass] (const juce::Image& image, int band, int y)
+    {
+        const auto x = glass.getX() + 6 + band * 11 + 3;
+        return image.getPixelAt (x, y).getBrightness() - resting.getPixelAt (x, y).getBrightness();
+    };
+
+    CHECK_MSG (brighter (lit, 0, top + 1) > 0.5f, "band 1, +12 dB, at the top of its track: " << brighter (lit, 0, top + 1));
+    CHECK_MSG (brighter (lit, 0, middle - 4) > 0.5f, "band 1 over the middle: " << brighter (lit, 0, middle - 4));
+    CHECK_MSG (std::abs (brighter (lit, 0, bottom - 3)) < 0.05f, "band 1 under the middle: " << brighter (lit, 0, bottom - 3));
+    CHECK_MSG (brighter (lit, 1, bottom - 2) > 0.5f, "band 2, -12 dB, at the foot of its track: " << brighter (lit, 1, bottom - 2));
+    CHECK_MSG (brighter (lit, 1, middle + 4) > 0.5f, "band 2 under the middle: " << brighter (lit, 1, middle + 4));
+    CHECK_MSG (std::abs (brighter (lit, 1, top + 3)) < 0.05f, "band 2 over the middle: " << brighter (lit, 1, top + 3));
+
+    for (const auto y : { top + 3, middle - 4, middle + 4, bottom - 3 })
+        CHECK_MSG (std::abs (brighter (lit, 2, y)) < 0.05f, "band 3, no gain, row " << y << ": " << brighter (lit, 2, y));
+
+    // +6 dB is half the way up: 10.5 px.
+    CHECK_MSG (brighter (lit, 3, middle - 4) > 0.5f, "band 4, +6 dB, over the middle: " << brighter (lit, 3, middle - 4));
+    CHECK_MSG (brighter (lit, 3, middle - 9) > 0.5f, "band 4, +6 dB, 9 px up: " << brighter (lit, 3, middle - 9));
+    CHECK_MSG (std::abs (brighter (lit, 3, middle - 17)) < 0.05f, "band 4, +6 dB, 17 px up: " << brighter (lit, 3, middle - 17));
+    CHECK_MSG (std::abs (brighter (lit, 3, bottom - 3)) < 0.05f, "band 4 under the middle: " << brighter (lit, 3, bottom - 3));
+    std::printf ("    +12, -12, 0.05 and +6 dB: lit by %.2f at the top of band 1, %.2f at the foot of band 2, %.2f 9 px up band 4; band 3 by %.3f; band 4 17 px up by %.3f\n",
+                 static_cast<double> (brighter (lit, 0, top + 1)), static_cast<double> (brighter (lit, 1, bottom - 2)), static_cast<double> (brighter (lit, 3, middle - 9)),
+                 static_cast<double> (brighter (lit, 2, middle - 4)), static_cast<double> (brighter (lit, 3, middle - 17)));
+
+    // Full at 12 dB and not before: at +9 dB a bar is 15.75 of the 21 px it can be, and
+    // nothing of it reaches the top of its track.
+    bars.setGains (Gains { 9.0f, 0.0f, 0.0f, 0.0f });
+    {
+        const auto nine = picture (bars);
+        CHECK_MSG (brighter (nine, 0, middle - 14) > 0.5f, "band 1, +9 dB, 14 px up: " << brighter (nine, 0, middle - 14));
+        CHECK_MSG (std::abs (brighter (nine, 0, top + 1)) < 0.05f, "band 1, +9 dB, at the top of its track: " << brighter (nine, 0, top + 1));
+        std::printf ("    +9 dB: lit by %.2f 14 px up and by %.3f at the top of its track\n",
+                     static_cast<double> (brighter (nine, 0, middle - 14)), static_cast<double> (brighter (nine, 0, top + 1)));
+    }
+
+    bars.setGains (Gains {});
+
+    // The faint line at +6 dB, the most a band is widened by: one whole row of pixels, 11 px
+    // over the middle line (the row 10.5 px up falls in), half as strong as the middle line.
+    // Looked at between two tracks, with nothing lit. Measured: 0.15 and 0.30 brighter than
+    // the glass.
+    {
+        const auto x = glass.getX() + 6 + 7 + 2;
+        const auto over = [&resting, x, middle] (int y)
+        {
+            return resting.getPixelAt (x, y).getBrightness() - resting.getPixelAt (x, middle - 5).getBrightness();
+        };
+
+        CHECK_MSG (over (middle - 11) > 0.1f, "the +6 dB line's own row is " << over (middle - 11) << " brighter than the glass");
+        CHECK_MSG (std::abs (over (middle - 12)) < 0.02f, "the row over the +6 dB line is " << over (middle - 12) << " brighter than the glass");
+        CHECK_MSG (std::abs (over (middle - 10)) < 0.02f, "the row under the +6 dB line is " << over (middle - 10) << " brighter than the glass");
+        CHECK_MSG (over (middle) > over (middle - 11) + 0.1f, "the middle line is " << over (middle) << " brighter than the glass, the +6 dB line " << over (middle - 11));
+        std::printf ("    between two tracks the +6 dB line is %.2f brighter than the glass and the middle line %.2f\n",
+                     static_cast<double> (over (middle - 11)), static_cast<double> (over (middle)));
+    }
+
+    // What is not a number is no gain.
+    bars.setGains (Gains { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 0.0f, 0.0f });
+    CHECK (bars.getShownGains() == Gains {});
+    CHECK (pixelsThatDiffer (picture (bars), resting) == 0);
+
+    // Nothing is drawn outside the glass and its rim.
+    auto outside = 0;
+
+    for (int y = 0; y < lit.getHeight(); ++y)
+        for (int x = 0; x < lit.getWidth(); ++x)
+            if (! glass.expanded (2).contains (x, y) && lit.getPixelAt (x, y).getAlpha() > 0)
+                ++outside;
+
+    CHECK_MSG (outside == 0, outside << " pixels are drawn outside the glass");
+
+    // The match gone: dark at once, and dimmed.
+    bars.setGains (Gains { 12.0f, -12.0f, 0.05f, 6.0f });
+    bars.setMatched (false);
+    CHECK (bars.getShownGains() == Gains {});
+    CHECK_NEAR (bars.getAlpha(), 0.45, 0.001);
+    CHECK (pixelsThatDiffer (picture (bars), unmatched) == 0);
+}
+
+PROREF_TEST (sideGainBarsAskToBeDrawnWhenWhatIsSeenChanges)
+{
+    using Gains = std::array<float, ui::SideGainView::numBands>;
+    using Caps = std::array<bool, ui::SideGainView::numBands>;
+
+    ui::SideGainView bars;
+    bars.setGlassBounds ({ 10, 10, 52, 54 });
+    bars.setVisible (true);
+    auto* asked = new AskedToDraw();
+    bars.setCachedComponentImage (asked);       // the view owns it
+    const auto glass = bars.getLocalBounds().reduced (ember::keyMargin);
+
+    /** The screen draws the view, all of it. */
+    const auto draw = [&bars]
+    {
+        juce::Image image (juce::Image::ARGB, bars.getWidth(), bars.getHeight(), true);
+        juce::Graphics g (image);
+        static_cast<juce::Component&> (bars).paint (g);
+    };
+
+    bars.setMatched (true);
+    CHECK (asked->since() >= 1);
+    draw();
+
+    // A gain that can be seen: the glass is asked for, once, and no more than the glass. (The
+    // margin round it lies over the knob and the key beside it, which would be drawn again
+    // with it.)
+    bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f });
+    CHECK (asked->since() == 1);
+    CHECK_MSG (! asked->whole && asked->last == glass, "asked for " << asked->last.toString() << ", the glass is " << glass.toString());
+
+    // Until it has been drawn it is still owed; once drawn, nothing is asked for while nothing moves.
+    bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f });
+    CHECK (asked->since() == 1);
+    draw();
+    bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f });
+    CHECK (asked->since() == 0);
+
+    // Steps too small to see are not asked for one by one, but they add up to one that is.
+    bars.setGains (Gains { 3.04f, 0.0f, 0.0f, 0.0f });
+    CHECK (asked->since() == 0);
+    bars.setGains (Gains { 3.08f, 0.0f, 0.0f, 0.0f });
+    CHECK (asked->since() == 0);
+    bars.setGains (Gains { 3.12f, 0.0f, 0.0f, 0.0f });
+    CHECK (asked->since() == 1);
+    draw();
+
+    // A bar that goes dark is a change, however small the step that takes it there.
+    bars.setGains (Gains { 3.12f, -0.12f, 0.0f, 0.0f });
+    CHECK (asked->since() == 1);
+    draw();
+    bars.setGains (Gains { 3.12f, -0.06f, 0.0f, 0.0f });
+    CHECK (asked->since() == 1);
+    draw();
+
+    // A cap that comes or goes: the glass, once.
+    bars.setHeld (Caps { true, false, false, false });
+    CHECK (asked->since() == 1);
+    CHECK (! asked->whole && asked->last == glass);
+    bars.setHeld (Caps { true, false, false, false });
+    CHECK (asked->since() == 0);
+    bars.setHeld (Caps {});
+    CHECK (asked->since() == 1);
+
+    // The match gone: all of the view, dimmed.
+    bars.setMatched (false);
+    CHECK (asked->since() >= 1);
+}
+
+PROREF_TEST (metersMarkWhereEachBandStopsBeingMonoSafe)
+{
+    // WIDTH's faint line on each track: where the band's side is as far over its mid as is
+    // mono-safe there. A band that a match holds at its ceiling stands on its line.
+    using Meters = ui::MetersView;
+    ui::Skin skin;
+    Meters view (skin);
+    view.setBounds (0, 0, 256, 436);
+    const auto row = view.getRowBounds (Meters::width);
+
+    // The ceilings are -9.54, -6.02, -3.68 and -1.76 dB, low band first, on tracks that show
+    // -24 to 0 dB: the middle pixel of a marker that reads them is 28, 35, 39 and 43 px along
+    // its track. (None is within 0.19 px, which is 0.1 dB, of rounding to another pixel.)
+    static constexpr std::array<int, Meters::numBands> along { 28, 35, 39, 43 };
+    engine::MeterSnapshot atTheCeiling;
+
+    for (int b = 0; b < Meters::numBands; ++b)
+    {
+        const auto index = static_cast<size_t> (b);
+        const juce::Rectangle<int> track (row.getX() + 16 + b * 56, row.getY() + 30, 48, 6);
+
+        // One pixel wide, through the track and 2 px past it either way.
+        CHECK_MSG (view.getCeilingLine (b) == juce::Rectangle<int> (track.getX() + along[index], track.getY() - 2, 1, 10),
+                   "band " << b + 1 << ": the line is at " << view.getCeilingLine (b).toString() << ", its track at " << track.toString());
+
+        atTheCeiling.mineStereo.hasWidth[index] = true;
+        atTheCeiling.mineStereo.widthDb[index] = dsp::StereoLayout::ceilingDb (b);
+    }
+
+    CHECK (view.getCeilingLine (-1).isEmpty() && view.getCeilingLine (Meters::numBands).isEmpty());
+
+    // Painted, with nothing read: over its track and under it the line's pixel is lighter than
+    // the glass 3 px to its left (measured: by 0.15 at the least), and the pixels next to it
+    // are not.
+    const auto resting = picture (view);
+    auto faintest = 1.0f;
+
+    for (int b = 0; b < Meters::numBands; ++b)
+    {
+        const auto line = view.getCeilingLine (b);
+
+        for (const auto y : { line.getY(), line.getBottom() - 1 })
+        {
+            const auto over = [&resting, &line, y] (int dx)
+            {
+                return brightnessOf (resting.getPixelAt (line.getX() + dx, y)) - brightnessOf (resting.getPixelAt (line.getX() - 3, y));
+            };
+
+            CHECK_MSG (over (0) > 0.1f, "band " << b + 1 << ", row " << y << ": the line is " << over (0) << " brighter than the glass");
+            CHECK_MSG (std::abs (over (-1)) < 0.02f && std::abs (over (1)) < 0.02f,
+                       "band " << b + 1 << ", row " << y << ": the pixels beside the line are " << over (-1) << " and " << over (1) << " brighter than the glass");
+            faintest = std::min (faintest, over (0));
+        }
+    }
+
+    std::printf ("    the mono-safe lines are %.2f brighter than the glass at the least\n", static_cast<double> (faintest));
+
+    // A band that reads exactly its ceiling: its marker's middle pixel is the line's.
+    view.update (atTheCeiling);
+
+    for (int b = 0; b < Meters::numBands; ++b)
+        CHECK_MSG (view.getWidthMarker (b, false).getX() + 1 == view.getCeilingLine (b).getX(),
+                   "band " << b + 1 << " at its ceiling: the marker is at " << view.getWidthMarker (b, false).toString() << ", the line at " << view.getCeilingLine (b).toString());
+}
+
+PROREF_TEST (metersDimTheReferencesCorrelationWhileItIsStopped)
+{
+    // B's correlation is of the reference as it plays. Stopped, its marker stands where its
+    // region as a whole reads, and is dim, and so is its number: neither is of what plays.
+    using Meters = ui::MetersView;
+    ui::Skin skin;
+    Meters view (skin);
+    view.setBounds (0, 0, 256, 436);
+
+    reference::Profile profile;
+    profile.valid = true;
+    view.setReference (profile);
+
+    dsp::ReferenceStereo region;
+    region.valid = true;
+    region.hasCorrelation = true;
+    region.correlation = 0.5f;
+    view.setReferenceStereo (region);
+
+    // Playing and stopped at the same reading: the same pixels and the same number.
+    engine::MeterSnapshot snapshot;
+    snapshot.referencePlaying = true;
+    snapshot.referenceStereo.hasCorrelation = true;
+    snapshot.referenceStereo.correlation = 0.5f;
+    view.update (snapshot);
+    const auto marker = view.getCorrelationMarker (true);
+    const auto playing = picture (view);
+    CHECK (view.getReading (Meters::correlation, true) == "+0.50" && ! marker.isEmpty());
+
+    snapshot.referencePlaying = false;
+    view.update (snapshot);
+    const auto stopped = picture (view);
+    CHECK (view.getReading (Meters::correlation, true) == "+0.50" && view.getCorrelationMarker (true) == marker);
+
+    // The marker: every pixel of it is under 0.7 times as bright as it is while the reference
+    // plays (measured: 0.46 to 0.53).
+    auto least = 1.0f, most = 0.0f;
+
+    for (int y = marker.getY(); y < marker.getBottom(); ++y)
+    {
+        for (int x = marker.getX(); x < marker.getRight(); ++x)
+        {
+            const auto ratio = brightnessOf (stopped.getPixelAt (x, y)) / std::max (0.001f, brightnessOf (playing.getPixelAt (x, y)));
+            least = std::min (least, ratio);
+            most = std::max (most, ratio);
+        }
+    }
+
+    CHECK_MSG (most < 0.7f, "stopped, a pixel of the marker is " << most << " times as bright as it is playing");
+
+    // The number, printed right of the bar: its brightest pixel is under 0.8 times as bright
+    // (measured: 0.54 against 0.87).
+    const auto row = view.getRowBounds (Meters::correlation);
+    const juce::Rectangle<int> number (row.getX() + 16 + 164 + 2, marker.getY() - 4, row.getRight() - 16 - (row.getX() + 16 + 164 + 2), marker.getHeight() + 8);
+
+    const auto brightestIn = [&number] (const juce::Image& image)
+    {
+        auto brightest = 0.0f;
+
+        for (int y = number.getY(); y < number.getBottom(); ++y)
+            for (int x = number.getX(); x < number.getRight(); ++x)
+                brightest = std::max (brightest, brightnessOf (image.getPixelAt (x, y)));
+
+        return brightest;
+    };
+
+    CHECK_MSG (brightestIn (playing) > 0.4f, "playing, the number's brightest pixel is " << brightestIn (playing));
+    CHECK_MSG (brightestIn (stopped) < 0.8f * brightestIn (playing), "the number's brightest pixel is " << brightestIn (stopped) << " stopped and " << brightestIn (playing) << " playing");
+    std::printf ("    stopped, the marker is %.2f to %.2f times as bright as playing; the number's brightest pixel %.2f against %.2f\n",
+                 static_cast<double> (least), static_cast<double> (most), static_cast<double> (brightestIn (stopped)), static_cast<double> (brightestIn (playing)));
+
+    // Nothing but B's marker and number is drawn differently.
+    const auto lane = marker.getUnion (number);
+    auto elsewhere = 0;
+
+    for (int y = 0; y < playing.getHeight(); ++y)
+        for (int x = 0; x < playing.getWidth(); ++x)
+            if (! lane.contains (x, y) && playing.getPixelAt (x, y) != stopped.getPixelAt (x, y))
+                ++elsewhere;
+
+    CHECK_MSG (elsewhere == 0, elsewhere << " pixels outside B's marker and number differ");
+}
+
+PROREF_TEST (metersAskToBeDrawnWhenAMarkerMoves)
+{
+    // WIDTH prints no number: a marker that comes, moves to other pixels or goes is all that
+    // changes, and the view has to ask to be drawn again for it.
+    using Meters = ui::MetersView;
+    ui::Skin skin;
+    Meters view (skin);
+    view.setBounds (0, 0, 256, 436);
+    view.setVisible (true);
+    auto* asked = new AskedToDraw();
+    view.setCachedComponentImage (asked);       // the view owns it
+
+    reference::Profile profile;
+    profile.valid = true;
+    view.setReference (profile);
+    asked->since();
+
+    engine::MeterSnapshot snapshot;
+    view.update (snapshot);
+    CHECK (asked->since() == 0);
+
+    // Mine comes, and stands.
+    snapshot.mineStereo.hasWidth[1] = true;
+    snapshot.mineStereo.widthDb[1] = -12.0f;
+    view.update (snapshot);
+    CHECK (asked->since() == 1);
+    view.update (snapshot);
+    CHECK (asked->since() == 0);
+
+    // It moves by less than a pixel (0.2 dB is 0.4 px, and the marker stays on its pixels),
+    // then by more than one, then goes.
+    snapshot.mineStereo.widthDb[1] = -11.8f;
+    view.update (snapshot);
+    CHECK (asked->since() == 0);
+    snapshot.mineStereo.widthDb[1] = -11.0f;
+    view.update (snapshot);
+    CHECK (asked->since() == 1);
+    snapshot.mineStereo.hasWidth[1] = false;
+    view.update (snapshot);
+    CHECK (asked->since() == 1);
+
+    // The reference's, as a match measured its region: there, the same again, moved, gone.
+    dsp::ReferenceStereo region;
+    region.valid = true;
+
+    for (auto& band : region.bands[0])
+    {
+        band.widthDb = -6.0f;
+        band.thin = false;
+    }
+
+    view.setReferenceStereo (region);
+    CHECK (asked->since() == 1);
+    view.setReferenceStereo (region);
+    CHECK (asked->since() == 0);
+    region.bands[0][2].widthDb = -3.0f;
+    view.setReferenceStereo (region);
+    CHECK (asked->since() == 1);
+    view.setReferenceStereo ({});
+    CHECK (asked->since() == 1);
+
+    // The reference's correlation where its region reads, and then the reference plays and
+    // reads the same: the marker stands where it stood and the number is the same, but both
+    // are lit now, not dim.
+    region.hasCorrelation = true;
+    region.correlation = 0.5f;
+    view.setReferenceStereo (region);
+    CHECK (asked->since() == 1);
+    const auto marker = view.getCorrelationMarker (true);
+    const auto number = view.getReading (Meters::correlation, true);
+
+    snapshot.referencePlaying = true;
+    snapshot.referenceStereo.hasCorrelation = true;
+    snapshot.referenceStereo.correlation = 0.5f;
+    view.update (snapshot);
+    CHECK (view.getCorrelationMarker (true) == marker && view.getReading (Meters::correlation, true) == number);
+    CHECK (asked->since() == 1);
+    view.update (snapshot);
+    CHECK (asked->since() == 0);
+}
+
+PROREF_TEST (widthsAreMeasuredOnlyWhileTheWindowIsOpen)
+{
+    // The widths take a band split of their own on the measuring thread. It runs for a window
+    // that shows them and for nothing else; the correlation, which costs next to nothing, is
+    // read all the time.
+    Window w;
+    const auto music = width::music (5.0, 3, { -6.0, -6.0, -6.0, -6.0 }, rate);
+    const auto read = [&w] { return w.processor.getAnalysis().getMeters().mineStereo; };
+
+    const auto widths = [&read]
+    {
+        const auto reading = read();
+        auto count = 0;
+
+        for (const auto has : reading.hasWidth)
+            count += has ? 1 : 0;
+
+        return count;
+    };
+
+    w.play (part (music, 0.0, 3.0));
+    CHECK_MSG (widths() == 4, widths() << " bands have a width with the window open");
+    CHECK (read().hasCorrelation);
+
+    // Closed: with the next audio the widths are gone, and none come.
+    w.close();
+    w.feed (part (music, 3.0, 1.0));
+    CHECK_MSG (widths() == 0, widths() << " bands have a width with no window open");
+    CHECK (read().hasCorrelation);
+
+    // Opened again: none until there is new audio, and then they are there again.
+    w.open();
+    auto* meters = w.meters();
+    CHECK (meters != nullptr && widths() == 0);
+
+    if (meters == nullptr)
+        return;
+
+    w.panel()->refreshNow();
+
+    for (int b = 0; b < ui::MetersView::numBands; ++b)
+        CHECK_MSG (meters->getWidthMarker (b, false).isEmpty(), "opened again, band " << b + 1 << " has a marker before anything has played");
+
+    w.play (part (music, 4.0, 1.0));
+    CHECK_MSG (widths() == 4, widths() << " bands have a width a second after the window opened again");
+
+    for (int b = 0; b < ui::MetersView::numBands; ++b)
+        CHECK (! meters->getWidthMarker (b, false).isEmpty());
 }

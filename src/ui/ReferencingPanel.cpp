@@ -4,7 +4,9 @@
 #include "PluginProcessor.h"
 #include "reference/ReferenceLoader.h"
 
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <initializer_list>
 #include <memory>
 
@@ -23,7 +25,13 @@ namespace
         constexpr int barTop = 8, barHeight = 46;   // the A/B switch
         constexpr int keyHeight = 32;
 
-        constexpr int analyzerTop = 66, analyzerBottom = 330;
+        // MATCH, CLEAR MATCH and what they have to say, in a row of their own over the analyzer.
+        constexpr int matchRowTop = 66;
+        constexpr int matchLeft = 28, matchWidth = 132;
+        constexpr int clearLeft = 172, clearWidth = 138;
+        constexpr int readoutLeft = 322;
+
+        constexpr int analyzerTop = 110, analyzerBottom = 330;
         constexpr int slotsTop = 342;               // the slot keys and the read-out of the active one
         constexpr int slotWidth = 32, slotGap = 6;
         constexpr int waveformTop = 384, waveformBottom = 468;
@@ -32,8 +40,7 @@ namespace
         constexpr int metersTop = 8, metersBottom = 444;
         constexpr int knobCentreY = 512;
 
-        // The modules, along the foot: the EQ match, the dynamics match, and MATCH with what it
-        // has to say.
+        // The modules, along the foot: the EQ match, the dynamics match and the stereo match.
         constexpr int stripTop = 532;
         constexpr int secondRowTop = 596;
         constexpr int moduleKnobCentreY = 570;
@@ -47,11 +54,11 @@ namespace
         constexpr int dynamicsKnobCentreX = 412;
         constexpr int dynamicsKeyLeft = 468;        // the power key, and the bands' gains under it
         constexpr int gainViewTop = 574, gainViewHeight = 54;
-        constexpr int dividerBX = 529;              // between the modules and MATCH
+        constexpr int dividerBX = 529;              // between the dynamics and the stereo match
 
-        constexpr int matchLeft = 538, matchWidth = 132, matchHeight = 46;
-        constexpr int clearLeft = 682;
-        constexpr int readoutLeft = 538;
+        constexpr int stereoKnobCentreX = 594;
+        constexpr int stereoKeyLeft = 650;          // the power key, and the bands' side gains under it
+        constexpr int dividerCX = 711;              // after the stereo match: the rest of the strip is free
 
         // Under the trim knob: the latency mode, and a line of key hints.
         constexpr int latencyTop = 598;
@@ -71,9 +78,10 @@ namespace
     // measuring takes a reference to have stopped playing (engine/Analysis.cpp).
     constexpr juce::uint32 hostStoppedMilliseconds = 250;
 
-    // The read-out under MATCH: its label on the left, its text on the right.
+    // The read-out beside MATCH: its label on the left and its text after it; at its right end,
+    // what there is to say of the stereo match.
     constexpr float readoutPadX = 12.0f;
-    constexpr float readoutGap = 14.0f;             // the least between the label and the text
+    constexpr float readoutGap = 14.0f;             // between the label and the text, and the least between the text and the stereo line
 
     using Status = reference::ReferenceLibrary::Status;
 
@@ -99,7 +107,7 @@ namespace
 
     juce::Rectangle<int> matchReadoutArea()
     {
-        return { layout::readoutLeft, layout::secondRowTop, layout::mainRight - layout::readoutLeft, layout::keyHeight };
+        return { layout::readoutLeft, layout::matchRowTop, layout::mainRight - layout::readoutLeft, layout::keyHeight };
     }
 
     juce::Rectangle<int> latencyReadoutArea()
@@ -142,6 +150,27 @@ namespace
         return "Linear phase: the EQ and the band split change what they are asked to and nothing else. The plug-in is "
              + juce::String (milliseconds) + " ms late, which the host makes up for.";
     }
+
+    // The stereo lines, in the order they are tried: the first that applies is shown.
+    namespace stereoWords
+    {
+        constexpr const char* needsTheFile = "STEREO NEEDS THE FILE";
+        constexpr const char* referenceIsMono = "STEREO: REFERENCE IS MONO";
+        constexpr const char* referenceOutOfPhase = "STEREO: REF OUT OF PHASE";
+        constexpr const char* mixIsMono = "STEREO: MIX IS NEAR MONO";
+        constexpr const char* oneChannel = "STEREO: ONE CHANNEL ONLY";
+        constexpr const char* mixOutOfPhase = "STEREO: MIX OUT OF PHASE";
+        constexpr const char* heldMonoSafe = "STEREO: HELD MONO-SAFE";
+        constexpr const char* atItsLimit = "STEREO: AT ITS LIMIT";
+    }
+
+    constexpr const char* bandNames[SideGainView::numBands] = { "Low", "Low-mid", "High-mid", "High" };
+
+    /** Which of the two splits' answers the latency mode plays: 0 the linear-phase one, 1 the tree's. */
+    int splitInUse (Processor& processor)
+    {
+        return juce::roundToInt (processor.getState().getRawParameterValue (params::id::latencyMode)->load()) == 1 ? 1 : 0;
+    }
 }
 
 ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
@@ -175,6 +204,8 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
                         "Follow the reference in bands an octave wide: only its broad balance." }),
       dynamicsKnob (KnobSize::small, "DYNAMICS"),
       dynamicsKey (skinToUse, "ON"),
+      stereoKnob (KnobSize::small, "STEREO"),
+      stereoKey (skinToUse, "ON"),
       matchEqKey (skinToUse, "MATCH"),
       matchClearKey (skinToUse, "CLEAR MATCH"),
       latencySelector (skinToUse, "Latency mode", upperCase (params::latencyChoices()),
@@ -224,6 +255,26 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
     monitorAttachment = std::make_unique<juce::ParameterAttachment> (parameter (processor, params::id::monitor),
                                                                      [this] (float value) { monitorSelector.setSelected (juce::roundToInt (value)); });
     monitorAttachment->sendInitialUpdate();
+
+    //==============================================================================
+    // MATCH, which makes every match, in its row over the analyzer.
+    add (matchEqKey, matchId);
+    matchEqKey.setHasLamp (true);
+    matchEqKey.setTitle ("Match");
+    matchEqKey.setTooltip ("Match your mix, as it played over the last minute, to the reference's region: an EQ for its tone and, a moment later, its dynamics and its width band by band. Key: M");
+    matchEqKey.setHelpText (matchEqKey.getTooltip());
+    matchEqKey.onClick = [this] { pressMatch(); };
+
+    add (matchClearKey, matchClearId);
+    matchClearKey.setTitle ("Clear the match");
+    matchClearKey.setTooltip ("Forget the match: your mix passes through unchanged again.");
+    matchClearKey.setHelpText (matchClearKey.getTooltip());
+    matchClearKey.onClick = [this]
+    {
+        processor.clearMatch();
+        refreshDynamics();
+        refreshTone();
+    };
 
     add (analyzer, analyzerId);
 
@@ -351,31 +402,38 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
 
     add (gainView, dynamicsGainId);
 
+    //==============================================================================
+    // The stereo match: its Amount, its power, and the side gain each band is given.
+    add (stereoKnob, stereoId);
+    stereoKnob.setTitle ("Stereo amount");
+    stereoKnob.setTooltip ("How much of the reference's width per band your mix is given. At 50 % every band's side gain is half of the full match, in dB. Your mix in mono does not change.");
+    stereoKnob.setHelpText (stereoKnob.getTooltip());
+    stereoAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.getState(), params::id::stereoAmount, stereoKnob);
+    stereoKnob.textFromValueFunction = [] (double value) { return percentText (value); };
+    stereoKnob.valueFromTextFunction = [] (const juce::String& text) { return percentValue (text); };
+    stereoKnob.setGestureTarget (&parameter (processor, params::id::stereoAmount), nullptr);
+    stereoKnob.setKeyboardStep (1.0);
+    stereoKnob.updateText();
+
+    add (stereoKey, stereoOnId);
+    stereoKey.setHasLamp (true);
+    stereoKey.setTitle ("Stereo on");
+    stereoKey.setTooltip ("Switch the stereo match on or off.");
+    stereoKey.setHelpText (stereoKey.getTooltip());
+    stereoKey.onClick = [this] { stereoOnAttachment->setValueAsCompleteGesture (stereoKey.getToggleState() ? 0.0f : 1.0f); };
+    stereoOnAttachment = std::make_unique<juce::ParameterAttachment> (parameter (processor, params::id::stereoOn),
+                                                                      [this] (float value) { stereoKey.setToggleState (value > 0.5f, juce::dontSendNotification); });
+    stereoOnAttachment->sendInitialUpdate();
+
+    add (sideView, stereoGainId);
+
     // A note of the dynamics from before the window was opened is not news any more. Nor is
     // what the engine last gave its bands: whether the host is calling shows with its next block.
     dynamicsNoteSerial = processor.getDynamics().getView().noteSerial;
     blocksSeen = processor.getBands().getBlockCount();
 
     //==============================================================================
-    // MATCH, which makes both, and the latency mode, which both follow.
-    add (matchEqKey, matchId);
-    matchEqKey.setHasLamp (true);
-    matchEqKey.setTitle ("Match");
-    matchEqKey.setTooltip ("Match your mix, as it played over the last minute, to the reference's region: an EQ for its tone and, a moment later, its dynamics band by band. Key: M");
-    matchEqKey.setHelpText (matchEqKey.getTooltip());
-    matchEqKey.onClick = [this] { pressMatch(); };
-
-    add (matchClearKey, matchClearId);
-    matchClearKey.setTitle ("Clear the match");
-    matchClearKey.setTooltip ("Forget the match: your mix passes through unchanged again.");
-    matchClearKey.setHelpText (matchClearKey.getTooltip());
-    matchClearKey.onClick = [this]
-    {
-        processor.clearMatch();
-        refreshDynamics();
-        refreshTone();
-    };
-
+    // The latency mode, which every module follows.
     add (latencySelector, latencyModeId);
     latencySelector.onChoose = [this] (int index) { latencyAttachment->setValueAsCompleteGesture (static_cast<float> (index)); };
     latencyAttachment = std::make_unique<juce::ParameterAttachment> (parameter (processor, params::id::latencyMode),
@@ -473,10 +531,13 @@ void ReferencingPanel::resized()
     dynamicsKey.setKeyBounds ({ dynamicsKeyLeft, stripTop, moduleKeyWidth, keyHeight });
     gainView.setGlassBounds ({ dynamicsKeyLeft, gainViewTop, moduleKeyWidth, gainViewHeight });
 
-    // CLEAR MATCH beside MATCH, on its middle line, and out to where the main column ends: the
-    // read-out under it and the slot's CLEAR key over it end there too.
-    matchEqKey.setKeyBounds ({ matchLeft, stripTop, matchWidth, matchHeight });
-    matchClearKey.setKeyBounds ({ clearLeft, stripTop + (matchHeight - keyHeight) / 2, mainRight - clearLeft, keyHeight });
+    stereoKnob.setRingCentre ({ stereoKnobCentreX, moduleKnobCentreY });
+    stereoKey.setKeyBounds ({ stereoKeyLeft, stripTop, moduleKeyWidth, keyHeight });
+    sideView.setGlassBounds ({ stereoKeyLeft, gainViewTop, moduleKeyWidth, gainViewHeight });
+
+    // MATCH's row: the two keys, and the read-out out to where the main column ends.
+    matchEqKey.setKeyBounds ({ matchLeft, matchRowTop, matchWidth, keyHeight });
+    matchClearKey.setKeyBounds ({ clearLeft, matchRowTop, clearWidth, keyHeight });
     latencySelector.setBounds (sideLeft, latencyTop, latencyWidth, keyHeight);
 }
 
@@ -571,8 +632,13 @@ void ReferencingPanel::paint (juce::Graphics& g)
             text = text.trimEnd() + "...";
         }
 
-        skin.drawText (g, TextRole::label, text, area.getRight() - readoutPadX, area.getCentreY(), juce::Justification::right,
+        skin.drawText (g, TextRole::label, text, area.getX() + readoutPadX + skin.getTextWidth (TextRole::menuHeader, matchLabel) + readoutGap,
+                       area.getCentreY(), juce::Justification::left,
                        matchTextIsNote ? ember::col::alert : (faint ? ember::col::screenSoft : ember::col::screenInk));
+
+        // What there is to say of the stereo match, in the colour of the caps on its bars.
+        if (const auto line = getStereoLine(); line.isNotEmpty())
+            skin.drawText (g, TextRole::label, line, area.getRight() - readoutPadX, area.getCentreY(), juce::Justification::right, ember::col::alert);
     }
 
     // How late the latency mode makes the plug-in.
@@ -581,13 +647,13 @@ void ReferencingPanel::paint (juce::Graphics& g)
         skin.drawText (g, TextRole::value, latencyText, area.getRight(), area.getCentreY(), juce::Justification::right, skin.getTheme().soft);
     }
 
-    // "Smooth", over its selector, and the lines between the EQ, the dynamics and MATCH.
+    // "Smooth", over its selector, and the lines between the modules.
     skin.drawText (g, TextRole::tick, "SMOOTH, OCTAVES", static_cast<float> (layout::toneLeft + 2), static_cast<float> (layout::secondRowTop - 11),
                    juce::Justification::left, skin.getTheme().soft.withAlpha (0.8f));
 
     g.setColour (ember::col::tick.withAlpha (0.35f));
 
-    for (const auto x : { layout::dividerX, layout::dividerBX })
+    for (const auto x : { layout::dividerX, layout::dividerBX, layout::dividerCX })
         g.fillRect (static_cast<float> (x), static_cast<float> (layout::stripTop), 1.0f,
                     static_cast<float> (layout::secondRowTop + layout::keyHeight - layout::stripTop));
 
@@ -595,9 +661,16 @@ void ReferencingPanel::paint (juce::Graphics& g)
                    static_cast<float> (layout::hintCentreY), juce::Justification::horizontallyCentred, skin.getTheme().soft.withAlpha (0.55f));
 }
 
+juce::Rectangle<int> ReferencingPanel::getMatchReadoutBounds()
+{
+    return matchReadoutArea();
+}
+
 float ReferencingPanel::getMatchReadoutRoom() const
 {
-    return static_cast<float> (matchReadoutArea().getWidth()) - 2.0f * readoutPadX - skin.getTextWidth (TextRole::menuHeader, matchLabel) - readoutGap;
+    // The whole glass after the label; less the stereo line's room while there is one.
+    const auto whole = static_cast<float> (matchReadoutArea().getWidth()) - 2.0f * readoutPadX - skin.getTextWidth (TextRole::menuHeader, matchLabel) - readoutGap;
+    return getStereoLine().isEmpty() ? whole : whole - static_cast<float> (stereoLineRoom) - readoutGap;
 }
 
 juce::String ReferencingPanel::getKeyHints()
@@ -611,13 +684,121 @@ juce::String ReferencingPanel::noteText (engine::DynamicsView::Note note)
 
     switch (note)
     {
-        case Note::needsMyMix:              return "DYNAMICS NEED 10 s OF MIX";
-        case Note::needsReferenceAudio:     return "DYNAMICS NEED THE FILE";
-        case Note::needsLongerReference:    return "DYNAMICS NEED A 10 s REGION";
+        case Note::needsMyMix:              return "DYNAMICS AND STEREO NEED 10 s OF MIX";
+        case Note::needsReferenceAudio:     return "DYNAMICS AND STEREO NEED THE FILE";
+        case Note::needsLongerReference:    return "DYNAMICS AND STEREO NEED A 10 s REGION";
         case Note::none:                    break;
     }
 
     return {};
+}
+
+juce::StringArray ReferencingPanel::stereoLines()
+{
+    return { stereoWords::needsTheFile, stereoWords::referenceIsMono, stereoWords::referenceOutOfPhase, stereoWords::mixIsMono,
+             stereoWords::oneChannel, stereoWords::mixOutOfPhase, stereoWords::heldMonoSafe, stereoWords::atItsLimit };
+}
+
+juce::String ReferencingPanel::stereoLineText (const engine::StereoView& stereo, int split)
+{
+    using Note = dsp::StereoNote;
+    using Reason = dsp::StereoReason;
+
+    // Why there is no stereo match at all.
+    switch (stereo.note)
+    {
+        case Note::needsTheFile:            return stereoWords::needsTheFile;
+        case Note::referenceIsMono:         return stereoWords::referenceIsMono;
+        case Note::referenceOutOfPhase:     return stereoWords::referenceOutOfPhase;
+        case Note::mixIsMono:               return stereoWords::mixIsMono;
+        case Note::none:                    break;
+    }
+
+    // What held a band: the gravest first.
+    const auto& bands = stereo.bands[split == 1 ? 1 : 0];
+    const auto any = [&bands] (Reason reason)
+    {
+        for (const auto& band : bands)
+            if (band.reason == reason)
+                return true;
+
+        return false;
+    };
+
+    if (any (Reason::oneChannel))
+        return stereoWords::oneChannel;
+
+    for (const auto& band : bands)
+        if (dsp::readsOutOfPhase (band))
+            return stereoWords::mixOutOfPhase;
+
+    if (any (Reason::ceiling))
+        return stereoWords::heldMonoSafe;
+
+    if (any (Reason::limit))
+        return stereoWords::atItsLimit;
+
+    return {};
+}
+
+bool ReferencingPanel::stereoBandIsHeld (const dsp::StereoBand& band) noexcept
+{
+    using Reason = dsp::StereoReason;
+
+    switch (band.reason)
+    {
+        case Reason::nearMono:
+        case Reason::lowBand:
+        case Reason::ceiling:
+        case Reason::limit:
+        case Reason::sideOverMid:
+        case Reason::oneChannel:
+        case Reason::overlap:               return true;
+        case Reason::matched:
+        case Reason::thin:
+        case Reason::noSide:                break;
+    }
+
+    return false;
+}
+
+juce::String ReferencingPanel::stereoBandText (const dsp::StereoBand& band, int bandIndex)
+{
+    using Reason = dsp::StereoReason;
+
+    const juce::String name (juce::String (bandNames[juce::jlimit (0, SideGainView::numBands - 1, bandIndex)]) + " band: ");
+    const auto numbers = "asked " + formatSigned (band.askedDb) + " dB, given " + formatSigned (band.sideDb) + " dB";
+
+    switch (band.reason)
+    {
+        case Reason::matched:               return name + numbers + ".";
+        case Reason::ceiling:               return name + numbers + ", held mono-safe.";
+        case Reason::overlap:               return name + numbers + ", held near what was asked.";
+        case Reason::limit:                 return name + numbers + ", at its limit.";
+        case Reason::nearMono:              return name + "near mono, widened less.";
+        case Reason::lowBand:               return name + "never widened.";
+        case Reason::sideOverMid:           return name + "side as loud as mid, not narrowed.";
+        case Reason::oneChannel:            return name + "one channel only, left alone.";
+        case Reason::thin:                  return name + "too little sound to match.";
+        case Reason::noSide:                return name + "no side to match.";
+    }
+
+    return {};
+}
+
+juce::String ReferencingPanel::stereoTooltip (const engine::StereoView& stereo, int split)
+{
+    // With no answer to tell of, what the bars are.
+    if (stereo.note != dsp::StereoNote::none)
+        return SideGainView::plainTooltip();
+
+    juce::String text ("The full match, at 100 %.");
+    const auto& bands = stereo.bands[split == 1 ? 1 : 0];
+
+    for (int b = 0; b < SideGainView::numBands; ++b)
+        text << " " << stereoBandText (bands[static_cast<size_t> (b)], b);
+
+    return text;
 }
 
 //==============================================================================
@@ -664,6 +845,11 @@ void ReferencingPanel::refreshSlots()
         analyzer.clearReference();
         meters.clearReference();
     }
+
+    // How wide the region is, once a match (or the measuring ahead of one) has measured it:
+    // what is kept of another region says nothing of this one.
+    const auto measuredHere = hasProfile && activeSlot.dynamics.valid && reference::sameRegion (activeSlot.dynamicsRegion, activeSlot.region);
+    meters.setReferenceStereo (measuredHere ? activeSlot.stereo : dsp::ReferenceStereo {});
 
     playKey.setEnabled (ready);
     loudestKey.setEnabled (ready);
@@ -731,8 +917,9 @@ void ReferencingPanel::pressMatch()
 void ReferencingPanel::refreshDynamics()
 {
     const auto view = processor.getDynamics().getView();
+    const auto newAnswer = view.revision != dynamicsRevision;
 
-    if (view.revision != dynamicsRevision)
+    if (newAnswer)
     {
         dynamicsRevision = view.revision;
         dynamicsMatched = view.matched;
@@ -743,6 +930,41 @@ void ReferencingPanel::refreshDynamics()
         dynamicsKey.setDimmed (! dynamicsMatched);
         gainView.setMatched (dynamicsMatched);
         matchClearKey.setEnabled (matched || dynamicsMatched);
+    }
+
+    // The stereo half, as the split in use solved it. The latency mode is a parameter and
+    // changes with no new answer, so which split that is, is looked up at every look.
+    if (const auto split = splitInUse (processor); newAnswer || split != stereoSplit)
+    {
+        stereoSplit = split;
+        const auto& bands = view.stereo.bands[static_cast<size_t> (split)];
+
+        // Matched in this mode where this split's answer gives some band something: the other
+        // split's gains are not played here.
+        auto givesSomething = false;
+
+        for (const auto& band : bands)
+            givesSomething = givesSomething || band.sideDb > 0.0f || band.sideDb < 0.0f;
+
+        stereoMatched = view.matched && view.stereo.matched && givesSomething;
+
+        stereoKnob.setAlpha (stereoMatched ? 1.0f : dimmedKnobAlpha);
+        stereoKey.setDimmed (! stereoMatched);
+        sideView.setMatched (stereoMatched);
+
+        for (size_t b = 0; b < stereoHeld.size(); ++b)
+            stereoHeld[b] = stereoMatched && stereoBandIsHeld (bands[b]);
+
+        // An answer whose gains are all nothing is told of too: its bars are dark, and the
+        // tooltip and the line say why.
+        sideView.setTooltip (view.matched ? stereoTooltip (view.stereo, split) : SideGainView::plainTooltip());
+        sideView.setDescription (sideView.getTooltip());
+
+        if (const auto line = view.matched ? stereoLineText (view.stereo, split) : juce::String(); line != stereoLine)
+        {
+            stereoLine = line;
+            repaint (matchReadoutArea());
+        }
     }
 
     // Why the last press of MATCH made no dynamics match: said once for each press, where the
@@ -779,6 +1001,17 @@ void ReferencingPanel::refreshDynamics()
         }
 
         gainView.setGains (hostCalling ? processor.getBands().getGainsDb() : std::array<float, BandGainView::numBands> {});
+
+        // The side gains go dark with them. A cap belongs to a gain that is being played: with
+        // the module switched off or its knob at nothing, there is none to see.
+        const auto sideGains = hostCalling ? processor.getBands().getSideGainsDb() : std::array<float, SideGainView::numBands> {};
+        auto atWork = false;
+
+        for (const auto gain : sideGains)
+            atWork = atWork || std::abs (gain) >= SideGainView::stepDb;
+
+        sideView.setGains (sideGains);
+        sideView.setHeld (atWork ? stereoHeld : std::array<bool, SideGainView::numBands> {});
     }
 }
 
