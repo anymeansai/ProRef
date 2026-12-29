@@ -258,7 +258,10 @@ namespace
     private:
         void start (bool lowLatency, bool toneOn)
         {
+            // (The stereo match is switched off as well: these sessions are the dynamics', and
+            // the tests of the stereo match switch it on themselves.)
             setParameter (processor, params::id::toneOn, toneOn ? 1.0f : 0.0f);
+            setParameter (processor, params::id::stereoOn, 0.0f);
             setParameter (processor, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
             processor.setPlayConfigDetails (2, 2, rate, 512);
             processor.prepareToPlay (rate, 512);
@@ -1079,6 +1082,7 @@ PROREF_TEST (latencyIsTheLatencyModesAloneWithDynamics)
         {
             Processor p;
             setParameter (p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+            setParameter (p, params::id::stereoOn, 0.0f);       // the match holds a stereo match too: this is the dynamics' test
             p.setPlayConfigDetails (2, 2, e.rate, 512);
             p.prepareToPlay (e.rate, 512);
 
@@ -1491,7 +1495,7 @@ PROREF_TEST (oldSessionsLoadWithoutADynamicsMatch)
     if (xml == nullptr)
         return;
 
-    CHECK (xml->getIntAttribute ("stateVersion") == 2 && Processor::stateVersion == 2);
+    CHECK (xml->getIntAttribute ("stateVersion") == 3 && Processor::stateVersion == 3);
     xml->setAttribute ("stateVersion", 1);
     CHECK (dynamicsIn (*xml) != nullptr);
     xml->removeChildElement (dynamicsIn (*xml), true);
@@ -1542,7 +1546,7 @@ PROREF_TEST (oldSessionsLoadWithoutADynamicsMatch)
     // today's do.
     CHECK (p.getDynamics().measureReference());
     const auto now = xmlOf (saved (p));
-    CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 2 && dynamicsIn (*now) == nullptr);
+    CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 3 && dynamicsIn (*now) == nullptr);
 }
 
 PROREF_TEST (missingReferenceFileStillMatches)
@@ -2482,7 +2486,7 @@ PROREF_TEST (aPressWaitingForItsFileSavesNoDynamicsOfAnotherReference)
                               const juce::ScopedLock sl (takeLock);
                               return take;
                           },
-                          [] (const engine::ReferenceTake&, const dsp::ReferenceDynamics&) {});
+                          [] (const engine::ReferenceTake&, const engine::ReferenceMeasures&) {});
     module.prepare (rate);
 
     // The reference there is from here on: this file and region, still being read.
@@ -2583,7 +2587,7 @@ PROREF_TEST (waitingForTheAnswerOfAPressHasAnEnd)
                               const juce::ScopedLock sl (takeLock);
                               return take;
                           },
-                          [] (const engine::ReferenceTake&, const dsp::ReferenceDynamics&) {});
+                          [] (const engine::ReferenceTake&, const engine::ReferenceMeasures&) {});
     module.onDataChange = [&changes] { ++changes; };
     module.prepare (rate);
 
@@ -2691,7 +2695,8 @@ PROREF_TEST (waitingForTheAnswerOfAPressHasAnEnd)
 PROREF_TEST (aSaveNeverKeepsTheHostForAWholeLongSolve)
 {
     // The same from the host's side, where the solve is longest: a minute of my mix at
-    // 192 kHz, which the solver's thread is at for about three seconds. MATCH, and the host
+    // 192 kHz, which the solver's thread is at for about six seconds (the stereo match is
+    // solved in the same job; three, before there was one). MATCH, and the host
     // saves at once (an undo step, an autosave, or because the plug-in has just told it that
     // the session changed). The save keeps the host's message thread for Processor::saveWaitMs
     // at the most. If the dynamics are there by then, the session holds the press whole. If
@@ -3295,6 +3300,7 @@ PROREF_TEST (tenSecondsOfMyMixThroughTheEqAreEnoughForTheDynamics)
         Processor p;
         setParameter (p, params::id::toneAmount, 100.0f);
         setParameter (p, params::id::dynamicsAmount, 100.0f);
+        setParameter (p, params::id::stereoOn, 0.0f);
         p.setPlayConfigDetails (2, 2, sampleRate, 512);
         p.prepareToPlay (sampleRate, 512);
         p.getReferences().load (0, file);
@@ -3384,6 +3390,7 @@ PROREF_TEST (tenSecondsOfMyMixWithAFaultInThemAreNotTenSeconds)
         Processor p;
         setParameter (p, params::id::toneOn, 0.0f);
         setParameter (p, params::id::dynamicsAmount, 100.0f);
+        setParameter (p, params::id::stereoOn, 0.0f);
         p.setPlayConfigDetails (2, 2, rate, 512);
         p.prepareToPlay (rate, 512);
         p.getReferences().load (0, file);

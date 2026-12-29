@@ -85,6 +85,9 @@ namespace
     {
         Window()
         {
+            // The stereo match is switched off: a press of MATCH in these tests makes the EQ
+            // and the dynamics, as the tests were written for.
+            processor.getState().getParameter (params::id::stereoOn)->setValueNotifyingHost (0.0f);
             processor.setPlayConfigDetails (2, 2, rate, 512);
             processor.prepareToPlay (rate, 512);
             open();

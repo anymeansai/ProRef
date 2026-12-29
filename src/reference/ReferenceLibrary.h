@@ -3,6 +3,7 @@
 #include "ReferenceAudio.h"
 #include "ReferencePlayer.h"
 #include "dsp/DynamicsSolve.h"
+#include "dsp/StereoSolve.h"
 
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_events/juce_events.h>
@@ -15,8 +16,8 @@ namespace proref::reference
 {
 
 /** The eight reference slots: which file is in each, the region chosen in it, and how that
-    region measures: its loudness and tone, and how its levels move (which the dynamics match
-    measures and gives back to be kept here).
+    region measures: its loudness and tone, and how its levels move and how wide it is (which
+    the dynamics match measures and gives back to be kept here).
 
     One slot is active: its audio is in memory, at the session's sample rate, and is what the
     player plays. The others keep their profile and waveform (so they can be looked at, and are
@@ -51,6 +52,7 @@ public:
         Profile profile;            // of the region
         std::shared_ptr<const Overview> overview;
         dsp::ReferenceDynamics dynamics;    // how the levels of `dynamicsRegion` move: what the dynamics match needs
+        dsp::ReferenceStereo stereo;        // how wide `dynamicsRegion` is: what the stereo match needs. Only beside dynamics
         Region dynamicsRegion;
     };
 
@@ -63,6 +65,7 @@ public:
         Region region;
         ReferenceAudio::Ptr audio;          // nullptr unless it is in memory
         dsp::ReferenceDynamics dynamics;    // valid only if they were measured for this region
+        dsp::ReferenceStereo stereo;        // the same
     };
 
     explicit ReferenceLibrary (ReferencePlayer&);
@@ -101,12 +104,26 @@ public:
     */
     bool setDynamics (int slot, const juce::String& hash, Region, const dsp::ReferenceDynamics&);
 
+    /** Keeps how wide a region was measured to be, beside its dynamics: false, with nothing
+        kept, unless the slot still holds the file with that hash and its dynamics are kept for
+        this very region. (One region for the two: a width without dynamics is of no use to a
+        match, and both are measured in one pass.) Any thread. What is saved of the dynamics is
+        not touched.
+    */
+    bool setStereo (int slot, const juce::String& hash, Region, const dsp::ReferenceStereo&);
+
     /** A region's dynamics as they are saved: every number as 16 bits, 204 a band (nothing, for
         dynamics that are not valid). And back: not valid unless the text holds exactly that,
         with every number where it can be.
     */
     static juce::String packDynamics (const dsp::ReferenceDynamics&);
     static dsp::ReferenceDynamics unpackDynamics (const juce::String&);
+
+    /** A region's width as it is saved (nothing, for one that is not valid), and back: not
+        valid unless the text holds exactly a profile, with every number where it can be.
+    */
+    static juce::String packStereo (const dsp::ReferenceStereo&);
+    static dsp::ReferenceStereo unpackStereo (const juce::String&);
 
     /** The gated loudness (LUFS) and true peak (dBTP) of the active reference's region, for the
         audio thread; minus infinity when there is none.

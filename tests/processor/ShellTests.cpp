@@ -77,6 +77,8 @@ namespace
 
     void prepare (proref::Processor& p, double sampleRate, int blockSize)
     {
+        // (The stereo match is switched off: nothing here asks for it.)
+        p.getState().getParameter (proref::params::id::stereoOn)->setValueNotifyingHost (0.0f);
         p.setPlayConfigDetails (2, 2, sampleRate, blockSize);
         p.prepareToPlay (sampleRate, blockSize);
     }
@@ -293,6 +295,74 @@ PROREF_TEST (stateSurvivesSaveAndReload)
         CHECK (xml->hasTagName ("ProRefState"));
         CHECK (xml->getIntAttribute ("stateVersion") == proref::Processor::stateVersion);
     }
+}
+
+PROREF_TEST (unknownChildrenAreNotCarriedAlong)
+{
+    // A state with something in it that this build does not know (what a later build saved, or
+    // what a host's project file picked up on the way): it loads, and the next save does not
+    // hold it. Carried along it would be saved again half understood, as if it still held.
+    proref::Processor a;
+    prepare (a, 48000.0, 512);
+    a.getState().getParameter (proref::params::id::toneAmount)->setValueNotifyingHost (0.25f);
+
+    juce::MemoryBlock saved;
+    a.getStateInformation (saved);
+    auto xml = juce::AudioProcessor::getXmlFromBinary (saved.getData(), static_cast<int> (saved.getSize()));
+    CHECK (xml != nullptr);
+
+    if (xml == nullptr)
+        return;
+
+    const auto childrenBefore = xml->getNumChildElements();
+    auto* unknown = xml->createNewChildElement ("Loudness");
+    unknown->setAttribute ("target", -14.0);
+    unknown->createNewChildElement ("PARAM")->setAttribute ("id", "inside");
+    xml->createNewChildElement ("param")->setAttribute ("id", "lowerCaseIsAnotherTag");
+
+    juce::MemoryBlock withMore;
+    juce::AudioProcessor::copyXmlToBinary (*xml, withMore);
+
+    proref::Processor b;
+    prepare (b, 48000.0, 512);
+    b.setStateInformation (withMore.getData(), static_cast<int> (withMore.getSize()));
+
+    // What it knows of the state is taken: the parameters are the ones saved.
+    for (auto* parameter : a.getParameters())
+        if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
+            CHECK_NEAR (b.getState().getParameter (withId->paramID)->getValue(), parameter->getValue(), 1.0e-6f);
+
+    juce::MemoryBlock again;
+    b.getStateInformation (again);
+    const auto now = juce::AudioProcessor::getXmlFromBinary (again.getData(), static_cast<int> (again.getSize()));
+    CHECK (now != nullptr);
+
+    if (now != nullptr)
+    {
+        CHECK (now->getChildByName ("Loudness") == nullptr);
+        CHECK (now->getChildByAttribute ("id", "lowerCaseIsAnotherTag") == nullptr && now->getChildByAttribute ("id", "inside") == nullptr);
+        CHECK (now->getNumChildElements() == childrenBefore);
+    }
+
+    // It saves what the first plug-in saved, to the byte.
+    CHECK (again == saved);
+
+    // A parameter that the state does not mention loads at its default, and something unknown
+    // that goes by the parameter's name is not the parameter's entry.
+    auto* amount = xml->getChildByAttribute ("id", proref::params::id::toneAmount);
+    CHECK (amount != nullptr && amount->hasTagName ("PARAM"));
+    xml->removeChildElement (amount, true);
+    auto* impostor = xml->createNewChildElement ("Loudness");
+    impostor->setAttribute ("id", proref::params::id::toneAmount);
+    impostor->setAttribute ("value", 77.0);
+
+    juce::MemoryBlock withImpostor;
+    juce::AudioProcessor::copyXmlToBinary (*xml, withImpostor);
+    b.setStateInformation (withImpostor.getData(), static_cast<int> (withImpostor.getSize()));
+
+    auto* tone = b.getState().getParameter (proref::params::id::toneAmount);
+    CHECK_NEAR (tone->getValue(), tone->getDefaultValue(), 1.0e-6f);
+    CHECK_NEAR (b.getState().getRawParameterValue (proref::params::id::toneAmount)->load(), 50.0f, 1.0e-4f);
 }
 
 PROREF_TEST (damagedStateLoadsDefaultsAndNeverCrashes)

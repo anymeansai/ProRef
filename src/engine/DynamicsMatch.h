@@ -4,6 +4,7 @@
 #include "CaptureBuffer.h"
 #include "ToneMatch.h"
 #include "dsp/DynamicsSolve.h"
+#include "dsp/StereoSolve.h"
 #include "reference/ReferenceAudio.h"
 
 #include <juce_core/juce_core.h>
@@ -19,6 +20,10 @@ namespace proref::engine
 /** What a press of MATCH keeps of the dynamics: each band's instruction as the solver found it,
     and how loud the EQ made each band then. From these the program for the audio thread is made,
     and made again when the EQ changes, without matching again. Saved with the session.
+
+    And the stereo match of the same press: each band's side gain for both splits, or the note
+    that says why there is none. It stands on the same reading of my mix as the dynamics, and
+    there is none without them: where `valid` is false, `stereo` holds nothing.
 */
 struct DynamicsData
 {
@@ -28,6 +33,17 @@ struct DynamicsData
     double mineSeconds = 0.0;                   // how much of my audio it was solved from
     juce::String referenceName, referenceHash;  // what it was matched to
     reference::Region region;                   // and which stretch of it
+    dsp::StereoSolution stereo;                 // the stereo match of the same press
+};
+
+/** What the window shows of the stereo match: both splits' bands, since the latency mode says
+    which of the two plays and changes without a new match.
+*/
+struct StereoView
+{
+    bool matched = false;                       // there are side gains to play: one of them, in either split, is not 0
+    dsp::StereoNote note = dsp::StereoNote::none;   // why there are none
+    std::array<std::array<dsp::StereoBand, dsp::BandLayout::numBands>, 2> bands {};     // [split][band]: linear-phase, then the tree
 };
 
 /** What the window shows of the dynamics match. */
@@ -47,6 +63,7 @@ struct DynamicsView
     Note note = Note::none;
     int noteSerial = 0;         // goes up each time a note is set
     std::array<dsp::BandSolution, dsp::BandLayout::numBands> bands {};
+    StereoView stereo;          // the stereo match of the same press: nothing in it unless `matched` above is true
     juce::String referenceName;
     int revision = 0;           // goes up whenever anything above changes
 };
@@ -71,18 +88,30 @@ struct ReferenceTake
     reference::Region region;
     reference::ReferenceAudio::Ptr audio;       // nullptr unless it is in memory
     dsp::ReferenceDynamics dynamics;            // valid only if they were measured for this region
+    dsp::ReferenceStereo stereo;                // how wide the region is: the same
+};
+
+/** What the module measured of a reference's region, to be kept with its slot. */
+struct ReferenceMeasures
+{
+    bool hasDynamics = false;                   // false: the dynamics were kept already, and stay as they are kept
+    dsp::ReferenceDynamics dynamics;
+    dsp::ReferenceStereo stereo;
 };
 
 /** The dynamics match: the module that makes each band of my mix move in level the way the
     reference's does.
 
+    The stereo match is made here too, by the same press and from the same reading of my mix:
+    one job, one answer, one program for the band engine with both halves in it.
+
     Three parties. The message thread says when MATCH is pressed, and gets the answer a moment
     later: solving takes a second or two, and nobody waits for it. The module's own thread does
-    the work: it measures how the reference's levels move (once, as soon as a reference and its
-    region have been left alone for a moment, and gives that back to be kept with the slot),
-    reads my mix as it was captured, through the EQ as it is, solves, and makes the program that
-    the band engine plays. And it makes that program again whenever the EQ changes: the EQ moves
-    each band's level, and the program has to know where a band stands.
+    the work: it measures how the reference's levels move and how wide it is (once, as soon as a
+    reference and its region have been left alone for a moment, and gives that back to be kept
+    with the slot), reads my mix as it was captured, through the EQ as it is, solves, and makes
+    the program that the band engine plays. And it makes that program again whenever the EQ
+    changes: the EQ moves each band's level, and the program has to know where a band stands.
 
     Whoever cannot wait for the thread (a restored session, an offline bounce, the tests) calls
     update(), which does the same work on the calling thread. The same audio gives the same
@@ -99,7 +128,7 @@ public:
     DynamicsMatch (BandEngine&, CaptureBuffer&,
                    std::function<ToneState()> readTone,
                    std::function<ReferenceTake()> readReference,
-                   std::function<void (const ReferenceTake&, const dsp::ReferenceDynamics&)> keepReference);
+                   std::function<void (const ReferenceTake&, const ReferenceMeasures&)> keepReference);
     ~DynamicsMatch() override;
 
     /** Stops the module's thread and whatever it was solving: onDataChange is not called again.
@@ -141,7 +170,9 @@ public:
     /** Forgets the match: the bands are left as they are. */
     void clearMatch();
 
-    /** A match from a saved session (one that is not valid: none). */
+    /** A match from a saved session (one that is not valid: none, and no stereo match either,
+        whatever came with it).
+    */
     void setData (const DynamicsData&);
 
     DynamicsData getData() const;
@@ -160,9 +191,10 @@ public:
         no press is waiting for one when this returns. False if the time ran out with the solve
         still under way, and false at once if the press waits for its reference to be read
         from its file: nobody knows how long that takes. For a session being saved, which may
-        keep the host's message thread only so long: a solve takes a second at 48 kHz, three
-        at 192 kHz, and more on a machine that is busy. The module's own thread does the
-        solving meanwhile, and needs nothing from the thread that waits.
+        keep the host's message thread only so long: a solve of a minute of my mix was
+        measured at 1.3 s at 48 kHz and 4.5 to 5 s at 192 kHz, and takes longer on a machine
+        that is busy. The module's own thread does the solving meanwhile, and needs nothing
+        from the thread that waits.
     */
     bool waitForAnswer (int milliseconds);
 
@@ -174,10 +206,11 @@ public:
     */
     void update();
 
-    /** Measures how the active reference's levels move, on the calling thread, if it is in
-        memory and that is not known yet for its region. The module's own thread does this once
-        a reference has been left alone for a moment; this is for the tests and the tools, which
-        do not wait for it. True if it is known when this returns.
+    /** Measures how the active reference's levels move and how wide it is, on the calling
+        thread, if it is in memory and either is not known yet for its region. The module's own
+        thread does this once a reference has been left alone for a moment; this is for the
+        tests and the tools, which do not wait for it. True if how its levels move is known
+        when this returns.
     */
     bool measureReference();
 
@@ -188,6 +221,13 @@ public:
     */
     static juce::String pack (const DynamicsData&);
     static DynamicsData unpack (const juce::String&);
+
+    /** The stereo match as it is saved beside that, under a name of its own: nothing, for one
+        that neither is valid nor has a note to keep. And back: none unless the text holds
+        exactly a stereo match, with every number where the solver could have put it.
+    */
+    static juce::String packStereo (const dsp::StereoSolution&);
+    static dsp::StereoSolution unpackStereo (const juce::String&);
 
     /** How much of my mix has to have sounded before a dynamics match can be made, in seconds. */
     static constexpr double minimumSeconds = 10.0;
@@ -230,14 +270,14 @@ private:
     bool forget (DynamicsView::Note, const juce::String& hash, reference::Region);  // with dataLock held; true if a match went
     void showData();                            // with dataLock held
 
-    static dsp::ReferenceDynamics measure (const ReferenceTake&, const std::function<bool()>& shouldStop);
+    static ReferenceMeasures measure (const ReferenceTake&, bool withDynamics, const std::function<bool()>& shouldStop);
     bool readMine (const Job&, double rate, dsp::SeriesWriter& fir, dsp::SeriesWriter& tree);
 
     BandEngine& engine;
     CaptureBuffer& capture;
     std::function<ToneState()> readTone;
     std::function<ReferenceTake()> readReference;
-    std::function<void (const ReferenceTake&, const dsp::ReferenceDynamics&)> keepReference;
+    std::function<void (const ReferenceTake&, const ReferenceMeasures&)> keepReference;
 
     // One piece of work at a time, on the module's thread or on a caller of update(): held from
     // a job's first step to its last, and while a program is made and given. Taken before

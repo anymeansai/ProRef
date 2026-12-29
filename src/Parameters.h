@@ -30,6 +30,10 @@ namespace id
     // The dynamics match (the Dynamics module).
     inline constexpr const char* dynamicsAmount = "dynamicsAmount"; // how much of the solved dynamics, percent
     inline constexpr const char* dynamicsOn = "dynamicsOn";     // the module's power button
+
+    // The stereo match (the Stereo module).
+    inline constexpr const char* stereoAmount = "stereoAmount"; // how much of each band's side gain, percent of its dB
+    inline constexpr const char* stereoOn = "stereoOn";         // the module's power button
 }
 
 namespace range
@@ -44,6 +48,9 @@ namespace range
 
     /** The Amount of the dynamics match, in percent: gentle until it is turned up. */
     inline constexpr float dynamicsAmountDefault = 40.0f;
+
+    /** The Amount of the stereo match, in percent: half of each band's side gain, in dB. */
+    inline constexpr float stereoAmountDefault = 50.0f;
 
     /** The action region's ends, in Hz, and the closest they come to each other, in octaves. */
     inline constexpr float regionMin = 20.0f, regionMax = 20000.0f;

@@ -94,7 +94,7 @@ public:
     juce::AudioProcessorValueTreeState& getState() noexcept { return state; }
 
     /** The version written into every saved state, and the newest one this build reads. */
-    static constexpr int stateVersion = 2;
+    static constexpr int stateVersion = 3;
 
     /** The activation this plug-in waits for, or nullptr if it needs none. */
     const std::shared_ptr<licensing::Activation>& getActivation() const noexcept { return activation; }
@@ -158,10 +158,11 @@ public:
 
     /** How long a session being saved waits for the dynamics of a press of MATCH that are
         still being solved, in milliseconds. A host saves from its message thread, and its
-        window stands still for as long. The solve of a minute of my mix at 44.1 or 48 kHz
-        ends within this on the machines the plug-in is measured on; a longer one (a higher
-        rate, a busy machine) is saved as the EQ alone, and the host is told once more when
-        the dynamics are there.
+        window stands still for as long. Measured on the build machine, with the stereo
+        match solved in the same job: a minute of my mix at 48 kHz takes 1.3 s once the
+        reference has been measured, and 1.5 s where the press has that to do as well. A
+        longer solve (a higher rate, a busy machine) is saved as the EQ alone, and the host
+        is told once more when the dynamics and the stereo match are there.
     */
     static constexpr int saveWaitMs = 1500;
 
@@ -204,6 +205,8 @@ private:
     std::atomic<float>* latencyMode = nullptr;
     std::atomic<float>* dynamicsAmount = nullptr;
     std::atomic<float>* dynamicsOn = nullptr;
+    std::atomic<float>* stereoAmount = nullptr;
+    std::atomic<float>* stereoOn = nullptr;
 
     reference::ReferencePlayer player;                  // before the library, which feeds it
     reference::ReferenceLibrary references { player };

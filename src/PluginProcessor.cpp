@@ -30,6 +30,10 @@ namespace
     constexpr const char* dynamicsRegionEnd = "regionEnd";
     constexpr const char* dynamicsSeconds = "seconds";
     constexpr const char* dynamicsPacked = "data";
+    constexpr const char* dynamicsStereo = "stereo";            // the stereo match of the same press
+
+    // What the parameter state keeps one of for each parameter.
+    constexpr const char* parameterTag = "PARAM";
 
     juce::String spectrumToText (const dsp::GridSpectrum& spectrum)
     {
@@ -95,11 +99,16 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
                     take.region = slot.region;
                     take.audio = slot.audio;
                     take.dynamics = slot.dynamics;
+                    take.stereo = slot.stereo;
                     return take;
                 },
-                [this] (const engine::ReferenceTake& take, const dsp::ReferenceDynamics& measured)
+                [this] (const engine::ReferenceTake& take, const engine::ReferenceMeasures& measured)
                 {
-                    references.setDynamics (take.slot, take.hash, take.region, measured);
+                    // (Dynamics that the slot kept already are not written again.)
+                    if (measured.hasDynamics)
+                        references.setDynamics (take.slot, take.hash, take.region, measured.dynamics);
+
+                    references.setStereo (take.slot, take.hash, take.region, measured.stereo);
                 })
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (state.getParameter (params::id::bypass));
@@ -123,6 +132,10 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
     dynamicsAmount = state.getRawParameterValue (params::id::dynamicsAmount);
     dynamicsOn = state.getRawParameterValue (params::id::dynamicsOn);
     jassert (dynamicsAmount != nullptr && dynamicsOn != nullptr);
+
+    stereoAmount = state.getRawParameterValue (params::id::stereoAmount);
+    stereoOn = state.getRawParameterValue (params::id::stereoOn);
+    jassert (stereoAmount != nullptr && stereoOn != nullptr);
 
     // The host is told of a new latency from the message thread, whichever thread saw the change.
     tone.onLatencyModeChange = [this] { triggerAsyncUpdate(); };
@@ -168,6 +181,14 @@ engine::BandControls Processor::readBandControls() const noexcept
     engine::BandControls controls;
     controls.dynamicsAmount = dynamicsAmount->load (std::memory_order_relaxed) * 0.01f;
     controls.dynamicsOn = dynamicsOn->load (std::memory_order_relaxed) > 0.5f;
+
+    // A Stereo Amount or key that holds no number is no setting to go by: the stereo match is
+    // then off, whatever the other of the two says.
+    const auto amount = stereoAmount->load (std::memory_order_relaxed);
+    const auto key = stereoOn->load (std::memory_order_relaxed);
+    const auto numbers = std::isfinite (amount) && std::isfinite (key);
+    controls.stereoAmount = numbers ? amount * 0.01f : 0.0f;
+    controls.stereoOn = numbers && key > 0.5f;
     return controls;
 }
 
@@ -504,12 +525,13 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
     // MATCH was pressed and its dynamics are still being solved: the EQ is the new reference's
     // already, and the dynamics held are the old one's or none. What is saved is what was
     // pressed, so the solve is waited for, but no longer than a host's message thread may be
-    // kept (saveWaitMs): a solve of a minute of my mix takes a second at 48 kHz, three at
-    // 192 kHz, and more on a busy machine. Past that the EQ is saved alone, and the host is
-    // told again when the dynamics are there (onDataChange), as after any press. A bounce
-    // waits for the whole solve in any case, and so does a save made during one. (A solve
-    // whose reference is still being read from its file is not waited for: nobody knows how
-    // long that takes. See getDataForState.)
+    // kept (saveWaitMs): a solve of a minute of my mix, the stereo match with it, was measured
+    // at 1.3 s at 48 kHz, 2.2 s at 96 kHz and 4.5 to 5 s at 192 kHz, and takes longer on a
+    // busy machine or where the reference is still to be measured. Past that the EQ is saved
+    // alone, and the host is told again when the answer is there (onDataChange), as after any
+    // press. A bounce waits for the whole solve in any case, and so does a save made during
+    // one. (A solve whose reference is still being read from its file is not waited for:
+    // nobody knows how long that takes. See getDataForState.)
     if (dynamics.getView().solving)
     {
         if (isNonRealtime())
@@ -556,6 +578,11 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
             dynamicsXml->setAttribute (dynamicsRegionEnd, solved.region.end);
             dynamicsXml->setAttribute (dynamicsSeconds, solved.mineSeconds);
             dynamicsXml->setAttribute (dynamicsPacked, engine::DynamicsMatch::pack (solved));
+
+            // The stereo match of the same press, under a name of its own. Also where all it
+            // holds is the note that says why there is none: a session opened again says so still.
+            if (const auto stereo = engine::DynamicsMatch::packStereo (solved.stereo); stereo.isNotEmpty())
+                dynamicsXml->setAttribute (dynamicsStereo, stereo);
         }
 
         copyXmlToBinary (*xml, destData);
@@ -574,14 +601,6 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
         for (auto* child : xml->getChildIterator())
             if (child->hasAttribute ("value") && ! std::isfinite (child->getDoubleAttribute ("value")))
                 child->removeAttribute ("value");
-
-        // A state saved before a parameter existed does not mention it, and a parameter that
-        // is not mentioned would stay wherever it happens to be. Give it an entry without a
-        // value, so that it loads at its default as well.
-        for (auto* parameter : getParameters())
-            if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
-                if (xml->getChildByAttribute ("id", withId->paramID) == nullptr)
-                    xml->createNewChildElement ("PARAM")->setAttribute ("id", withId->paramID);
 
         // The references are the library's, not parameters: they are taken out before the rest
         // goes to the parameter state. A state without any (the shell's) clears them.
@@ -623,8 +642,36 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
             solved.referenceHash = dynamicsXml->getStringAttribute (dynamicsHash).substring (0, 64);
             solved.region = { finite (dynamicsRegionStart, reference::maximumReferenceSeconds), finite (dynamicsRegionEnd, reference::maximumReferenceSeconds) };
             solved.mineSeconds = finite (dynamicsSeconds, 3600.0);
+
+            // The stereo match is read only beside dynamics that are whole: the window's
+            // "matched" and CLEAR MATCH go by the dynamics. One that is damaged is none, and
+            // costs nothing else. A session saved before there was a stereo match has none.
+            if (solved.valid)
+                solved.stereo = engine::DynamicsMatch::unpackStereo (dynamicsXml->getStringAttribute (dynamicsStereo));
+
             xml->removeChildElement (dynamicsXml, true);
         }
+
+        // Whatever else the state holds is not this build's to keep: what a later build saved
+        // would be carried along half understood, and saved again as if it still held. Only
+        // the parameters go on. (The tag to the letter: hasTagName() takes "param" for it.)
+        for (auto* child = xml->getFirstChildElement(); child != nullptr;)
+        {
+            auto* next = child->getNextElement();
+
+            if (child->getTagName() != parameterTag)
+                xml->removeChildElement (child, true);
+
+            child = next;
+        }
+
+        // A state saved before a parameter existed does not mention it, and a parameter that
+        // is not mentioned would stay wherever it happens to be. Give it an entry without a
+        // value, so that it loads at its default as well.
+        for (auto* parameter : getParameters())
+            if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
+                if (xml->getChildByAttribute ("id", withId->paramID) == nullptr)
+                    xml->createNewChildElement (parameterTag)->setAttribute ("id", withId->paramID);
 
         references.fromState (referencesTree);
         state.replaceState (juce::ValueTree::fromXml (*xml));

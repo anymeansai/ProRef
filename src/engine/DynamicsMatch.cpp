@@ -111,6 +111,27 @@ namespace
         return anchors;
     }
 
+    /** The side gains as the band engine takes them, [band][split], where the solver's answer has
+        [split][band]. No stereo half at all where the answer is that nothing is to be done:
+        the band engine would take one of all zeros for none anyway, and what the view says
+        (StereoView::matched) is then what is played.
+    */
+    dsp::StereoProgram stereoProgramOf (const dsp::StereoSolution& solution)
+    {
+        dsp::StereoProgram program;
+
+        if (! solution.valid || ! solution.atWork())
+            return program;
+
+        program.valid = true;
+
+        for (size_t split = 0; split < solution.bands.size(); ++split)
+            for (size_t band = 0; band < solution.bands[split].size(); ++band)
+                program.sideDb[band][split] = solution.bands[split][band].sideDb;
+
+        return program;
+    }
+
     /** Lets go of my mix when a job is over, whichever way it ends, unless that was done before. */
     struct HeldCapture
     {
@@ -269,11 +290,35 @@ DynamicsData DynamicsMatch::unpack (const juce::String& text)
     return data.valid ? data : DynamicsData {};
 }
 
+juce::String DynamicsMatch::packStereo (const dsp::StereoSolution& stereo)
+{
+    // What never was a stereo match is nothing: it does not come back as one of all zeros.
+    if (! stereo.valid && stereo.note == dsp::StereoNote::none)
+        return {};
+
+    dsp::PackedWriter writer (static_cast<size_t> (dsp::packedStereoBytes) / 2);
+    dsp::packStereo (stereo, writer);
+    return juce::MemoryBlock (writer.getBytes().data(), writer.getBytes().size()).toBase64Encoding();
+}
+
+dsp::StereoSolution DynamicsMatch::unpackStereo (const juce::String& text)
+{
+    juce::MemoryBlock block;
+    dsp::StereoSolution stereo;
+
+    if (! block.fromBase64Encoding (text))
+        return {};
+
+    // (dsp::unpackStereo looks at every number: the gains read here go to the audio thread.)
+    dsp::PackedReader reader (block.getData(), block.getSize());
+    return dsp::unpackStereo (reader, stereo) ? stereo : dsp::StereoSolution {};
+}
+
 //==============================================================================
 DynamicsMatch::DynamicsMatch (BandEngine& engineToFeed, CaptureBuffer& captureToRead,
                               std::function<ToneState()> toneReader,
                               std::function<ReferenceTake()> referenceReader,
-                              std::function<void (const ReferenceTake&, const dsp::ReferenceDynamics&)> referenceKeeper)
+                              std::function<void (const ReferenceTake&, const ReferenceMeasures&)> referenceKeeper)
     : juce::Thread ("ProRef dynamics"),
       engine (engineToFeed),
       capture (captureToRead),
@@ -360,6 +405,19 @@ void DynamicsMatch::showData()
     view.matched = data.valid;
     view.bands = data.bands;
     view.referenceName = data.valid ? data.referenceName : juce::String();
+
+    // The stereo match of the same press. "Matched" is said of what the band engine is given
+    // (see stereoProgramOf): an answer of all zeros is no match to play, and its note and its
+    // bands say why.
+    view.stereo = {};
+
+    if (data.valid)
+    {
+        view.stereo.matched = data.stereo.valid && data.stereo.atWork();
+        view.stereo.note = data.stereo.note;
+        view.stereo.bands = data.stereo.bands;
+    }
+
     ++view.revision;
 }
 
@@ -445,6 +503,11 @@ void DynamicsMatch::setData (const DynamicsData& newData)
     {
         const juce::ScopedLock sl (dataLock);
         cancel (dropped);
+
+        // A stereo match stands beside its dynamics or not at all: the window's "matched" and
+        // CLEAR MATCH go by the dynamics, and one left alone would play with nothing to show
+        // or clear it.
+        jassert (newData.valid || ! (newData.stereo.valid || newData.stereo.note != dsp::StereoNote::none));
         data = newData.valid ? newData : DynamicsData {};
         ++dataSerial;
         view.note = Note::none;
@@ -534,13 +597,15 @@ bool DynamicsMatch::measureReference()
 
     const auto take = readReference();
 
-    if (take.dynamics.valid)
+    if (take.dynamics.valid && take.stereo.valid)
         return true;
 
+    // (Without the file in memory nothing can be measured: dynamics that were kept by a
+    // session saved before there was a stereo match are known all the same.)
     if (take.audio == nullptr)
-        return false;
+        return take.dynamics.valid;
 
-    keepReference (take, measure (take, nullptr));
+    keepReference (take, measure (take, ! take.dynamics.valid, nullptr));
     return readReference().dynamics.valid;
 }
 
@@ -566,27 +631,49 @@ void DynamicsMatch::run()
 }
 
 //==============================================================================
-dsp::ReferenceDynamics DynamicsMatch::measure (const ReferenceTake& take, const std::function<bool()>& shouldStop)
+ReferenceMeasures DynamicsMatch::measure (const ReferenceTake& take, bool withDynamics, const std::function<bool()>& shouldStop)
 {
-    // The region as it is in memory, through the linear-phase bands, with nothing done to it.
+    // The region as it is in memory, with nothing done to it, in one pass through the bands of
+    // both splits: how its levels move is read from the linear-phase bands, how wide it is from
+    // both, since the two splits cut the bands a little differently.
     const auto& audio = *take.audio;
     const auto range = audio.samplesOf (take.region);
     const auto* left = audio.getChannel (0);
     const auto* right = audio.getChannel (1);
+    const auto seconds = static_cast<double> (range.second - range.first) / audio.getSampleRate();
 
-    auto writer = std::make_unique<dsp::SeriesWriter>();
-    writer->prepare (audio.getSampleRate(), static_cast<double> (range.second - range.first) / audio.getSampleRate(), dsp::SeriesWriter::Split::fir);
+    auto fir = std::make_unique<dsp::SeriesWriter>();
+    auto tree = std::make_unique<dsp::SeriesWriter>();
+    fir->prepare (audio.getSampleRate(), seconds, dsp::SeriesWriter::Split::fir, dsp::StereoWanted::sums);
+    tree->prepare (audio.getSampleRate(), seconds, dsp::SeriesWriter::Split::tree, dsp::StereoWanted::sums);
 
     for (int start = range.first; start < range.second; start += CaptureBuffer::maxRead)
     {
         if (shouldStop != nullptr && shouldStop())
             return {};
 
-        writer->push (left + start, right + start, std::min (CaptureBuffer::maxRead, range.second - start));
+        const auto count = std::min (CaptureBuffer::maxRead, range.second - start);
+        fir->push (left + start, right + start, count);
+        tree->push (left + start, right + start, count);
     }
 
-    writer->finish();
-    return dsp::measureReference (writer->series);
+    fir->finish();
+    tree->finish();
+
+    // (dsp::measureReferenceStereo marks what it gives as valid: by that the callers tell a
+    // pass that ran to its end from one that was stopped.)
+    ReferenceMeasures measured;
+    measured.hasDynamics = withDynamics;
+
+    if (withDynamics)
+        measured.dynamics = dsp::measureReference (fir->series);
+
+    const auto firCells = dsp::countedCells (fir->series);
+    const auto treeCells = dsp::countedCells (tree->series, fir->series);
+    measured.stereo = dsp::measureReferenceStereo (dsp::measureStereo (fir->stereo, firCells, fir->series.cellRate),
+                                                   dsp::measureStereo (tree->stereo, treeCells, tree->series.cellRate),
+                                                   fir->stereo.input);
+    return measured;
 }
 
 void DynamicsMatch::measureAhead()
@@ -600,7 +687,9 @@ void DynamicsMatch::measureAhead()
     watchedHash = take.hash;
     watchedRegion = take.region;
 
-    if (take.audio == nullptr || take.dynamics.valid)
+    // (A slot of a session saved before there was a stereo match has its dynamics and no
+    // width: the width is measured then, and the dynamics stay as they are kept.)
+    if (take.audio == nullptr || (take.dynamics.valid && take.stereo.valid))
     {
         watchedPolls = 0;
         return;
@@ -616,7 +705,7 @@ void DynamicsMatch::measureAhead()
     // the reference is still there.
     const auto serial = cancelSerial.load();
 
-    const auto measured = measure (take, [this, &take, serial]
+    const auto measured = measure (take, ! take.dynamics.valid, [this, &take, serial]
     {
         if (threadShouldExit() || waiting.load() > 0 || cancelSerial.load() != serial)
             return true;
@@ -632,7 +721,7 @@ void DynamicsMatch::measureAhead()
         return now.slot != take.slot || now.hash != take.hash || now.region != take.region || now.audio != take.audio;
     });
 
-    if (measured.valid)
+    if (measured.stereo.valid)
         keepReference (take, measured);
 }
 
@@ -642,8 +731,10 @@ bool DynamicsMatch::readMine (const Job& job, double rate, dsp::SeriesWriter& fi
     const auto count = job.hold.count;
     const auto seconds = static_cast<double> (count) / rate;
 
-    fir.prepare (rate, seconds, dsp::SeriesWriter::Split::fir);
-    tree.prepare (rate, seconds, dsp::SeriesWriter::Split::tree);
+    // (With each band's sums of mid and side, and the cross sums between the bands: what the
+    // stereo match of the same press is solved from.)
+    fir.prepare (rate, seconds, dsp::SeriesWriter::Split::fir, dsp::StereoWanted::sumsAndCross);
+    tree.prepare (rate, seconds, dsp::SeriesWriter::Split::tree, dsp::StereoWanted::sumsAndCross);
 
     // The bands come after the EQ: they are given my mix as the EQ of the press makes it. The
     // linear-phase EQ, whichever latency mode plays: the two are the same in level, and this
@@ -754,27 +845,36 @@ bool DynamicsMatch::runJob()
         return true;
     }
 
-    // How its levels move: as measured before, or measured now, or not to be had.
+    // How its levels move and how wide it is: as measured before, or measured now in one pass,
+    // or not to be had.
     auto reference = take.dynamics;
+    auto referenceStereo = take.stereo;
+    auto stereoNeedsTheFile = false;
 
-    if (! reference.valid)
+    if (! reference.valid || ! referenceStereo.valid)
     {
         if (take.audio != nullptr)
         {
-            reference = measure (take, stop);
+            // (Dynamics that are kept stay as they are kept: the width alone is measured.)
+            const auto measured = measure (take, ! reference.valid, stop);
 
-            if (! reference.valid)
+            if (! measured.stereo.valid)
             {
                 abandon (job);
                 return true;
             }
 
-            keepReference (take, reference);
+            keepReference (take, measured);
+            referenceStereo = measured.stereo;
+
+            if (measured.hasDynamics)
+                reference = measured.dynamics;
         }
         else if (take.loading)
         {
             // Its file is still being read. The job waits for that, with my mix held: it is
-            // tried again at the thread's next poll. (A caller of update() does not wait.)
+            // tried again at the thread's next poll. (A caller of update() does not wait.) So
+            // does a job that lacks the width alone: both halves then come together.
             auto waits = false;
 
             {
@@ -795,10 +895,17 @@ bool DynamicsMatch::runJob()
 
             return true;
         }
-        else
+        else if (! reference.valid)
         {
             fail (job, Note::needsReferenceAudio);
             return true;
+        }
+        else
+        {
+            // The file is gone, and how wide it is has not been measured (a session saved before
+            // there was a stereo match): the dynamics are matched, and the stereo match says
+            // what it lacks.
+            stereoNeedsTheFile = true;
         }
     }
 
@@ -832,6 +939,24 @@ bool DynamicsMatch::runJob()
         return true;
     }
 
+    // The stereo match, from the same reading of my mix: how wide each band is over the
+    // stretches that count for the dynamics, and the side gains with which what comes out
+    // reads as the reference does.
+    dsp::StereoSolution stereo;
+
+    if (stereoNeedsTheFile)
+    {
+        stereo.note = dsp::StereoNote::needsTheFile;
+    }
+    else
+    {
+        const auto firCells = dsp::countedCells (fir->series);
+        const auto treeCells = dsp::countedCells (tree->series, fir->series);
+        stereo = dsp::solveStereo (dsp::measureStereo (fir->stereo, firCells, fir->series.cellRate),
+                                   dsp::measureStereo (tree->stereo, treeCells, tree->series.cellRate),
+                                   referenceStereo);
+    }
+
     DynamicsData solved;
     solved.valid = true;
     solved.eqShift = eqShiftOf (job.tone);
@@ -860,6 +985,12 @@ bool DynamicsMatch::runJob()
             band.seconds = 0.0f;
     }
 
+    // The same for the stereo match. An answer that a session could not hold is not kept at
+    // all: none is shown, none is played and none is saved.
+    solved.stereo = unpackStereo (packStereo (stereo));
+    jassert (solved.stereo.valid == stereo.valid && solved.stereo.note == stereo.note);
+
+    // Both halves are kept at once, or neither: a press that was cancelled leaves nothing.
     {
         const juce::ScopedLock sl (dataLock);
 
@@ -928,7 +1059,7 @@ void DynamicsMatch::giveProgram()
 
     if (! copy.valid)
     {
-        engine.giveDynamics (nullptr);
+        engine.give (nullptr);
         given = {};
         given.anything = true;
         given.dataSerial = serial;
@@ -951,18 +1082,21 @@ void DynamicsMatch::giveProgram()
     if (sameMatch && given.anchors == anchors)
         return;
 
-    auto program = std::make_unique<dsp::DynamicsProgram>();
-    program->valid = true;
+    // One program with both halves of the press, from the one read of the match above: they
+    // arrive together and take over together.
+    auto program = std::make_unique<dsp::EngineProgram>();
+    program->dynamics.valid = true;
 
-    for (size_t b = 0; b < program->bands.size(); ++b)
+    for (size_t b = 0; b < program->dynamics.bands.size(); ++b)
     {
-        program->bands[b] = copy.bands[b].program;
+        program->dynamics.bands[b] = copy.bands[b].program;
 
         for (size_t m = 0; m < 2; ++m)
-            program->bands[b].anchorDb[m] = static_cast<float> (anchors[b][m]) / static_cast<float> (perDb);
+            program->dynamics.bands[b].anchorDb[m] = static_cast<float> (anchors[b][m]) / static_cast<float> (perDb);
     }
 
-    engine.giveDynamics (std::move (program));
+    program->stereo = stereoProgramOf (copy.stereo);
+    engine.give (std::move (program));
     given.anything = true;
     given.valid = true;
     given.dataSerial = serial;

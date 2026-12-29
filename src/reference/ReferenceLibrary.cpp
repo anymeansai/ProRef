@@ -28,6 +28,7 @@ namespace
     const juce::Identifier dynamicsId { "dynamics" };
     const juce::Identifier dynamicsStartId { "dynamicsStart" };
     const juce::Identifier dynamicsEndId { "dynamicsEnd" };
+    const juce::Identifier stereoId { "stereo" };
 
     // A region's dynamics as they are saved. Per band: its 201 levels in hundredths of a decibel,
     // the contrast in thousandths, the seconds in tenths and whether it is thin.
@@ -175,6 +176,28 @@ dsp::ReferenceDynamics ReferenceLibrary::unpackDynamics (const juce::String& tex
     return dynamics;
 }
 
+juce::String ReferenceLibrary::packStereo (const dsp::ReferenceStereo& stereo)
+{
+    if (! stereo.valid)
+        return {};
+
+    dsp::PackedWriter writer (static_cast<size_t> (dsp::packedReferenceStereoBytes) / 2);
+    dsp::packReferenceStereo (stereo, writer);
+    return juce::MemoryBlock (writer.getBytes().data(), writer.getBytes().size()).toBase64Encoding();
+}
+
+dsp::ReferenceStereo ReferenceLibrary::unpackStereo (const juce::String& text)
+{
+    juce::MemoryBlock block;
+    dsp::ReferenceStereo stereo;
+
+    if (! block.fromBase64Encoding (text))
+        return {};
+
+    dsp::PackedReader reader (block.getData(), block.getSize());
+    return dsp::unpackReferenceStereo (reader, stereo) ? stereo : dsp::ReferenceStereo {};
+}
+
 ReferenceLibrary::ReferenceLibrary (ReferencePlayer& playerToFeed)
     : juce::Thread ("ProRef reference loader"), player (playerToFeed)
 {
@@ -288,7 +311,10 @@ ReferenceLibrary::DynamicsTake ReferenceLibrary::getDynamicsTake() const
 
     // What was measured of another region says nothing about this one.
     if (s.dynamics.valid && sameRegion (s.dynamicsRegion, s.region))
+    {
         take.dynamics = s.dynamics;
+        take.stereo = s.stereo;
+    }
 
     return take;
 }
@@ -312,8 +338,35 @@ bool ReferenceLibrary::setDynamics (int slot, const juce::String& hash, Region r
         if (s.status == Status::empty || s.hash != hash)
             return false;
 
+        // A width that was kept for another region does not stay beside these.
+        if (! (s.dynamics.valid && sameRegion (s.dynamicsRegion, region)))
+            s.stereo = {};
+
         s.dynamics = asSaved.valid ? asSaved : dynamics;
         s.dynamicsRegion = region;
+    }
+
+    sendChangeMessage();
+    return true;
+}
+
+bool ReferenceLibrary::setStereo (int slot, const juce::String& hash, Region region, const dsp::ReferenceStereo& stereo)
+{
+    if (! validSlot (slot))
+        return false;
+
+    // As with the dynamics: what is kept is what a session saves and loads again.
+    const auto asSaved = unpackStereo (packStereo (stereo));
+    jassert (asSaved.valid == stereo.valid);
+
+    {
+        const juce::ScopedLock sl (lock);
+        auto& s = slots[static_cast<size_t> (slot)];
+
+        if (s.status == Status::empty || s.hash != hash || ! s.dynamics.valid || ! sameRegion (s.dynamicsRegion, region))
+            return false;
+
+        s.stereo = asSaved;
     }
 
     sendChangeMessage();
@@ -482,6 +535,7 @@ void ReferenceLibrary::run()
                 if (result.hash != s.hash)
                 {
                     s.dynamics = {};
+                    s.stereo = {};
                     s.dynamicsRegion = {};
                 }
 
@@ -564,6 +618,10 @@ juce::ValueTree ReferenceLibrary::toState() const
             slot.setProperty (dynamicsId, packDynamics (s.dynamics), nullptr);
             slot.setProperty (dynamicsStartId, s.dynamicsRegion.start, nullptr);
             slot.setProperty (dynamicsEndId, s.dynamicsRegion.end, nullptr);
+
+            // And how wide it is, under a name of its own: the dynamics' text stays what it was.
+            if (s.stereo.valid)
+                slot.setProperty (stereoId, packStereo (s.stereo), nullptr);
         }
 
         tree.appendChild (slot, nullptr);
@@ -635,6 +693,10 @@ void ReferenceLibrary::fromState (const juce::ValueTree& tree)
                 {
                     s.dynamics = dynamics;
                     s.dynamicsRegion = measured;
+
+                    // The same for the width, which is of that region too: a session saved
+                    // before there was a stereo match has none, and neither has a damaged one.
+                    s.stereo = unpackStereo (child.getProperty (stereoId).toString());
                 }
 
                 s.status = s.file.existsAsFile() ? Status::ready : Status::offline;
