@@ -13,14 +13,17 @@
 #include "activation/Support.h"
 #include "dsp/PhaseLab.h"
 #include "dsp/Signals.h"
+#include "dsp/Width.h"
 #include "processor/PlugIn.h"
 #include "processor/SessionOfM4.h"
 #include "reference/Files.h"
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
+#include "dsp/Loudness.h"
 #include "engine/DynamicsMatch.h"
 #include "engine/PhaseStage.h"
+#include "ui/ReferencingPanel.h"
 
 #include <algorithm>
 #include <array>
@@ -290,6 +293,15 @@ namespace
             CHECK (! processor.isLocked());
         }
 
+        void deactivate()
+        {
+            transport->push (activationtest::deactivatedReply());
+            const auto answered = std::make_shared<bool> (false);
+            CHECK (! activation->deactivate ([answered] (const licensing::Result&) { *answered = true; }).has_value());
+            CHECK (activationtest::pumpUntil ([answered] { return *answered; }));
+            CHECK (processor.isLocked());
+        }
+
         activationtest::ScratchFolder scratch;
         std::shared_ptr<activationtest::FakeTransport> transport;
         std::shared_ptr<licensing::Activation> activation;
@@ -517,6 +529,41 @@ PROREF_TEST (damagedPhaseValuesNeverReachTheModule)
             CHECK_MSG (sameBits (throughPlugIn (p, input), delayedBy (input, late)), id << " is " << bad);
         }
     }
+}
+
+PROREF_TEST (aMatchWhosePhaseSettingCannotBeReadIsKept)
+{
+    // The Phase setting a saved match was made for, with something else in it than a number from 0
+    // to 100: the match is there, whole, and what it was made for is not known. It is saved again
+    // as not known. (A session without one was made with no phase repair: sessionOfM4OpensWithPhaseOff.)
+    const auto old = sessionOfM4();
+    const auto packed = old->getChildByName ("Dynamics")->getStringAttribute ("data");
+
+    struct Case { const char* saved; float read; };
+
+    for (const auto& c : { Case { "nan", -1.0f }, Case { "-1", -1.0f }, Case { "-0.0", -1.0f }, Case { "500", -1.0f }, Case { "100.1", -1.0f },
+                           Case { "seventy", -1.0f }, Case { "", -1.0f }, Case { ".", -1.0f }, Case { "7.0.0", -1.0f }, Case { "70 %", -1.0f },
+                           Case { "1e1", -1.0f }, Case { "inf", -1.0f }, Case { "unknown", -1.0f },
+                           Case { "0", 0.0f }, Case { "100", 100.0f }, Case { "70.0", 70.0f }, Case { "33.3", 33.3f } })
+    {
+        auto xml = std::make_unique<juce::XmlElement> (*old);
+        xml->getChildByName ("Dynamics")->setAttribute ("phase", c.saved);
+        const auto p = restored (*xml);
+        const auto view = p->getDynamics().getView();
+        const auto data = p->getDynamics().getData();
+        CHECK_MSG (view.matched && data.valid && view.stereo.matched && engine::DynamicsMatch::pack (data) == packed, "phase '" << c.saved << "': the match is not kept");
+        CHECK_MSG (std::abs (view.phasePercent - c.read) < 1.0e-5f && std::abs (data.phasePercent - c.read) < 1.0e-5f, "phase '" << c.saved << "' is read as " << view.phasePercent);
+
+        // Saved again and opened again, it says the same.
+        const auto state = saved (*p);
+        const auto again = xmlOf (state);
+        CHECK (again != nullptr && again->getChildByName ("Dynamics") != nullptr);
+        const auto q = restored (*again);
+        CHECK_MSG (std::abs (q->getDynamics().getView().phasePercent - c.read) < 1.0e-5f, "phase '" << c.saved << "', saved again");
+        CHECK (saved (*q) == state);
+    }
+
+    CHECK_NEAR (engine::DynamicsMatch::phaseNotKnown, -1.0, 0.0);
 }
 
 //==============================================================================
@@ -1030,6 +1077,123 @@ PROREF_TEST (lockedPlugInIsAsLateAsAnUnlockedOneWithPhase)
     }
 }
 
+PROREF_TEST (lockedPlugInNeverFallsSilentAroundAModeChange)
+{
+    // Not activated, and the latency mode goes from Low latency to Mastering while the song plays:
+    // the song jumps back as each part of the chain comes to be late, and plays all the time.
+    // (Noise in every sample: a sample that is nothing is one that was not kept.) The same where
+    // the plug-in is deactivated while the phase repair still fills after such a change.
+    const auto input = measure::programNoise (2 * 48000, 21);
+    const auto session = stateOf (*sessionOfM4());
+    const auto longestSilence = [] (const signals::Stereo& s, int from)
+    {
+        int longest = 0, run = 0;
+
+        for (auto n = static_cast<size_t> (from); n < s.left.size(); ++n)
+        {
+            run = std::abs (s.left[n]) > 0.0f || std::abs (s.right[n]) > 0.0f ? 0 : run + 1;
+            longest = std::max (longest, run);
+        }
+
+        return longest;
+    };
+
+    static constexpr int change = 48000 / 512 * 512;
+
+    for (const auto matched : { false, true })
+    {
+        // `lockAfter`: how long after the change the lock falls, in blocks of 512 (0: locked all along).
+        for (const auto lockAfter : { 0, 1, 3, 11 })
+        {
+            Locked locked;
+            auto& p = locked.processor;
+
+            if (matched)
+                p.setStateInformation (session.getData(), static_cast<int> (session.getSize()));
+
+            setLowLatency (p, true);
+            prepare (p);
+            settle (p);
+
+            if (lockAfter > 0)
+                locked.activate();
+
+            settle (p);
+            Player player (p, input, 512);
+
+            while (player.position() < change)
+                player.block();
+
+            setLowLatency (p, false);
+
+            for (int i = 0; i < lockAfter; ++i)
+                player.block();
+
+            if (lockAfter > 0)
+                locked.deactivate();
+
+            const auto from = player.position();
+            player.play (0.8);
+            const auto* what = lockAfter == 0 ? "locked all along" : "deactivated after the change";
+            CHECK_MSG (p.isLocked() && p.getLatencySamples() == late, what);
+            const auto silent = longestSilence (player.output, change);
+            CHECK_MSG (silent == 0, what << " (" << lockAfter << " blocks, " << (matched ? "a match" : "no match") << "): silent for " << silent << " samples");
+
+            // As late as the host was told, from when the EQ and the bands have passed on what the
+            // phase repair's delay gave them.
+            CHECK_MSG (sameBits (player.output, from + restLate, delayedBy (input, late), from + restLate, player.position() - from - restLate), what);
+        }
+    }
+}
+
+PROREF_TEST (nothingFromBeforeAResetIsHeardAfterIt)
+{
+    // The delays are kept up in every latency mode, locked or not, and what they hold ends with the
+    // host's reset: a song that starts again somewhere else starts with nothing of where it was.
+    // Silence after the reset comes out as silence, whatever mode it was played in and goes on in.
+    const auto played = measure::programNoise (48000, 23);
+    const auto nothing = silence (48000);
+    const auto session = stateOf (*sessionOfM4());
+
+    for (const auto isLocked : { true, false })
+    {
+        for (const auto matched : { false, true })
+        {
+            for (const auto lowBefore : { false, true })
+            {
+                for (const auto lowAfter : { false, true })
+                {
+                    Locked computer;
+                    auto& p = computer.processor;
+
+                    if (matched)
+                        p.setStateInformation (session.getData(), static_cast<int> (session.getSize()));
+
+                    setPhase (p, 100.0f);
+                    setLowLatency (p, lowBefore);
+                    prepare (p);
+
+                    if (! isLocked)
+                        computer.activate();
+
+                    settle (p);
+                    const auto before = throughPlugIn (p, played);
+                    CHECK (! sameBits (before, nothing));
+
+                    p.reset();
+                    setLowLatency (p, lowAfter);
+                    settle (p);
+                    const auto after = throughPlugIn (p, nothing);
+                    CHECK_MSG (std::all_of (after.left.begin(), after.left.end(), [] (float x) { return x <= 0.0f && x >= 0.0f; })
+                               && std::all_of (after.right.begin(), after.right.end(), [] (float x) { return x <= 0.0f && x >= 0.0f; }),
+                               (isLocked ? "locked" : "activated") << (matched ? ", a match" : ", no match") << ", " << (lowBefore ? "Low latency" : "Mastering")
+                                   << " before the reset and " << (lowAfter ? "Low latency" : "Mastering") << " after it: what was played before is heard");
+                }
+            }
+        }
+    }
+}
+
 PROREF_TEST (activatedPlugInStartsWithItsMatch)
 {
     // Activated, and then stopped and started again, by the host's prepare or its reset: the
@@ -1239,6 +1403,534 @@ PROREF_TEST (prepareWhilePlayingLeavesPhaseSound)
         const auto fault = phaselab::rightInverted (phaselab::mixDown (phaselab::mixParts (96000.0, 3.0)));
         CHECK (allFinite (throughPlugIn (p, fault)));
         CHECK (p.getPhase().activity().correcting);
+    }
+}
+
+//==============================================================================
+// MATCH.
+
+namespace
+{
+    /** Twenty seconds of music whose bands' sides lie 12 dB under their mids, and for a reference
+        the same with each band's side scaled by a known factor: tests/processor/StereoMatchTests.cpp
+        has them for the stereo match alone. Here my mix also comes with its right channel upside
+        down: every band's side then lies 12 dB over its mid.
+    */
+    struct MatchMaterial
+    {
+        MatchMaterial()
+            : sound (width::music (20.0, 7, { -12.0, -12.0, -12.0, -12.0 }, rate)),
+              faulty (phaselab::rightInverted (sound)),
+              reference (width::scaleBandSides (sound, { -6.0, 3.0, -4.0, 5.0 }, width::Split::fir, rate))
+        {
+        }
+
+        signals::Stereo sound, faulty, reference;
+    };
+
+    const MatchMaterial& matchMaterial()
+    {
+        static const MatchMaterial made;
+        return made;
+    }
+
+    /** A plug-in with that reference in its first slot: the EQ and the dynamics off, the stereo match
+        on at 100 %. Its module's own thread is stopped: a press of MATCH is solved
+        when the test says so, by settle(), and not before.
+    */
+    struct MatchSession
+    {
+        explicit MatchSession (bool lowLatency = false, double sampleRate = rate)
+        {
+            const auto file = temp.file ("reference.wav");
+            CHECK (files::write (file, matchMaterial().reference, rate));
+            setParameter (processor, params::id::toneOn, 0.0f);
+            setParameter (processor, params::id::dynamicsOn, 0.0f);
+            setParameter (processor, params::id::stereoAmount, 100.0f);
+            setParameter (processor, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
+            prepare (processor, sampleRate);
+            processor.getDynamics().shutdown();
+            processor.getReferences().load (0, file);
+            CHECK (processor.getReferences().waitUntilLoaded (30000));
+            CHECK (processor.getDynamics().measureReference());
+        }
+
+        /** Plays the signal, with what is queued for the measuring taken after every block. */
+        signals::Stereo hear (const signals::Stereo& input)
+        {
+            auto buffer = toBuffer (input);
+            juce::MidiBuffer midi;
+
+            for (int start = 0; start < buffer.getNumSamples(); start += 512)
+            {
+                juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), 2, start, std::min (512, buffer.getNumSamples() - start));
+                processor.processBlock (block, midi);
+                processor.getAnalysis().drain();
+            }
+
+            return toStereo (buffer);
+        }
+
+        void press()    { CHECK (processor.matchNow() == Processor::MatchOutcome::matched); }
+
+        void match()
+        {
+            press();
+            settle (processor);
+            CHECK (processor.getDynamics().getView().matched && ! processor.getDynamics().getView().solving);
+        }
+
+        engine::DynamicsData data()     { return processor.getDynamics().getData(); }
+
+        /** Each band's side against its mid, of my mix as it leaves the plug-in once everything in
+            it has been at work for six seconds.
+        */
+        width::PerBand widthsOnTheWayOut (const signals::Stereo& input)
+        {
+            constexpr int leadIn = 6 * 48000;
+            const auto latency = processor.getLatencySamples();
+            prepare (processor);
+            settle (processor);
+            auto output = hear (joined (part (input, 0, leadIn), input));
+            correctedToTheEnd = processor.getPhase().activity().correcting;
+            output.append (hear (silence (latency)));
+            return width::bandWidths (part (output, leadIn + latency, input.size()), latency > 0 ? width::Split::fir : width::Split::tree, rate);
+        }
+
+        files::TempFolder temp;
+        Processor processor;
+        bool correctedToTheEnd = false;         // whether the phase repair was still at work as the last of that went in
+    };
+
+    /** The furthest any band's width is from the one the plug-in read of the reference's file. */
+    double furthestFrom (Processor& p, const width::PerBand& widths, size_t split)
+    {
+        const auto wanted = p.getReferences().getSlot (0).stereo;
+        CHECK (wanted.valid);
+        double worst = 0.0;
+
+        for (size_t b = 0; b < widths.size(); ++b)
+            worst = std::max (worst, std::abs (widths[b] - static_cast<double> (wanted.bands[split][b].widthDb)));
+
+        return worst;
+    }
+
+    float largestGain (const dsp::StereoSolution& stereo, size_t split)
+    {
+        float largest = 0.0f;
+
+        for (const auto& band : stereo.bands[split])
+            largest = std::max (largest, std::abs (band.sideDb));
+
+        return largest;
+    }
+
+    bool sameAnswer (const engine::DynamicsData& a, const engine::DynamicsData& b)
+    {
+        return engine::DynamicsMatch::pack (a) == engine::DynamicsMatch::pack (b)
+            && engine::DynamicsMatch::packStereo (a.stereo) == engine::DynamicsMatch::packStereo (b.stereo);
+    }
+}
+
+PROREF_TEST (matchKnowsWhichPhaseItWasMadeFor)
+{
+    // A match keeps the Phase setting that stood when MATCH was pressed, 0 for the key off,
+    // whatever the key and the knob are moved to before the answer is there; and a saved session
+    // gives it back. In Low latency as well: that setting is what Mastering's half was made for.
+    struct Case { bool lowLatency; bool on; float amount; float kept; const char* text; };
+
+    for (const auto& c : { Case { false, false, 70.0f, 0.0f, nullptr }, Case { false, true, 70.0f, 70.0f, "70.0" },
+                           Case { true, true, 40.0f, 40.0f, "40.0" }, Case { false, true, 0.0f, 0.0f, nullptr } })
+    {
+        MatchSession session (c.lowLatency);
+        auto& p = session.processor;
+        setPhase (p, c.amount, c.on);
+        session.hear (part (matchMaterial().faulty, 0, 11 * 48000));
+        CHECK_NEAR (p.getPhaseSetting(), c.kept, 1.0e-4);
+
+        session.press();
+        CHECK (p.getDynamics().getView().solving);
+        setPhase (p, 90.0f, ! c.on);
+        settle (p);
+
+        const auto view = p.getDynamics().getView();
+        CHECK (view.matched && ! view.solving);
+        CHECK_MSG (std::abs (view.phasePercent - c.kept) < 1.0e-4f && std::abs (session.data().phasePercent - c.kept) < 1.0e-4f,
+                   "pressed with the key " << (c.on ? "on" : "off") << " at " << c.amount << " %: the match says " << view.phasePercent);
+
+        const auto xml = xmlOf (saved (p));
+        const auto* dynamics = xml != nullptr ? xml->getChildByName ("Dynamics") : nullptr;
+        CHECK (dynamics != nullptr);
+
+        if (dynamics == nullptr)
+            continue;
+
+        CHECK_MSG (dynamics->hasAttribute ("phase") == (c.text != nullptr), "saved as '" << dynamics->getStringAttribute ("phase") << "'");
+        CHECK (c.text == nullptr || dynamics->getStringAttribute ("phase") == c.text);
+
+        const auto again = restored (*xml, c.lowLatency);
+        CHECK (again->getDynamics().getView().matched);
+        CHECK_NEAR (again->getDynamics().getView().phasePercent, c.kept, 1.0e-4);
+
+        // Cleared, nothing is left of it.
+        p.clearMatch();
+        CHECK_NEAR (p.getDynamics().getView().phasePercent, 0.0, 0.0);
+    }
+}
+
+PROREF_TEST (aPressWithoutAnAnswerLeavesTheMatchItsPhaseSetting)
+{
+    // Matched with the Phase key off; then the key on, and MATCH again. Until that press has its
+    // answer the bands play the first one's, and that one was made for no phase repair. If the
+    // answer never comes (the host prepares again meanwhile, which forgets my mix) the first match
+    // stays, with the setting it was made for: in the window, in the session, and for the line
+    // that says to press MATCH again.
+    MatchSession session;
+    auto& p = session.processor;
+    setPhase (p, 70.0f, false);
+    session.hear (part (matchMaterial().faulty, 0, 11 * 48000));
+    session.match();
+    const auto first = session.data();
+    CHECK_NEAR (first.phasePercent, 0.0, 0.0);
+
+    setPhase (p, 70.0f, true);
+    const auto lineShows = [&p]
+    {
+        return ui::ReferencingPanel::phaseLineShows (p.getDynamics().getView(), false, true, true, valueOf (p, params::id::phaseOn) > 0.5f, valueOf (p, params::id::phaseAmount));
+    };
+
+    CHECK (lineShows());
+    session.press();
+    CHECK (p.getDynamics().getView().solving && p.getDynamics().getView().matched);
+    CHECK_NEAR (p.getDynamics().getView().phasePercent, 0.0, 0.0);
+    CHECK_NEAR (session.data().phasePercent, 0.0, 0.0);
+
+    prepare (p);
+    settle (p);
+    const auto view = p.getDynamics().getView();
+    CHECK (view.matched && ! view.solving && view.note == engine::DynamicsView::Note::needsMyMix);
+    CHECK_NEAR (view.phasePercent, 0.0, 0.0);
+    CHECK (sameAnswer (session.data(), first));
+    CHECK (lineShows());
+
+    const auto xml = xmlOf (saved (p));
+    CHECK (xml != nullptr && xml->getChildByName ("Dynamics") != nullptr && ! xml->getChildByName ("Dynamics")->hasAttribute ("phase"));
+
+    // The other way round: that match is made with the key on, and the press that comes to nothing
+    // with the key off. (The prepare has started the module's own thread again, which might answer
+    // that press before the next one.)
+    p.getDynamics().shutdown();
+    session.hear (part (matchMaterial().faulty, 0, 11 * 48000));
+    session.match();
+    CHECK_NEAR (session.data().phasePercent, 70.0, 0.0);
+    CHECK (! lineShows() && ! sameAnswer (session.data(), first));
+    setPhase (p, 70.0f, false);
+    session.press();
+    prepare (p);
+    settle (p);
+    CHECK (p.getDynamics().getView().matched && lineShows());
+    CHECK_NEAR (p.getDynamics().getView().phasePercent, 70.0, 0.0);
+    const auto again = xmlOf (saved (p));
+    CHECK (again != nullptr && again->getChildByName ("Dynamics") != nullptr && again->getChildByName ("Dynamics")->getStringAttribute ("phase") == "70.0");
+}
+
+PROREF_TEST (bandsAreSolvedForWhatPhaseSendsThem)
+{
+    // My mix is captured before the phase repair, and in Mastering the bands stand behind it. My
+    // mix with its right channel upside down, the Phase key on: what leaves the plug-in at a
+    // Stereo Amount of 100 % is as wide as the reference, band by band.
+    const auto& m = matchMaterial();
+    MatchSession mastering;
+    setPhase (mastering.processor, 100.0f);
+    mastering.hear (m.faulty);
+    mastering.match();
+    CHECK (mastering.data().stereo.valid && largestGain (mastering.data().stereo, 0) > 2.0f);
+
+    const auto widths = mastering.widthsOnTheWayOut (m.faulty);
+    CHECK (mastering.correctedToTheEnd);
+    const auto apart = furthestFrom (mastering.processor, widths, 0);
+    CHECK_MSG (apart <= 0.03, "Mastering: the widths are up to " << apart << " dB from the reference's");
+
+    // Low latency has no phase repair, and its half of the answer is made from my mix as it is:
+    // every band's side is louder than its mid, and the stereo match leaves such a band alone. A
+    // press with the Phase key off gives the same, and so is what plays.
+    MatchSession lowLatency (true), keyOff (true);
+    setPhase (lowLatency.processor, 100.0f);
+
+    for (auto* session : { &lowLatency, &keyOff })
+    {
+        session->hear (m.faulty);
+        session->match();
+
+        const auto answer = session->data().stereo;
+
+        for (const auto& band : answer.bands[1])
+            CHECK (std::abs (band.sideDb) <= 0.0f && band.reason == dsp::StereoReason::sideOverMid);
+    }
+
+    CHECK (sameBits (lowLatency.hear (m.faulty), keyOff.hear (m.faulty)));
+    CHECK (largestGain (lowLatency.data().stereo, 0) > 2.0f && largestGain (keyOff.data().stereo, 0) <= 0.0f);
+
+    // And with a mix that Low latency can match, it does, as closely as ever, key or no key.
+    MatchSession sound (true);
+    setPhase (sound.processor, 100.0f);
+    sound.hear (m.sound);
+    sound.match();
+    const auto inLowLatency = furthestFrom (sound.processor, sound.widthsOnTheWayOut (m.sound), 1);
+    CHECK_MSG (inLowLatency <= 0.1, "Low latency: the widths are up to " << inLowLatency << " dB from the reference's");
+
+    std::printf ("    Mastering, right channel upside down: within %.3f dB of the reference (limit 0.03; the specification allows 0.5); Low latency, a sound mix: within %.3f dB (0.1)\n", apart, inLowLatency);
+}
+
+PROREF_TEST (theSolverHearsMyMixAsThePhaseRepairPutsItOut)
+{
+    // Mastering's half of the answer, to the last digit that is saved, is the one that MATCH gives
+    // with the key off to my mix as a module of the test's own put it out: at the Amount of the
+    // press, after six seconds that nobody listened to, and with the EQ of the press after it and
+    // not before. The bass is upside down in the right channel, which leaves the module something
+    // to decide from beat to beat. At another sample rate the module is another one.
+    const auto at48 = phaselab::mixDown (phaselab::mixParts (rate, 16.0), -1.0);
+    const auto at96 = phaselab::mixDown (phaselab::mixParts (96000.0, 11.0), -1.0);
+    std::vector<juce::String> gains;
+
+    struct Case { const signals::Stereo* input; double sampleRate; float amount; };
+
+    for (const auto& c : { Case { &at48, rate, 100.0f }, Case { &at48, rate, 30.0f }, Case { &at96, 96000.0, 100.0f } })
+    {
+        const auto& input = *c.input;
+        const auto amount = c.amount;
+        const auto leadIn = static_cast<int> (std::lround (6.0 * c.sampleRate));
+        const auto wanted = part (repairedAlone (joined (part (input, 0, leadIn), input), 0.01f * amount, c.sampleRate), leadIn, input.size());
+        CHECK (! sameBits (wanted, input));
+
+        MatchSession withPhase (false, c.sampleRate), alone (false, c.sampleRate);
+        setPhase (withPhase.processor, amount);
+
+        for (auto* session : { &withPhase, &alone })
+        {
+            setParameter (session->processor, params::id::toneOn, 1.0f);
+            setParameter (session->processor, params::id::toneAmount, 100.0f);
+        }
+
+        withPhase.hear (input);
+        withPhase.match();
+
+        // (The other is given the same EQ: one made from the repaired mix is not quite that.)
+        const auto slot = alone.processor.getReferences().getSlot (0);
+        alone.hear (wanted);
+        alone.processor.getTone().setMatch (withPhase.processor.getTone().getMatch());
+        alone.processor.getTone().update();
+        alone.processor.getDynamics().startMatch (slot.name, slot.hash, slot.region);
+        settle (alone.processor);
+        CHECK (withPhase.processor.getTone().getView().active && alone.processor.getTone().getView().active);
+
+        const auto got = withPhase.data(), expected = alone.data();
+        const auto gainsOf = [] (const engine::DynamicsData& data)
+        {
+            juce::StringArray text;
+
+            for (const auto& band : data.stereo.bands[0])
+                text.add (juce::String (band.sideDb, 6));
+
+            for (const auto& band : data.bands)
+            {
+                text.add (juce::String (band.program.anchorDb[0], 6));
+
+                for (const auto gain : band.program.curve)
+                    text.add (juce::String (gain, 6));
+            }
+
+            return text.joinIntoString (" ");
+        };
+
+        CHECK (got.stereo.valid && expected.stereo.valid);
+        CHECK_MSG (gainsOf (got) == gainsOf (expected), "at " << c.sampleRate << " Hz, " << amount << " %: " << gainsOf (got).substring (0, 60) << " against " << gainsOf (expected).substring (0, 60));
+        gains.push_back (gainsOf (got));
+    }
+
+    CHECK (gains[0] != gains[1]);
+}
+
+PROREF_TEST (phaseKeyChangesNoMatchOfASoundMix)
+{
+    // The solver's phase repair finds nothing to do in a mix that is sound, and the answer is then
+    // the one that MATCH gives with the key off, to the last digit that is saved: with the EQ of
+    // the same press between the two. (Two mixes: one of noises, and one with a voice, a bass,
+    // drums and a pad in it.)
+    for (const auto& mix : { matchMaterial().sound, phaselab::mixDown (phaselab::mixParts (rate, 20.0)) })
+    {
+        std::array<engine::DynamicsData, 2> data;
+
+        for (const auto on : { false, true })
+        {
+            MatchSession session;
+            setPhase (session.processor, 100.0f, on);
+            setParameter (session.processor, params::id::toneOn, 1.0f);
+            setParameter (session.processor, params::id::toneAmount, 100.0f);
+            session.hear (mix);
+            CHECK (! session.processor.getPhase().activity().correcting);
+            session.match();
+            CHECK (session.processor.getTone().getView().active);
+            data[on ? 1 : 0] = session.data();
+        }
+
+        CHECK (data[0].stereo.valid && largestGain (data[0].stereo, 0) > 0.0f);
+        CHECK (sameAnswer (data[0], data[1]));
+        CHECK_NEAR (data[0].phasePercent, 0.0, 0.0);
+        CHECK_NEAR (data[1].phasePercent, 100.0, 0.0);
+    }
+}
+
+PROREF_TEST (phaseLineShowsExactlyWhenTheMatchIsStale)
+{
+    // The line that says to press MATCH again: with a match there, no solve running, in Mastering,
+    // with the Dynamics or the Stereo key on, and the Phase setting another one than the match was
+    // made for. In every other combination of those it does not show.
+    struct Setting { float matched; bool on; float amount; bool another; };
+
+    static const std::vector<Setting> settings
+    {
+        { 70.0f, true, 70.0f, false }, { 70.0f, true, 70.04f, false }, { 70.0f, true, 69.96f, false },   // a tenth of a percent is what counts
+        { 70.0f, true, 70.1f, true }, { 70.0f, true, 69.9f, true }, { 70.0f, false, 70.0f, true },
+        { 33.3f, true, 33.3f, false }, { 100.0f, true, 100.0f, false }, { 100.0f, true, 99.9f, true },
+        { 0.0f, false, 70.0f, false }, { 0.0f, false, 0.0f, false }, { 0.0f, true, 0.0f, false },        // off, and on at nothing, are the same
+        { 0.0f, true, 0.1f, true }, { 0.0f, true, 70.0f, true },
+        { engine::DynamicsMatch::phaseNotKnown, false, 70.0f, true }, { engine::DynamicsMatch::phaseNotKnown, false, 0.0f, true },
+        { engine::DynamicsMatch::phaseNotKnown, true, 0.0f, true }, { engine::DynamicsMatch::phaseNotKnown, true, 70.0f, true }
+    };
+
+    int shown = 0;
+
+    for (int keys = 0; keys < 32; ++keys)
+    {
+        const auto matched = (keys & 1) != 0, solving = (keys & 2) != 0, lowLatency = (keys & 4) != 0;
+        const auto dynamicsOn = (keys & 8) != 0, stereoOn = (keys & 16) != 0;
+
+        for (const auto& s : settings)
+        {
+            engine::DynamicsView view;
+            view.matched = matched;
+            view.solving = solving;
+            view.phasePercent = s.matched;
+            const auto wanted = matched && ! solving && ! lowLatency && (dynamicsOn || stereoOn) && s.another;
+            const auto shows = ui::ReferencingPanel::phaseLineShows (view, lowLatency, dynamicsOn, stereoOn, s.on, s.amount);
+            CHECK_MSG (shows == wanted, "matched " << matched << ", solving " << solving << ", Low latency " << lowLatency << ", Dynamics " << dynamicsOn
+                                            << ", Stereo " << stereoOn << ", matched at " << s.matched << ", now " << (s.on ? "on" : "off") << " at " << s.amount);
+            shown += shows ? 1 : 0;
+        }
+    }
+
+    // One case of the first three and three of the two keys' four, times the settings that differ.
+    CHECK (shown == 3 * 10);
+}
+
+namespace
+{
+    /** The power of a channel in each third of an octave from 40 Hz to 16 kHz. */
+    constexpr size_t numThirds = 27;
+
+    double thirdHz (size_t third)       { return 1000.0 * std::pow (2.0, (static_cast<double> (third) - 14.0) / 3.0); }
+
+    std::array<double, numThirds> thirdOctaves (const std::vector<float>& x, int from)
+    {
+        constexpr int length = 32768;
+        dsp::RealFft fft (length);
+        std::vector<float> windowed (static_cast<size_t> (length)), power (static_cast<size_t> (length / 2 + 1));
+        std::array<double, numThirds> thirds {};
+
+        for (int start = from; start + length <= static_cast<int> (x.size()); start += length / 2)
+        {
+            for (int i = 0; i < length; ++i)
+                windowed[static_cast<size_t> (i)] = static_cast<float> (0.5 - 0.5 * std::cos (2.0 * signals::pi * i / length)) * x[static_cast<size_t> (start + i)];
+
+            fft.power (windowed.data(), power.data());
+
+            for (size_t third = 0; third < numThirds; ++third)
+            {
+                const auto low = thirdHz (third) * std::pow (2.0, -1.0 / 6.0), high = thirdHz (third) * std::pow (2.0, 1.0 / 6.0);
+
+                for (auto k = static_cast<size_t> (std::ceil (low * length / rate)); static_cast<double> (k) * rate / length < high; ++k)
+                    thirds[third] += static_cast<double> (power[k]);
+            }
+        }
+
+        return thirds;
+    }
+
+    double integratedLoudness (const signals::Stereo& s, int from)
+    {
+        dsp::LoudnessMeter meter;
+        meter.prepare (rate);
+        meter.process (s.left.data() + from, s.right.data() + from, s.size() - from);
+        return static_cast<double> (meter.read().integrated);
+    }
+}
+
+PROREF_TEST (phaseLeavesToneAndLoudnessAlone)
+{
+    // Twenty seconds in Mastering with the Phase key on at 100 % and with it off, from three
+    // seconds on. A whole channel put right: every third of an octave of either channel is as loud
+    // as it was, and so is the mix.
+    const auto parts = phaselab::mixParts (rate, 20.0);
+    constexpr int from = 3 * 48000;
+
+    const auto playedWith = [] (const signals::Stereo& input, bool on)
+    {
+        Processor p;
+        setPhase (p, 100.0f, on);
+        prepare (p);
+        const auto output = throughPlugIn (p, input);
+        CHECK (p.getPhase().activity().correcting == on);
+        return output;
+    };
+
+    {
+        const auto input = phaselab::rightInverted (phaselab::mixDown (parts));
+        const auto off = playedWith (input, false), on = playedWith (input, true);
+        CHECK (! sameBits (off, on));
+        double worst = 0.0;
+
+        for (const auto channel : { &signals::Stereo::left, &signals::Stereo::right })
+        {
+            const auto before = thirdOctaves (off.*channel, from), after = thirdOctaves (on.*channel, from);
+
+            for (size_t third = 0; third < numThirds; ++third)
+                worst = std::max (worst, std::abs (phaselab::db (after[third] / before[third])));
+        }
+
+        const auto louder = integratedLoudness (on, from) - integratedLoudness (off, from);
+        CHECK_MSG (worst <= 0.02, "a third of an octave is " << worst << " dB from what it was");
+        CHECK_MSG (std::abs (louder) <= 0.02, "the mix is " << louder << " LU louder");
+        std::printf ("    a whole channel: third octaves within %.4f dB, loudness %+.4f LU\n", worst, louder);
+    }
+
+    // The bass alone upside down in the right channel. The repair never touches the left one,
+    // which is my mix bit for bit; and where the bass shares the right channel with other parts,
+    // turning it costs that channel a little.
+    {
+        const auto input = phaselab::mixDown (parts, -1.0);
+        const auto off = playedWith (input, false), on = playedWith (input, true);
+        CHECK (std::memcmp (off.left.data(), on.left.data(), sizeof (float) * off.left.size()) == 0);
+
+        const auto count = off.size() - from;
+        const auto rms = rmsDb (on.right, from, count) - rmsDb (off.right, from, count);
+        const auto leftBefore = thirdOctaves (off.left, from), rightBefore = thirdOctaves (off.right, from), rightAfter = thirdOctaves (on.right, from);
+        double worst = 0.0, alone = 0.0;
+
+        for (size_t third = 0; third < numThirds; ++third)
+        {
+            const auto change = phaselab::db ((leftBefore[third] + rightAfter[third]) / (leftBefore[third] + rightBefore[third]));
+            worst = std::abs (change) > std::abs (worst) ? change : worst;
+            const auto right = phaselab::db (rightAfter[third] / rightBefore[third]);
+            alone = std::abs (right) > std::abs (alone) ? right : alone;
+        }
+
+        const auto louder = integratedLoudness (on, from) - integratedLoudness (off, from);
+        std::printf ("    one part: the right channel %+.3f dB, its worst third of an octave %+.2f dB, that of both channels %+.2f dB, loudness %+.3f LU\n", rms, alone, worst, louder);
+        CHECK_MSG (std::abs (rms) <= 0.3, "the right channel is " << rms << " dB louder");
+        CHECK_MSG (std::abs (alone) <= 1.2, "a third of an octave of the right channel is " << alone << " dB louder");
+        CHECK_MSG (std::abs (worst) <= 0.6, "a third of an octave of both channels is " << worst << " dB louder");
+        CHECK_MSG (std::abs (louder) <= 0.12, "the mix is " << louder << " LU louder");
     }
 }
 
@@ -1512,14 +2204,12 @@ PROREF_TEST (phaseStageSoundsTheSameInAnyBlockSize)
     const auto delayed = delayedBy (input, stageLate);
     CHECK (sameBits (output, 100001 + fade, input, 100001 + fade, 110000 - 100001 - fade));
     CHECK (sameBits (output, 180000, delayed, 180000, 20000));
-    CHECK (sameBits (output, 240000 + stageLate, delayed, 240000 + stageLate, 260007 - 240000 - stageLate));
-    CHECK (std::all_of (output.left.begin() + 240000, output.left.begin() + 240000 + stageLate, [] (float x) { return x <= 0.0f && x >= 0.0f; }));
     CHECK (sameBits (output, 200000, delayed, 200000, stageLate));
 
-    // Locked while the module fills: silence until my signal of this stretch comes, and nothing of
-    // what was played before the Low latency.
-    CHECK (std::all_of (output.right.begin() + 413000, output.right.begin() + 410000 + stageLate, [] (float x) { return x <= 0.0f && x >= 0.0f; }));
-    CHECK (sameBits (output, 410000 + stageLate, delayed, 410000 + stageLate, 425000 - 410000 - stageLate));
+    // Locked in Low latency and then in Mastering, and locked while the module fills: my signal,
+    // late, from the first sample of it. The delay is kept up in every state, so neither is silent.
+    CHECK (sameBits (output, 240000, delayed, 240000, 260007 - 240000));
+    CHECK (sameBits (output, 413000, delayed, 413000, 425000 - 413000));
 
     // And no way in or out is heard as a click, but for the lock's own: a locked plug-in is its
     // input at once.

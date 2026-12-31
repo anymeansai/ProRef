@@ -63,9 +63,6 @@ void PhaseStage::start (bool besideTheLateSignal) noexcept
     cross = 0;
     crossGoal = fadeSamples;
     besideLate = besideTheLateSignal;
-
-    if (! besideLate)
-        fed = 0;
 }
 
 void PhaseStage::follow (bool lowLatency) noexcept
@@ -145,6 +142,8 @@ void PhaseStage::render (float* left, float* right, int count, int place) noexce
 
     if (! running)
     {
+        keep (left, right, count);
+
         for (size_t c = 0; c < output.size(); ++c)
             std::copy (output[c], output[c] + count, dry[c].data() + place);
 
@@ -214,28 +213,33 @@ void PhaseStage::moveOn (int count) noexcept
         besideLate = false;
 }
 
-void PhaseStage::delay (const float* left, const float* right, int count, int place) noexcept
+void PhaseStage::keep (const float* left, const float* right, int count) noexcept
 {
     const std::array<const float*, 2> input { left, right };
-    const auto silent = std::min (count, late - fed);
 
     for (size_t c = 0; c < input.size(); ++c)
-    {
-        auto& held = ring[c];
-        auto* out = dry[c].data() + place;
-
         for (int i = 0; i < count; ++i)
-            held[(writePosition + static_cast<std::uint32_t> (i)) & ringMask] = input[c][i];
-
-        // (What the ring holds from before this stretch of audio is not heard again.)
-        std::fill (out, out + silent, 0.0f);
-
-        for (int i = silent; i < count; ++i)
-            out[i] = held[(writePosition + static_cast<std::uint32_t> (i) - static_cast<std::uint32_t> (late)) & ringMask];
-    }
+            ring[c][(writePosition + static_cast<std::uint32_t> (i)) & ringMask] = input[c][i];
 
     writePosition += static_cast<std::uint32_t> (count);
     fed = std::min (late, fed + count);
+}
+
+void PhaseStage::delay (const float* left, const float* right, int count, int place) noexcept
+{
+    // (What the ring holds from before prepare() or reset() is not heard again.)
+    const auto silent = std::min (count, late - fed);
+    const auto from = writePosition - static_cast<std::uint32_t> (late);
+    keep (left, right, count);
+
+    for (size_t c = 0; c < dry.size(); ++c)
+    {
+        auto* out = dry[c].data() + place;
+        std::fill (out, out + silent, 0.0f);
+
+        for (int i = silent; i < count; ++i)
+            out[i] = ring[c][(from + static_cast<std::uint32_t> (i)) & ringMask];
+    }
 }
 
 void PhaseStage::processLocked (float* left, float* right, int numSamples, bool lowLatency) noexcept
@@ -245,11 +249,7 @@ void PhaseStage::processLocked (float* left, float* right, int numSamples, bool 
 
     if (! locked || lockedLowLatency != lowLatency)
     {
-        // Whatever the module was doing is over, at once. The delay goes on where it was kept
-        // up, and starts from silence where it was not.
-        if (! running)
-            fed = 0;
-
+        // Whatever the module was doing is over, at once. The delay goes on: it was kept up.
         running = false;
         warmLeft = 0;
         cross = crossGoal = 0;
@@ -261,12 +261,16 @@ void PhaseStage::processLocked (float* left, float* right, int numSamples, bool 
 
     dryHeld = false;
 
-    if (lowLatency)
-        return;
-
     for (int done = 0; done < numSamples; done += capacity)
     {
         const auto count = std::min (numSamples - done, capacity);
+
+        if (lowLatency)
+        {
+            keep (left + done, right + done, count);
+            continue;
+        }
+
         delay (left + done, right + done, count, 0);
         std::copy (dry[0].data(), dry[0].data() + count, left + done);
         std::copy (dry[1].data(), dry[1].data() + count, right + done);

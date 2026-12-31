@@ -699,6 +699,18 @@ juce::StringArray ReferencingPanel::stereoLines()
              stereoWords::oneChannel, stereoWords::mixOutOfPhase, stereoWords::heldMonoSafe, stereoWords::atItsLimit };
 }
 
+bool ReferencingPanel::phaseLineShows (const engine::DynamicsView& view, bool lowLatency, bool dynamicsOn, bool stereoOn,
+                                       bool phaseOn, float phaseAmount) noexcept
+{
+    if (! view.matched || view.solving || lowLatency || ! (dynamicsOn || stereoOn))
+        return false;
+
+    // In tenths of a percent, as the match keeps it. (A match whose setting is not known holds
+    // less than nothing, which no setting is: the line then stands until MATCH is pressed.)
+    const auto now = engine::DynamicsMatch::phaseAsKept (phaseOn ? phaseAmount : 0.0f);
+    return std::lround (10.0f * now) != std::lround (10.0f * view.phasePercent);
+}
+
 juce::String ReferencingPanel::stereoLineText (const engine::StereoView& stereo, int split)
 {
     using Note = dsp::StereoNote;

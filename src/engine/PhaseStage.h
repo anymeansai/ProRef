@@ -49,7 +49,10 @@ public:
     */
     void process (float* left, float* right, int numSamples, bool lowLatency, bool bypass, const PhaseControls&) noexcept;
 
-    /** The input, as late as the stage is, and nothing else: for a plug-in that is locked. */
+    /** The input, as late as the stage is, and nothing else: for a plug-in that is locked. (The
+        delay is fed in either mode, locked or not: whenever the plug-in is locked, and whenever
+        its latency mode changes while it is, my signal of just before is there to be heard.)
+    */
     void processLocked (float* left, float* right, int numSamples, bool lowLatency) noexcept;
 
     /** The audio stops and starts again somewhere else. */
@@ -73,6 +76,7 @@ private:
     int untilSomethingChanges() const noexcept;
     void render (float* left, float* right, int count, int place) noexcept;
     void moveOn (int count) noexcept;
+    void keep (const float* left, const float* right, int count) noexcept;
     void delay (const float* left, const float* right, int count, int place) noexcept;
 
     double rate = 0.0;                          // 0 until prepared
@@ -84,10 +88,10 @@ private:
     std::array<std::vector<float>, 2> repaired; // what the module makes, while it is not all that is heard
 
     // My signal as it came, as late as the module: for a locked plug-in, and for whoever measures
-    // what the stage was given.
+    // what the stage was given. Kept up in every state.
     std::array<std::vector<float>, 2> ring;
     std::uint32_t ringMask = 0, writePosition = 0;
-    int fed = 0;                                // how many samples of it are of this stretch of audio, up to `late`
+    int fed = 0;                                // how many samples it holds since prepare() or reset(), up to `late`
     std::array<std::vector<float>, 2> dry;
     bool dryHeld = false;
 

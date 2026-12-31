@@ -31,6 +31,7 @@ namespace
     constexpr const char* dynamicsSeconds = "seconds";
     constexpr const char* dynamicsPacked = "data";
     constexpr const char* dynamicsStereo = "stereo";            // the stereo match of the same press
+    constexpr const char* dynamicsPhase = "phase";              // the Phase setting both were solved for: not there for none
 
     // What the parameter state keeps one of for each parameter.
     constexpr const char* parameterTag = "PARAM";
@@ -219,6 +220,12 @@ engine::PhaseControls Processor::readPhaseControls() const noexcept
     return controls;
 }
 
+float Processor::getPhaseSetting() const noexcept
+{
+    const auto controls = readPhaseControls();
+    return engine::DynamicsMatch::phaseAsKept (controls.on ? 100.0f * controls.amount : 0.0f);
+}
+
 int Processor::latencyFor (double sampleRate, bool lowLatency) noexcept
 {
     // The phase repair, the EQ and the band split after it, each as late as the latency mode
@@ -352,7 +359,7 @@ Processor::MatchOutcome Processor::matchNow()
         // need more of it than the EQ does: with less, the EQ is matched alone, and the dynamics
         // say what they are waiting for.
         if (analysis.getRawCapture().getSeconds() >= engine::DynamicsMatch::minimumSeconds)
-            dynamics.startMatch (slot.name, slot.hash, slot.region);
+            dynamics.startMatch (slot.name, slot.hash, slot.region, getPhaseSetting());
         else
             dynamics.cannotMatch (engine::DynamicsView::Note::needsMyMix, slot.hash, slot.region);
     }
@@ -574,12 +581,12 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
     // already, and the dynamics held are the old one's or none. What is saved is what was
     // pressed, so the solve is waited for, but no longer than a host's message thread may be
     // kept (saveWaitMs): a solve of a minute of my mix, the stereo match with it, was measured
-    // at 1.3 s at 48 kHz, 2.2 s at 96 kHz and 4.5 to 5 s at 192 kHz, and takes longer on a
-    // busy machine or where the reference is still to be measured. Past that the EQ is saved
-    // alone, and the host is told again when the answer is there (onDataChange), as after any
-    // press. A bounce waits for the whole solve in any case, and so does a save made during
-    // one. (A solve whose reference is still being read from its file is not waited for:
-    // nobody knows how long that takes. See getDataForState.)
+    // at 1.3 s at 48 kHz, 2.5 s at 96 kHz and 5 s at 192 kHz, with the Phase key on at 1.6, 3.1
+    // and 6.7 s, and takes longer on a busy machine or where the reference is still to be
+    // measured. Past that the EQ is saved alone, and the host is told again when the answer is
+    // there (onDataChange), as after any press. A bounce waits for the whole solve in any case,
+    // and so does a save made during one. (A solve whose reference is still being read from its
+    // file is not waited for: nobody knows how long that takes. See getDataForState.)
     if (dynamics.getView().solving)
     {
         if (isNonRealtime())
@@ -631,6 +638,11 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
             // holds is the note that says why there is none: a session opened again says so still.
             if (const auto stereo = engine::DynamicsMatch::packStereo (solved.stereo); stereo.isNotEmpty())
                 dynamicsXml->setAttribute (dynamicsStereo, stereo);
+
+            // Nothing is written for a match made with Phase off: such a session reads as one
+            // that was saved before there was a phase repair, and means the same.
+            if (solved.phasePercent < 0.0f || solved.phasePercent > 0.0f)
+                dynamicsXml->setAttribute (dynamicsPhase, engine::DynamicsMatch::phaseToText (solved.phasePercent));
         }
 
         copyXmlToBinary (*xml, destData);
@@ -696,6 +708,11 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
             // costs nothing else. A session saved before there was a stereo match has none.
             if (solved.valid)
                 solved.stereo = engine::DynamicsMatch::unpackStereo (dynamicsXml->getStringAttribute (dynamicsStereo));
+
+            // One that is there and cannot be read costs nothing of the match: only what it was
+            // made for is then not known.
+            if (dynamicsXml->hasAttribute (dynamicsPhase))
+                solved.phasePercent = engine::DynamicsMatch::phaseFromText (dynamicsXml->getStringAttribute (dynamicsPhase));
 
             xml->removeChildElement (dynamicsXml, true);
         }

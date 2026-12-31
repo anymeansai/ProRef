@@ -20,6 +20,7 @@
 #include "PluginProcessor.h"
 #include "engine/DynamicsMatch.h"
 #include "reference/ReferenceLoader.h"
+#include "ui/ReferencingPanel.h"
 
 #include <algorithm>
 #include <array>
@@ -1368,7 +1369,8 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
 {
     // What a host hears of the stereo match beside its parameters: MATCH twice (the press, and
     // the answer with both halves in it), CLEAR MATCH once. A reference's width being measured,
-    // the Stereo knob and key, and a session being restored are told nothing.
+    // the Stereo and Phase knobs and keys, the match coming to be out of step with the Phase
+    // setting and in step again, and a session being restored are told nothing.
     const auto& m = material();
     Session session (m.referenceCutBy[indexOf (Split::tree)]);
     auto& p = session.processor;
@@ -1381,6 +1383,11 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
     CHECK (deliverMessages());
     CHECK_MSG (notices.take() == 0, "the host was told that a reference had been measured");
 
+    setParameter (p, params::id::phaseAmount, 70.0f);
+    setParameter (p, params::id::phaseOn, 1.0f);
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 0);
+
     session.play (m.mine);
     CHECK (p.matchNow() == Processor::MatchOutcome::matched);
     CHECK (notices.take() == 1);
@@ -1389,6 +1396,29 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
     CHECK (notices.take() == 1);
     CHECK (p.getDynamics().getView().stereo.matched);
     const auto state = saved (p);
+
+    const auto lineShows = [&p]
+    {
+        const auto valueOf = [&p] (const char* id) { return p.getState().getRawParameterValue (id)->load(); };
+        return ui::ReferencingPanel::phaseLineShows (p.getDynamics().getView(), false, valueOf (params::id::dynamicsOn) > 0.5f, valueOf (params::id::stereoOn) > 0.5f,
+                                                     valueOf (params::id::phaseOn) > 0.5f, valueOf (params::id::phaseAmount));
+    };
+
+    // The Phase knob and key, each away from what the match was made for and back again: the line
+    // that says so comes and goes, and is no part of the session.
+    CHECK (! lineShows());
+
+    struct Move { const char* id; float value; bool shows; };
+
+    for (const auto& move : { Move { params::id::phaseAmount, 40.0f, true }, Move { params::id::phaseAmount, 70.0f, false },
+                              Move { params::id::phaseOn, 0.0f, true }, Move { params::id::phaseOn, 1.0f, false } })
+    {
+        setParameter (p, move.id, move.value);
+        settle (p);
+        CHECK (deliverMessages());
+        CHECK (lineShows() == move.shows);
+        CHECK_MSG (notices.take() == 0, "the host was told of " << move.id << " at " << move.value);
+    }
 
     // The knob and the key are parameters: the host hears of those by itself.
     setParameter (p, params::id::stereoAmount, 30.0f);
@@ -1410,6 +1440,7 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
     settle (p);
     CHECK (deliverMessages());
     CHECK (p.getDynamics().getView().stereo.matched);
+    CHECK_NEAR (p.getDynamics().getView().phasePercent, 70.0, 0.0);
     CHECK_MSG (notices.take() == 0, "a restore told the host that the session had changed");
     CHECK (notices.fromOtherThreads.load() == 0);
 }

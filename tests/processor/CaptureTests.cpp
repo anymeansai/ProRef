@@ -8,8 +8,11 @@
 
 #include "Allocations.h"
 #include "TestFramework.h"
+#include "dsp/PhaseLab.h"
 #include "dsp/Signals.h"
+#include "processor/PlugIn.h"
 
+#include "Parameters.h"
 #include "PluginProcessor.h"
 #include "engine/Analysis.h"
 #include "engine/AudioTap.h"
@@ -18,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1017,6 +1021,52 @@ PROREF_TEST (plugInKeepsItsInputForTheDynamicsMatch)
     // Prepared again, the plug-in starts its minute afresh.
     p.prepareToPlay (rate, 512);
     CHECK_NEAR (capture.getSeconds(), 0.0, 0.0);
+}
+
+PROREF_TEST (captureIsTheInputWhateverPhaseDoes)
+{
+    // What MATCH is made from is my mix as it came in. The phase repair stands at the head of the
+    // chain, and the capture is taken before it: with the Phase key on at 100 %, and a channel
+    // upside down for the repair to put right, the audio that is kept and its spectrum are what
+    // they are with the key off, bit for bit.
+    const auto input = phaselab::rightInverted (phaselab::mixDown (phaselab::mixParts (rate, 12.0)));
+    std::array<signals::Stereo, 2> kept, output;
+    std::array<engine::Capture, 2> spectrum;
+
+    for (const auto on : { false, true })
+    {
+        Processor p;
+        plugin::setParameter (p, params::id::phaseAmount, 100.0f);
+        plugin::setParameter (p, params::id::phaseOn, on ? 1.0f : 0.0f);
+        p.setPlayConfigDetails (2, 2, rate, 512);
+        p.prepareToPlay (rate, 512);
+
+        auto buffer = toBuffer (input);
+        juce::MidiBuffer midi;
+
+        for (int start = 0; start < buffer.getNumSamples(); start += 512)
+        {
+            juce::AudioBuffer<float> piece (buffer.getArrayOfWritePointers(), 2, start, std::min (512, buffer.getNumSamples() - start));
+            p.processBlock (piece, midi);
+            p.getAnalysis().drain();
+        }
+
+        CHECK (p.getPhase().activity().correcting == on);
+        CHECK (p.getAnalysis().getDroppedSamples() == 0);
+
+        const auto index = on ? size_t { 1 } : size_t { 0 };
+        auto& capture = p.getAnalysis().getRawCapture();
+        const auto hold = capture.freeze();
+        kept[index] = readAll (capture, hold);
+        capture.release (hold);
+        spectrum[index] = p.getAnalysis().getCapture();
+        output[index] = plugin::toStereo (buffer);
+    }
+
+    CHECK (! sameBits (output[0], output[1]));
+    CHECK (sameBits (kept[0], input) && sameBits (kept[1], input));
+    CHECK (spectrum[0].seconds > 10.0 && spectrum[1].seconds >= spectrum[0].seconds && spectrum[1].seconds <= spectrum[0].seconds);
+    CHECK (std::memcmp (spectrum[0].mean.data(), spectrum[1].mean.data(), sizeof (float) * spectrum[0].mean.size()) == 0);
 }
 
 PROREF_TEST (captureIsJoinedWhereTheAnalysisFellBehind)

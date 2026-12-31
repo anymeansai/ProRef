@@ -148,6 +148,11 @@ public:
     */
     MatchOutcome matchNow();
 
+    /** The Phase setting that stands, as a match keeps the one it was made for: the Phase Amount
+        in percent with the Phase key on, 0 with it off (DynamicsMatch::startMatch). Any thread.
+    */
+    float getPhaseSetting() const noexcept;
+
     /** Forgets the match, the EQ's and the dynamics': the chain does nothing again. */
     void clearMatch();
 
@@ -166,9 +171,10 @@ public:
         still being solved, in milliseconds. A host saves from its message thread, and its
         window stands still for as long. Measured on the build machine, with the stereo
         match solved in the same job: a minute of my mix at 48 kHz takes 1.3 s once the
-        reference has been measured, and 1.5 s where the press has that to do as well. A
-        longer solve (a higher rate, a busy machine) is saved as the EQ alone, and the host
-        is told once more when the dynamics and the stereo match are there.
+        reference has been measured, 1.5 s where the press has that to do as well, and 1.6 s
+        with the Phase key on. A longer solve (Phase, a higher rate, a busy machine) is saved
+        as the EQ alone, and the host is told once more when the dynamics and the stereo match
+        are there.
     */
     static constexpr int saveWaitMs = 1500;
 

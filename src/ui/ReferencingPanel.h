@@ -135,6 +135,16 @@ public:
     static bool stereoBandIsHeld (const dsp::StereoBand&) noexcept;
     static juce::String stereoTooltip (const engine::StereoView&, int split);
 
+    /** True while the bands play a match that was made for another Phase setting than the one
+        that stands, so that MATCH has to be pressed again for the two to belong together. It goes
+        by the match that is held and by the parameters, in the latency mode as it is: `phaseOn`
+        and `phaseAmount` are the Phase key and its Amount in percent (with the key off the setting
+        is 0, whatever the Amount). Never while a solve is running, nor in Low latency, which has
+        no phase repair, nor with the Dynamics key and the Stereo key both off.
+    */
+    static bool phaseLineShows (const engine::DynamicsView&, bool lowLatency, bool dynamicsOn, bool stereoOn,
+                                bool phaseOn, float phaseAmount) noexcept;
+
     void paint (juce::Graphics&) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;
