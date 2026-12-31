@@ -128,6 +128,12 @@ public:
     //==============================================================================
     // The audio thread.
 
+    /** Takes the FIR that is waiting, if there is one: what process() does first by itself. For
+        whatever comes before the EQ in the chain and has to know, for this very block, which
+        latency mode the EQ is in. Once a block, before process() or processLocked().
+    */
+    void beginBlock() noexcept;
+
     /** In place. With `bypass` the output is the input, as late as the module is; going in and
         out of bypass is a short fade.
     */
@@ -184,6 +190,9 @@ private:
     int fadeSamples = 1440;
     float bypassMix = 0.0f;                     // 0: the EQ; 1: the unprocessed signal
     bool started = false;                       // audio has run since prepare() or reset()
+    bool begun = false;                         // beginBlock() has been called for the block to come
+    bool locked = false;                        // the last audio was a locked plug-in's
+    int unheard = 0;                            // after that: samples until the FIR has heard its own length
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ToneMatch)
 };

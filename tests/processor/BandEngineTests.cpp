@@ -1574,22 +1574,23 @@ PROREF_TEST (plugInPlaysABandProgramAfterTheEq)
 {
     // The plug-in has no way to make a program yet, and no control for the bands: given one by
     // hand, it plays it after the EQ, at the Amount the control will open with (40 %), and is
-    // as late as the EQ and the bands together.
+    // as late as the phase repair, the EQ and the bands together.
     const auto input = dynamic::steppedNoise (3.0, 23);
     const auto program = compressor (0.5f, 1.6f, -34.0f);
 
     Processor p;
     p.setPlayConfigDetails (2, 2, rate, 512);
     p.prepareToPlay (rate, 512);
-    CHECK (p.getLatencySamples() == 6142);
+    CHECK (p.getLatencySamples() == 12286);
     CHECK_NEAR (params::range::dynamicsAmountDefault, 40.0, 0.0);
     CHECK (! p.getTone().runsLowLatency());
 
-    // Without one: my signal, 6142 samples late, bit for bit.
-    CHECK (sameBits (throughPlugIn (p, input), delayedBy (input, 6142)));
+    // Without one: my signal, 12286 samples late, bit for bit.
+    CHECK (sameBits (throughPlugIn (p, input), delayedBy (input, 12286)));
 
     // With one: what the engine alone makes of my signal as the EQ passes it on (with no EQ
-    // match that is my signal 4095 samples late), at an Amount of 40 %.
+    // match, and with the Phase key off before it, that is my signal 6144 and 4095 samples late),
+    // at an Amount of 40 %.
     p.prepareToPlay (rate, 512);
     p.getBands().giveDynamics (std::make_unique<DynamicsProgram> (program));
     const auto output = throughPlugIn (p, input);
@@ -1597,9 +1598,9 @@ PROREF_TEST (plugInPlaysABandProgramAfterTheEq)
     Player alone;
     alone.controls.dynamicsAmount = params::range::dynamicsAmountDefault * 0.01f;
     alone.give (program);
-    alone.playRest (delayedBy (input, 4095));
+    alone.playRest (delayedBy (input, 6144 + 4095));
     CHECK (sameBits (output, alone.output));
-    CHECK_GREATER (largestDifference (output, 6142, delayedBy (input, 6142), 6142, input.size() - 6142), 0.01);
+    CHECK_GREATER (largestDifference (output, 12286, delayedBy (input, 12286), 12286, input.size() - 12286), 0.01);
 
     // The window can ask what the bands are getting.
     auto shown = 0.0f;
@@ -1612,12 +1613,12 @@ PROREF_TEST (plugInPlaysABandProgramAfterTheEq)
     // The host's bypass, by its parameter and by its call: my signal again, bit for bit.
     p.prepareToPlay (rate, 512);
     p.getBands().giveDynamics (std::make_unique<DynamicsProgram> (program));
-    CHECK (sameBits (throughPlugIn (p, input, 512, true), delayedBy (input, 6142)));
+    CHECK (sameBits (throughPlugIn (p, input, 512, true), delayedBy (input, 12286)));
 
     setParameter (p, params::id::bypass, 1.0f);
     p.prepareToPlay (rate, 512);
     p.getBands().giveDynamics (std::make_unique<DynamicsProgram> (program));
-    CHECK (sameBits (throughPlugIn (p, input), delayedBy (input, 6142)));
+    CHECK (sameBits (throughPlugIn (p, input), delayedBy (input, 12286)));
     setParameter (p, params::id::bypass, 0.0f);
 
     // reset(), as a host calls it when the audio starts somewhere else: the same again.
@@ -1634,8 +1635,8 @@ PROREF_TEST (plugInIsAsLateWithABandProgramAsWithout)
     // mode says and the host was told, with a program in the bands or without.
     struct Expected { double rate; int latency; };
 
-    for (const auto e : { Expected { 44100.0, 6142 }, Expected { 48000.0, 6142 }, Expected { 88200.0, 12286 },
-                          Expected { 96000.0, 12286 }, Expected { 176400.0, 24574 }, Expected { 192000.0, 24574 } })
+    for (const auto e : { Expected { 44100.0, 12286 }, Expected { 48000.0, 12286 }, Expected { 88200.0, 24574 },
+                          Expected { 96000.0, 24574 }, Expected { 176400.0, 49150 }, Expected { 192000.0, 49150 } })
     {
         for (const auto lowLatency : { false, true })
         {
@@ -1689,7 +1690,7 @@ PROREF_TEST (plugInBandsFollowTheLatencyModeOfTheEq)
 {
     // The latency mode is changed while audio runs. The bands go the way the EQ really goes,
     // on the sample it starts to: when everything has faded, the plug-in is my signal, not late
-    // at all, and after the way back my signal 6142 samples late again.
+    // at all, and after the way back my signal 12286 samples late again.
     const auto input = dynamic::steppedNoise (3.0, 29);
 
     Processor p;
@@ -1731,10 +1732,10 @@ PROREF_TEST (plugInBandsFollowTheLatencyModeOfTheEq)
     // The EQ changes its mode in the block after it was made for the new one.
     CHECK (lowLatencyFrom == 512 * 40);
     CHECK (masteringFrom == 512 * 140);
-    CHECK (p.getLatencySamples() == 6142);
+    CHECK (p.getLatencySamples() == 12286);
 
     const auto output = toStereo (buffer);
-    const auto lateOutput = delayedBy (input, 6142);
+    const auto lateOutput = delayedBy (input, 12286);
     const auto processed = (input.size() / 512) * 512;
     CHECK (sameBits (output, 0, lateOutput, 0, 512 * 40));
 
@@ -1743,9 +1744,10 @@ PROREF_TEST (plugInBandsFollowTheLatencyModeOfTheEq)
     CHECK (sameBits (output, there, input, there, 512 * 140 - there));
     CHECK (! sameBits (output, there - 1, input, there - 1, 1));
 
-    // Mastering again once the linear-phase split is warm and its fade is over: by then the
-    // EQ's fade is over too, and what the split puts out is from after it.
-    const auto back = 512 * 140 + firWarm + fade - 1;
+    // Mastering again once the last of it is through: the phase repair has been given as much
+    // audio as it is late (6144 samples) and has faded in, and that has come through the EQ and
+    // the bands (6142 more). Their own fades are over long before.
+    const auto back = 512 * 140 + 6144 + fade - 1 + 6142;
     CHECK (sameBits (output, back, lateOutput, back, processed - back));
     CHECK (! sameBits (output, back - 1, lateOutput, back - 1, 1));
     CHECK (allFinite (output));

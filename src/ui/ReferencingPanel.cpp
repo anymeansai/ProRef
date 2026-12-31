@@ -133,16 +133,16 @@ namespace
         return { left, layout::slotsTop, layout::mainRight - left, layout::keyHeight };
     }
 
-    /** How late the plug-in is in a latency mode at a sample rate, in whole milliseconds: the
-        EQ's filter and the band split together, as the host is told.
+    /** How late the plug-in is in a latency mode at a sample rate, in whole milliseconds, as the
+        host is told.
     */
     int latencyMilliseconds (double rate, bool lowLatency)
     {
-        return juce::roundToInt (1000.0 * (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency)) / rate);
+        return juce::roundToInt (1000.0 * Processor::latencyFor (rate, lowLatency) / rate);
     }
 
     /** What the Mastering segment of the latency mode says of itself. Its lateness depends on the
-        session's sample rate (128 ms in the 48 kHz family, 139 ms in the 44.1 kHz family), and
+        session's sample rate (256 ms in the 48 kHz family, 279 ms in the 44.1 kHz family), and
         the figure here is the one the read-out beside the switch shows.
     */
     juce::String masteringWords (int milliseconds)

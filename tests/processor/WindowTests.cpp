@@ -733,8 +733,10 @@ PROREF_TEST (windowShowsWhatIsMeasured)
     CHECK (w.meters()->getReading (ui::MetersView::shortTerm, true) != "--");
     CHECK (w.panel()->getLevelReadout() == ui::formatSigned (w.processor.getMonitor().getAppliedGainDb()) + " dB");
 
-    // Reset starts A's integrated loudness afresh.
+    // Reset starts A's integrated loudness afresh. (A is measured as it leaves, 256 ms after it
+    // came: a much quieter noise has been playing for that long when the key is pressed.)
     w.set (params::id::listenB, 0.0f);
+    w.play (noise (0.3, 9, 0.05, 800.0));
     w.meters()->getResetKey().triggerClick();
     pump (30);
     w.play (noise (1.0, 8, 0.05, 800.0));
@@ -874,8 +876,8 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
 
         // Mastering as a session opens: the plug-in is as late as the window says.
         CHECK (latency->getSelected() == 0);
-        CHECK (w.processor.getLatencySamples() == 6142);
-        CHECK (w.panel()->getLatencyReadout() == "128 ms");
+        CHECK (w.processor.getLatencySamples() == 12286);
+        CHECK (w.panel()->getLatencyReadout() == "256 ms");
 
         // The host is told once the new filter is made, on another thread: within moments, not at once.
         const auto latencyBecomes = [&w] (int samples)
@@ -896,8 +898,8 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
         w.set (params::id::latencyMode, 0.0f);
         w.panel()->refreshNow();
         CHECK (latency->getSelected() == 0);
-        CHECK (latencyBecomes (6142));
-        CHECK (w.panel()->getLatencyReadout() == "128 ms");
+        CHECK (latencyBecomes (12286));
+        CHECK (w.panel()->getLatencyReadout() == "256 ms");
     }
 }
 
@@ -905,11 +907,11 @@ PROREF_TEST (masteringSaysHowLateItIsAtTheSessionsRate)
 {
     // The read-out beside the latency mode and what the Mastering segment says of itself (its
     // tooltip, and what a screen reader is told) give one figure: how late the plug-in is at the
-    // rate the session runs at, which is what the host is told. 128 ms in the 48 kHz family of
-    // rates, 139 ms in the 44.1 kHz family.
+    // rate the session runs at, which is what the host is told. 256 ms in the 48 kHz family of
+    // rates, 279 ms in the 44.1 kHz family.
     struct Session { double sampleRate; int samples; const char* late; };
 
-    for (const auto& session : { Session { 48000.0, 6142, "128 ms" }, Session { 44100.0, 6142, "139 ms" }, Session { 176400.0, 24574, "139 ms" } })
+    for (const auto& session : { Session { 48000.0, 12286, "256 ms" }, Session { 44100.0, 12286, "279 ms" }, Session { 176400.0, 49150, "279 ms" } })
     {
         Window w;
         w.processor.setPlayConfigDetails (2, 2, session.sampleRate, 512);
@@ -937,7 +939,7 @@ PROREF_TEST (masteringSaysHowLateItIsAtTheSessionsRate)
         CHECK (mastering->getHelpText() == mastering->getTooltip());
 
         // No figure of another rate is left in it.
-        for (const auto* other : { "128 ms", "139 ms" })
+        for (const auto* other : { "256 ms", "279 ms" })
             CHECK_MSG (juce::String (other) == session.late || ! mastering->getTooltip().contains (other), session.sampleRate << " Hz: " << mastering->getTooltip());
 
         // In Low latency the read-out is the mode's, and Mastering still says what Mastering costs.
@@ -1755,10 +1757,10 @@ PROREF_TEST (stripTextsFitTheirRooms)
     }
 
     // How late the plug-in is, beside it: 58 px.
-    for (const auto* text : { "128 ms", "139 ms", "0 ms" })
+    for (const auto* text : { "256 ms", "279 ms", "0 ms" })
         CHECK_MSG (skin.getTextWidth (ui::TextRole::value, text) <= 58.0f, text << " is " << skin.getTextWidth (ui::TextRole::value, text) << " px wide");
 
-    CHECK (w.panel()->getLatencyReadout() == "128 ms");
+    CHECK (w.panel()->getLatencyReadout() == "256 ms");
 
     // The key hints, on one line under it: the side column is 256 px wide.
     const auto hints = Panel::getKeyHints();

@@ -13,6 +13,7 @@
 #include "TestFramework.h"
 #include "dsp/Dynamic.h"
 #include "dsp/Measure.h"
+#include "dsp/PhaseLab.h"
 #include "dsp/Signals.h"
 #include "activation/Support.h"
 #include "processor/PlugIn.h"
@@ -47,7 +48,7 @@ namespace
 {
     constexpr double rate = 48000.0;
     constexpr int numBands = BandLayout::numBands;
-    constexpr int late = 6142;              // Mastering at 48 kHz: the EQ's 4095 and the band split's 2047
+    constexpr int late = 12286;             // Mastering at 48 kHz: the phase repair's 6144, the EQ's 4095 and the band split's 2047
 
     using Bands = std::array<signals::Stereo, numBands>;
     using BandLevels = std::array<dynamic::Levels, numBands>;
@@ -1075,8 +1076,8 @@ PROREF_TEST (latencyIsTheLatencyModesAloneWithDynamics)
     struct Setting { float amount; float power; };
     const auto& solved = matched().data;
 
-    for (const auto e : { Expected { 44100.0, 6142 }, Expected { 48000.0, 6142 }, Expected { 88200.0, 12286 },
-                          Expected { 96000.0, 12286 }, Expected { 176400.0, 24574 }, Expected { 192000.0, 24574 } })
+    for (const auto e : { Expected { 44100.0, 12286 }, Expected { 48000.0, 12286 }, Expected { 88200.0, 24574 },
+                          Expected { 96000.0, 24574 }, Expected { 176400.0, 49150 }, Expected { 192000.0, 49150 } })
     {
         for (const auto lowLatency : { false, true })
         {
@@ -1495,7 +1496,7 @@ PROREF_TEST (oldSessionsLoadWithoutADynamicsMatch)
     if (xml == nullptr)
         return;
 
-    CHECK (xml->getIntAttribute ("stateVersion") == 3 && Processor::stateVersion == 3);
+    CHECK (xml->getIntAttribute ("stateVersion") == 4 && Processor::stateVersion == 4);
     xml->setAttribute ("stateVersion", 1);
     CHECK (dynamicsIn (*xml) != nullptr);
     xml->removeChildElement (dynamicsIn (*xml), true);
@@ -1546,7 +1547,7 @@ PROREF_TEST (oldSessionsLoadWithoutADynamicsMatch)
     // today's do.
     CHECK (p.getDynamics().measureReference());
     const auto now = xmlOf (saved (p));
-    CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 3 && dynamicsIn (*now) == nullptr);
+    CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 4 && dynamicsIn (*now) == nullptr);
 }
 
 PROREF_TEST (missingReferenceFileStillMatches)
@@ -2025,18 +2026,23 @@ PROREF_TEST (theTailTheHostIsToldCoversWhatStillComesOut)
     // clip ends: what the EQ and the bands still had to give is cut off. Counted from where my
     // mix ends in the output (its own end, as late as the plug-in is), everything is out within
     // the tail the host is told: at the lowest rate, where the tree's filters take the longest
-    // to die away, and at 48 kHz, in both modes.
+    // to die away, and at 48 kHz, in both modes. With the phase repair at work on a mix whose
+    // right channel is upside down, and without it.
+    struct Way { bool lowLatency, withPhase; };
     auto longest = 0.0;
 
     for (const auto sampleRate : { 44100.0, 48000.0 })
     {
-        for (const auto lowLatency : { false, true })
+        for (const auto& way : { Way { false, false }, Way { false, true }, Way { true, false }, Way { true, true } })
         {
+            const auto lowLatency = way.lowLatency;
             Processor p;
             p.setStateInformation (toneMatched().state.getData(), static_cast<int> (toneMatched().state.getSize()));
             setParameter (p, params::id::latencyMode, lowLatency ? 1.0f : 0.0f);
             setParameter (p, params::id::dynamicsAmount, 100.0f);
             setParameter (p, params::id::toneAmount, 100.0f);
+            setParameter (p, params::id::phaseAmount, 100.0f);
+            setParameter (p, params::id::phaseOn, way.withPhase ? 1.0f : 0.0f);
             p.setPlayConfigDetails (2, 2, sampleRate, 512);
             p.prepareToPlay (sampleRate, 512);
             CHECK (p.getReferences().waitUntilLoaded (30000));
@@ -2044,8 +2050,11 @@ PROREF_TEST (theTailTheHostIsToldCoversWhatStillComesOut)
             CHECK (p.getTone().getView().matched && p.getDynamics().getView().matched);
 
             const auto second = static_cast<int> (sampleRate);
-            const auto music = measure::programNoise (3 * second, 5);
-            const auto output = throughPlugIn (p, joined (music, silence (2 * second)));
+            const auto music = way.withPhase ? phaselab::rightInverted (phaselab::mixDown (phaselab::mixParts (sampleRate, 3.0)))
+                                             : measure::programNoise (3 * second, 5);
+            auto output = throughPlugIn (p, music);
+            CHECK (p.getPhase().activity().correcting == (way.withPhase && ! lowLatency));
+            output.append (throughPlugIn (p, silence (2 * second)));
             const auto ended = music.size() + p.getLatencySamples();
             auto last = -1, lastOver24Bits = -1;
 
@@ -2069,8 +2078,8 @@ PROREF_TEST (theTailTheHostIsToldCoversWhatStillComesOut)
                                                              << " ms after my mix has ended, and the host is told of " << 1000.0 * p.getTailLengthSeconds() << " ms");
             CHECK (allFinite (output));
 
-            std::printf ("    %5.0f Hz, %s: the last sample over -144 dBFS comes %.1f ms after my mix's end, the last that is not nothing %.1f ms (the host is told %.0f ms)\n",
-                         sampleRate, lowLatency ? "Low latency" : "Mastering  ", 1000.0 * (lastOver24Bits + 1) / sampleRate, 1000.0 * tail, 1000.0 * p.getTailLengthSeconds());
+            std::printf ("    %5.0f Hz, %s, Phase %s: the last sample over -144 dBFS comes %.1f ms after my mix's end, the last that is not nothing %.1f ms (the host is told %.0f ms)\n",
+                         sampleRate, lowLatency ? "Low latency" : "Mastering  ", way.withPhase ? "on " : "off", 1000.0 * (lastOver24Bits + 1) / sampleRate, 1000.0 * tail, 1000.0 * p.getTailLengthSeconds());
         }
     }
 
@@ -2109,7 +2118,7 @@ PROREF_TEST (aBounceUsesTheDynamicsAsTheyAre)
         CHECK (view.matched && ! view.solving);
     }
 
-    // What leaves the plug-in with no match: my mix as it was played, 6142 samples late.
+    // What leaves the plug-in with no match: my mix as it was played, 12286 samples late.
     const auto dry = delayedBy (joined (mine, input), late);
     const auto difference = largestDifference (bounces[0], 0, dry, mine.size(), 4800);
     CHECK_MSG (difference > 1.0e-4, "in its first 100 ms the bounce is " << difference << " from my mix");
@@ -2947,12 +2956,12 @@ PROREF_TEST (latencyIsRightWhenTheHostPreparesOnAThreadOfItsOwn)
     });
 
     host.join();
-    CHECK (p.getLatencySamples() == 12286);
+    CHECK (p.getLatencySamples() == 24574);
 
     // The update that had read 48 kHz comes in last.
     p.setLatencySamples (late);
     CHECK (deliverMessages());
-    CHECK_MSG (p.getLatencySamples() == 12286, "at 96 kHz the host is left with a latency of " << p.getLatencySamples());
+    CHECK_MSG (p.getLatencySamples() == 24574, "at 96 kHz the host is left with a latency of " << p.getLatencySamples());
 }
 
 PROREF_TEST (latencyIsToldByOneThreadAtATime)
@@ -3003,7 +3012,7 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     });
 
     CHECK (told.reached.wait (60000));
-    CHECK (p.getLatencySamples() == 12286);
+    CHECK (p.getLatencySamples() == 24574);
 
     // The latency mode changes now, and the message thread comes to report it.
     setParameter (p, params::id::latencyMode, 1.0f);
@@ -3012,7 +3021,7 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     const auto took = juce::Time::getMillisecondCounterHiRes() - before;
     CHECK_MSG (told.together.load() == 0, "two threads were telling the host its latency at once");
     CHECK_MSG (took < 30000.0, "the message thread waited " << took << " ms for the host's thread");
-    CHECK (p.getLatencySamples() == 12286);
+    CHECK (p.getLatencySamples() == 24574);
 
     // The message thread has other work meanwhile, and the plug-in sends for it too: the EQ's
     // thread does when it sees the new mode (done here, now). The message loop has its turn
@@ -3026,14 +3035,14 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     CHECK_MSG (told.inside.load() == 1, "the message loop came back only when the host's thread had been let go");
     CHECK_MSG (! p.hasMessagePending(), "the message thread sends for itself for as long as the host's thread is telling");
     CHECK (told.together.load() == 0);
-    CHECK (p.getLatencySamples() == 12286);
+    CHECK (p.getLatencySamples() == 24574);
 
     told.goOn.signal();
     host.join();
 
     // Its turn: Low latency at 96 kHz.
-    const auto wanted = engine::ToneMatch::latencyFor (96000.0, true) + engine::BandEngine::latencyFor (96000.0, true);
-    CHECK (wanted != 12286);
+    const auto wanted = Processor::latencyFor (96000.0, true);
+    CHECK (wanted != 24574);
     CHECK (deliverMessages());
     CHECK_MSG (p.getLatencySamples() == wanted, "in Low latency at 96 kHz the host is left with a latency of " << p.getLatencySamples() << ", not " << wanted);
     CHECK (told.together.load() == 0);
@@ -3048,7 +3057,7 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     // for the message thread when it lets go, and the host is told the latency of Mastering.
     told.reached.reset();
     told.goOn.reset();
-    p.setLatencySamples (12286);
+    p.setLatencySamples (24574);
 
     std::thread other ([&p] { p.updateLatency(); });
 
@@ -3066,7 +3075,7 @@ PROREF_TEST (latencyIsToldByOneThreadAtATime)
     other.join();
     CHECK_MSG (p.hasMessagePending(), "the thread that was telling the host has not sent for the message thread, which had come by meanwhile");
     CHECK (deliverMessages());
-    CHECK_MSG (p.getLatencySamples() == 12286, "back in Mastering at 96 kHz the host is left with a latency of " << p.getLatencySamples());
+    CHECK_MSG (p.getLatencySamples() == 24574, "back in Mastering at 96 kHz the host is left with a latency of " << p.getLatencySamples());
     CHECK (told.together.load() == 0);
     CHECK (! p.hasMessagePending());
     p.removeListener (&told);
@@ -3087,10 +3096,10 @@ PROREF_TEST (latencyIsRightWhenTheModeGoesAndComesBackAtOnce)
     p.setPlayConfigDetails (2, 2, 96000.0, 512);
     p.prepareToPlay (96000.0, 512);
     CHECK (deliverMessages());
-    CHECK (p.getLatencySamples() == 12286);
+    CHECK (p.getLatencySamples() == 24574);
 
-    const auto lowLatency = engine::ToneMatch::latencyFor (96000.0, true) + engine::BandEngine::latencyFor (96000.0, true);
-    CHECK (lowLatency != 12286);
+    const auto lowLatency = Processor::latencyFor (96000.0, true);
+    CHECK (lowLatency != 24574);
 
     // There and back, with the message thread's visit in between.
     const auto thereAndBack = [&p] (float there, float back, int latencyThere)
@@ -3120,11 +3129,11 @@ PROREF_TEST (latencyIsRightWhenTheModeGoesAndComesBackAtOnce)
             CHECK (p.getLatencySamples() == lowLatency);
         }
 
-        thereAndBack (fromLow ? 0.0f : 1.0f, fromLow ? 1.0f : 0.0f, fromLow ? 12286 : lowLatency);
+        thereAndBack (fromLow ? 0.0f : 1.0f, fromLow ? 1.0f : 0.0f, fromLow ? 24574 : lowLatency);
         p.getTone().update();
         CHECK (deliverMessages());
 
-        const auto wanted = fromLow ? lowLatency : 12286;
+        const auto wanted = fromLow ? lowLatency : 24574;
         CHECK_MSG (p.getLatencySamples() == wanted, "round " << round << ": the mode went and came back, and the host is left with a latency of "
                                                         << p.getLatencySamples() << ", not " << wanted);
         CHECK_MSG (! p.hasMessagePending(), "round " << round << ": the host has been told, and the message thread is still sent for");
@@ -3132,7 +3141,7 @@ PROREF_TEST (latencyIsRightWhenTheModeGoesAndComesBackAtOnce)
 
     // In a host nobody does the EQ's thread's look for it: the thread itself asks, at its
     // next look. Asked here until the host has been told, with the message loop running.
-    thereAndBack (0.0f, 1.0f, 12286);
+    thereAndBack (0.0f, 1.0f, 24574);
 
     for (const auto deadline = juce::Time::getMillisecondCounter() + 60000u;
          p.getLatencySamples() != lowLatency && juce::Time::getMillisecondCounter() < deadline;)
@@ -3191,15 +3200,15 @@ PROREF_TEST (latencyIsRightWhenTheModeChangesInTheMiddleOfAPrepare)
     CHECK_MSG (! told.armed.load(), "the host was not told a latency in the prepare, so the mode did not change in it");
     CHECK (isLowLatency (p));
 
-    auto wanted = engine::ToneMatch::latencyFor (96000.0, true) + engine::BandEngine::latencyFor (96000.0, true);
-    CHECK (wanted != 12286);
+    auto wanted = Processor::latencyFor (96000.0, true);
+    CHECK (wanted != 24574);
     CHECK_MSG (p.getLatencySamples() == wanted, "the first prepare, at 96 kHz, leaves the host with a latency of " << p.getLatencySamples()
                                                     << " in Low latency, not " << wanted);
 
     // The plug-in is as late as the host was told: not matched, an impulse is all that comes out.
     {
         signals::Stereo impulse;
-        impulse.left.assign (static_cast<size_t> (12286 + 4096), 0.0f);
+        impulse.left.assign (static_cast<size_t> (24574 + 4096), 0.0f);
         impulse.right = impulse.left;
         impulse.left[100] = 0.5f;
         impulse.right[100] = -0.25f;
@@ -3219,7 +3228,7 @@ PROREF_TEST (latencyIsRightWhenTheModeChangesInTheMiddleOfAPrepare)
     setParameter (p, params::id::latencyMode, 0.0f);
     p.getTone().update();
     CHECK (deliverMessages());
-    CHECK (p.getLatencySamples() == 12286);
+    CHECK (p.getLatencySamples() == 24574);
 
     told.armed.store (true);
     p.setPlayConfigDetails (2, 2, 48000.0, 512);
@@ -3227,7 +3236,7 @@ PROREF_TEST (latencyIsRightWhenTheModeChangesInTheMiddleOfAPrepare)
     CHECK_MSG (! told.armed.load(), "the host was not told a latency in the prepare, so the mode did not change in it");
     CHECK (isLowLatency (p));
 
-    wanted = engine::ToneMatch::latencyFor (48000.0, true) + engine::BandEngine::latencyFor (48000.0, true);
+    wanted = Processor::latencyFor (48000.0, true);
     CHECK (wanted != late);
     CHECK_MSG (p.getLatencySamples() == wanted, "a later prepare, at 48 kHz, leaves the host with a latency of " << p.getLatencySamples()
                                                     << " in Low latency, not " << wanted);

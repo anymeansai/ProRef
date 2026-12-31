@@ -168,7 +168,7 @@ PROREF_TEST (lockedProcessorIsItsInputWhateverTheBandsAreGiven)
     LockedProcessor locked;
     auto& p = locked.processor;
     CHECK (p.isLocked());
-    CHECK (p.getLatencySamples() == 6142);
+    CHECK (p.getLatencySamples() == 12286);
 
     // Every band 6 dB up at an Amount of 100 %, and in proportion below.
     proref::dsp::DynamicsProgram program;

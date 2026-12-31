@@ -73,6 +73,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id::stereoOn, 1 }, "Stereo", true));
 
+    // The phase repair: off until it is asked for. It needs no match, so on it would change the
+    // sound of a plug-in that nobody has touched.
+    layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id::phaseAmount, 1 }, "Phase amount",
+                                                             juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), range::phaseAmountDefault,
+                                                             juce::AudioParameterFloatAttributes().withLabel ("%")
+                                                                 .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)); })));
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id::phaseOn, 1 }, "Phase", false));
+
     return layout;
 }
 

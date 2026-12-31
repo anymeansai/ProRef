@@ -52,6 +52,16 @@ namespace
         return std::all_of (spectrum.begin(), spectrum.end(), [] (float v) { return std::isfinite (v) && v >= 0.0f; });
     }
 
+    /** Nothing that is not a number leaves the plug-in: silence in its place. What the chain
+        works on it cleans by itself; what it only delays it hands on as it came.
+    */
+    void silenceWhatIsNoNumber (float* samples, int count) noexcept
+    {
+        for (int i = 0; i < count; ++i)
+            if (! std::isfinite (samples[i]))
+                samples[i] = 0.0f;
+    }
+
     bool onMessageThread()
     {
         return juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread();
@@ -137,6 +147,10 @@ Processor::Processor (std::shared_ptr<licensing::Activation> activationToUse,
     stereoOn = state.getRawParameterValue (params::id::stereoOn);
     jassert (stereoAmount != nullptr && stereoOn != nullptr);
 
+    phaseAmount = state.getRawParameterValue (params::id::phaseAmount);
+    phaseOn = state.getRawParameterValue (params::id::phaseOn);
+    jassert (phaseAmount != nullptr && phaseOn != nullptr);
+
     // The host is told of a new latency from the message thread, whichever thread saw the change.
     tone.onLatencyModeChange = [this] { triggerAsyncUpdate(); };
 
@@ -192,6 +206,28 @@ engine::BandControls Processor::readBandControls() const noexcept
     return controls;
 }
 
+engine::PhaseControls Processor::readPhaseControls() const noexcept
+{
+    // As the Stereo Amount and key: one of the two that holds no number is no setting to go by.
+    const auto amount = phaseAmount->load (std::memory_order_relaxed);
+    const auto key = phaseOn->load (std::memory_order_relaxed);
+    const auto numbers = std::isfinite (amount) && std::isfinite (key);
+
+    engine::PhaseControls controls;
+    controls.amount = numbers ? amount * 0.01f : 0.0f;
+    controls.on = numbers && key > 0.5f;
+    return controls;
+}
+
+int Processor::latencyFor (double sampleRate, bool lowLatency) noexcept
+{
+    // The phase repair, the EQ and the band split after it, each as late as the latency mode
+    // makes it.
+    return engine::PhaseStage::latencyFor (sampleRate, lowLatency)
+         + engine::ToneMatch::latencyFor (sampleRate, lowLatency)
+         + engine::BandEngine::latencyFor (sampleRate, lowLatency);
+}
+
 void Processor::updateLatency()
 {
     // One thread at a time: a host may be preparing on a thread of its own while the message
@@ -227,9 +263,8 @@ void Processor::updateLatency()
                 modeTold = lowLatency ? 1 : 0;
         }
 
-        // The EQ and the band split after it, each as late as the latency mode makes it.
         if (rate > 0.0)
-            setLatencySamples (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency));
+            setLatencySamples (latencyFor (rate, lowLatency));
     }
 
     // Somebody came by meanwhile and went away again: the message thread reports once more,
@@ -246,7 +281,7 @@ void Processor::checkLatencyMode()
     // (automation, a control surface), with the message thread coming by in between for
     // something else: the host is told the latency of that moment, the EQ's thread finds the
     // mode it has its filter for, and the host kept the other mode's latency for good (told
-    // 0 samples at 96 kHz with the plug-in 12286 late). And a mode that changes in a prepare
+    // 0 samples at 96 kHz with the plug-in 24574 late). And a mode that changes in a prepare
     // between the host being told and the EQ being prepared, which the EQ takes in without
     // its thread seeing a change. So the look asks this as well: has the host been told a
     // latency for the mode that stands? If not, and nothing is owed already, it leaves word
@@ -365,6 +400,7 @@ void Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     player.prepare (sampleRate);
     monitor.prepare (sampleRate);
     analysis.prepare (sampleRate);
+    phase.prepare (sampleRate, samplesPerBlock);
     tone.prepare (sampleRate, samplesPerBlock);
     bands.prepare (sampleRate, samplesPerBlock);
 
@@ -392,6 +428,7 @@ void Processor::releaseResources() {}
 
 void Processor::reset()
 {
+    phase.reset();
     tone.reset();
     bands.reset();
 }
@@ -413,11 +450,16 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
     auto* right = buffer.getWritePointer (1);
 
     // Locked, the output is the input, bit for bit and as late as the plug-in always is, and
-    // nothing else happens.
+    // nothing else happens. (The EQ still takes a filter that waits for it: the latency mode
+    // comes with it, and the host is told of a new latency whether the plug-in is locked or not.)
     if (isLocked())
     {
+        tone.beginBlock();
+        phase.processLocked (left, right, numSamples, tone.runsLowLatency());
         tone.processLocked (left, right, numSamples);
         bands.processLocked (left, right, numSamples, tone.runsLowLatency());
+        silenceWhatIsNoNumber (left, numSamples);
+        silenceWhatIsNoNumber (right, numSamples);
         return;
     }
 
@@ -434,11 +476,17 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
         dynamics.update();
     }
 
-    // The chain. Bypassed, it puts out my signal as it came, equally late. The bands follow
-    // the latency mode the EQ is really in, which changes on a sample of its own choosing and
-    // not when the parameter does.
+    // The chain. Bypassed, it puts out my signal as it came, equally late. The phase repair and
+    // the bands follow the latency mode the EQ is really in, which changes on a sample of its
+    // own choosing and not when the parameter does. The repair comes before the EQ, so the EQ
+    // takes the filter that waits for it before either of them is asked for the mode.
+    tone.beginBlock();
+    const auto lowLatency = tone.runsLowLatency();
+    phase.process (left, right, numSamples, lowLatency, bypassed, readPhaseControls());
     tone.process (left, right, numSamples, bypassed);
-    bands.process (left, right, numSamples, tone.runsLowLatency(), bypassed, readBandControls());
+    bands.process (left, right, numSamples, lowLatency, bypassed, readBandControls());
+    silenceWhatIsNoNumber (left, numSamples);
+    silenceWhatIsNoNumber (right, numSamples);
 
     // A, my signal as it leaves, is measured whichever side is heard.
     analysis.pushMine (left, right, numSamples);
