@@ -91,9 +91,10 @@ void SideGainView::setGains (const std::array<float, numBands>& gainsDb)
         changed = changed || std::abs (shown[b] - drawn[b]) >= stepDb || isLit (shown[b]) != isLit (drawn[b]);
     }
 
-    // The glass and no more: the margin kept for its rim lies over the knob and the key beside it.
+    // The bars' part of the glass and no more: the rest of the view lies over the knobs and the
+    // key beside it.
     if (changed)
-        repaint (glass());
+        repaint (barsArea());
 }
 
 void SideGainView::setHeld (const std::array<bool, numBands>& nowHeld)
@@ -102,7 +103,7 @@ void SideGainView::setHeld (const std::array<bool, numBands>& nowHeld)
         return;
 
     held = nowHeld;
-    repaint (glass());
+    repaint (barsArea());
 }
 
 std::array<float, SideGainView::numBands> SideGainView::getShownGains() const noexcept
@@ -163,12 +164,15 @@ void SideGainView::paint (juce::Graphics& g)
     g.setColour (ember::col::screenFaint.withAlpha (0.6f));
     g.fillRect (inner.getX(), std::floor (layout.middle), inner.getWidth(), 1.0f);
 
-    // Only a paint of the whole glass counts as the bars drawn anew.
-    if (g.getClipBounds().contains (glass()))
+    // Only a paint of all the bars counts as the bars drawn anew.
+    if (g.getClipBounds().contains (barsArea()))
         drawn = shown;
 
     if (! matched)
         return;
+
+    // (The last trace of a bar's light would go a pixel further, and stay there when the bar goes.)
+    g.reduceClipRegion (barsArea());
 
     for (int b = 0; b < numBands; ++b)
     {

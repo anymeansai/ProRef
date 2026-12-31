@@ -116,6 +116,7 @@ public:
     */
     float getMatchReadoutRoom() const;
     static juce::String getKeyHints();
+    static juce::String getSmoothCaption();         // printed over Smooth's key
 
     /** What the read-out says for a few seconds when MATCH made no dynamics match, and so no
         stereo match either.
@@ -191,6 +192,7 @@ private:
     void refreshSlots();
     void refreshLevelReadout();
     void refreshTone();
+    void showSmoothing (int choice);
     void refreshDynamics();
     void pressMatch();
     void chooseFile();
@@ -221,8 +223,8 @@ private:
 
     // The EQ match.
     KnobSlider toneKnob;
-    KeyButton toneKey;
-    Segmented smoothSelector;
+    KeyButton toneKey, smoothKey;
+    int smoothing = 0;                      // which of Smooth's choices its key shows
 
     // The dynamics match.
     KnobSlider dynamicsKnob;

@@ -81,11 +81,11 @@ void BandGainView::setGains (const std::array<float, numBands>& gainsDb, double 
         changed = changed || std::abs (bar - drawn[b]) >= stepDb || isLit (bar) != isLit (drawn[b]);
     }
 
-    // The glass and no more. Its rim, outside it, never changes, and the margin kept for the rim
-    // lies over the knob and the key beside it: one column of it asked for, and the whole knob
-    // would be drawn again thirty times a second for the bars' sake.
+    // The bars' part of the glass and no more. The rest never changes, and the glass's ends and
+    // the margin kept for its rim lie over the knobs and the key beside it: one column of a knob
+    // asked for, and the whole knob would be drawn again thirty times a second for the bars' sake.
     if (changed)
-        repaint (glass());
+        repaint (barsArea());
 }
 
 std::array<float, BandGainView::numBands> BandGainView::getShownGains() const noexcept
@@ -122,14 +122,17 @@ void BandGainView::paint (juce::Graphics& g)
     g.setColour (ember::col::screenFaint.withAlpha (0.6f));
     g.fillRect (inner.getX(), std::floor (middle), inner.getWidth(), 1.0f);
 
-    // Only a paint of the whole glass counts as the bars drawn anew. The knob and the key beside
-    // it have a corner of the margin painted again now and then, which leaves the bars as they
-    // were on the screen.
-    if (g.getClipBounds().contains (glass()))
+    // Only a paint of all the bars counts as the bars drawn anew. The knobs and the key beside
+    // the glass have a corner of the view painted again now and then, which leaves the bars as
+    // they were on the screen.
+    if (g.getClipBounds().contains (barsArea()))
         drawn = shown;
 
     if (! matched)
         return;
+
+    // (The last trace of a bar's light would go a pixel further, and stay there when the bar falls.)
+    g.reduceClipRegion (barsArea());
 
     for (int b = 0; b < numBands; ++b)
     {

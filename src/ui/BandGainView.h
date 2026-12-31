@@ -44,6 +44,12 @@ public:
     void setGlassBounds (juce::Rectangle<int> glass)    { setBounds (glass.expanded (ember::keyMargin)); }
     juce::Rectangle<int> getGlassBounds() const         { return getBounds().reduced (ember::keyMargin); }
 
+    /** The part of the glass the bars and their light are drawn in, in the parent's coordinates:
+        it is what a bar that moves asks to have drawn again. It stops 2 px short of the glass's
+        two ends, because the right one lies over the edge of the knob in the next cell.
+    */
+    juce::Rectangle<int> getBarsBounds() const          { return barsArea() + getPosition(); }
+
     /** The gain each band is given now, in dB, low band first. Called at the window's refresh
         rate; how far a bar falls is taken from the time since the call before (a tenth of a
         second at the most: a window that was hidden does not find its bars dropped).
@@ -71,6 +77,7 @@ public:
 private:
     static bool isLit (float gainDb) noexcept;
     juce::Rectangle<int> glass() const noexcept         { return getLocalBounds().reduced (ember::keyMargin); }
+    juce::Rectangle<int> barsArea() const noexcept      { return glass().reduced (2, 0); }
 
     std::array<float, numBands> shown {};       // where each bar is
     std::array<float, numBands> drawn {};       // where each bar was when it was last painted
