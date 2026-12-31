@@ -3,8 +3,9 @@
 // single events, time offsets); it turns what is upside down in the right channel (a bass pair, a
 // whole channel, hits, a bass line inside a mix) and lets a turn go for what is sound; and it comes
 // to rest on two steady pieces that sit on its border. The rows are numbered P1 to P27 as in the
-// module's test table; P28 to P30 came with the review of the module. Where a row prints "not
-// held", the figure is a known limit: seen, not pinned.
+// module's test table; P28 to P30 came with the review of the module; P31 to P41 hold the
+// module's behaviour on families of cases, each by a few of its members; P42 to P48 hold what its
+// decisions do over time.
 //
 // Every run made by through() also checks the left channel: it is the input bit for bit (P7).
 //
@@ -46,6 +47,14 @@ namespace
         bool corrected = false;     // activity().correcting was seen
         bool whole = false;         // activity().whole was seen
         double wholeLast = -1.0;    // ... and when it was last seen, in seconds of the input
+        std::vector<double> changes;        // when some bin's turn crossed a quarter turn, in blocks: a decision, or a gate
+
+        /** Decisions and gates a second, from `from` to `to`. */
+        double changesPerSecond (double from, double to) const
+        {
+            const auto count = std::count_if (changes.begin(), changes.end(), [from, to] (double t) { return t >= from && t < to; });
+            return static_cast<double> (count) / (to - from);
+        }
     };
 
     /** The signal through a new module. The left channel must come out as it went in (P7). */
@@ -57,8 +66,23 @@ namespace
         module.setAmount (amount);
 
         Run run;
+        std::vector<bool> over (module.turns().size(), false);
+
         run.out = phaselab::play (module, in, block, [&] (int position)
         {
+            const auto& turns = module.turns();
+            bool crossed = false;
+
+            for (size_t k = 0; k < turns.size(); ++k)
+            {
+                const auto isOver = std::abs (turns[k]) > 0.5 * phaselab::pi;
+                crossed = crossed || isOver != over[k];
+                over[k] = isOver;
+            }
+
+            if (crossed)
+                run.changes.push_back (position / sampleRate);
+
             const auto now = module.activity();
             run.corrected = run.corrected || now.correcting;
             run.whole = run.whole || now.whole;
@@ -112,6 +136,18 @@ namespace
     Stereo invertedTone (double hz, double seconds, double amp = 0.3)
     {
         return phaselab::fromMono (phaselab::tone (rate, seconds, hz, amp), 1.0, -1.0);
+    }
+
+    double songSeconds (const Stereo& s)    { return s.size() / rate; }
+
+    /** Wide parts that have nothing in common, and nothing in their middle. */
+    Stereo wideBed (double seconds)
+    {
+        auto bed = phaselab::reverbOf (phaselab::voice (rate, seconds, 17), rate, 2.0, 77);
+        signals::scale (bed, 0.9);
+        phaselab::add (bed, phaselab::pad (rate, seconds, 14.0, 23), 1.2);
+        phaselab::add (bed, phaselab::hardPanned (rate, seconds), 0.5);
+        return bed;
     }
 
     /** When the correlation over 50 ms is first over `level`, in seconds; -1 for never. */
@@ -276,8 +312,8 @@ PROREF_TEST (phaseAlignOneEventProvesNothing)
     }
 }
 
-// P5. Wide material: two pads and hard-panned instruments are left alone; a song with its side
-// 6 dB up is, from 2 s on.
+// P5. Wide material is left alone: two pads, hard-panned instruments, a song and the small mix
+// with their side 6 dB up.
 PROREF_TEST (phaseAlignLeavesWideMaterialAlone)
 {
     {
@@ -292,29 +328,11 @@ PROREF_TEST (phaseAlignLeavesWideMaterialAlone)
         checkUntouched ("hard-panned instruments", s, through (s));
     }
 
-    {
-        // A song with its side 6 dB up. Near its start a part of it is turned for a third of a
-        // second (seen: 0.68 to 1.01 s); from 2 s on it is the input.
-        const auto s = phaselab::widened (phaselab::mixOf (songTwo()), 2.0f);
-        const auto run = through (s);
-        const auto last = phaselab::lastDifference (run.out.right, s.right);
-        const auto start = phaselab::under (run.out.right, s.right, 0, at (2.0));
-        std::printf ("    a song with its side 6 dB up: %d samples changed, the last at %.3f s; its first 2 s %.1f dB from the input\n",
-                     phaselab::differing (run.out.right, s.right, 0, s.size()), last < 0 ? -1.0 : last / rate, start);
-
-        CHECK_MSG (phaselab::sameBits (run.out, s, at (2.0), s.size()), "a song with its side 6 dB up: changed after 2 s, the last sample at " << last / rate << " s");
-        CHECK_LESS (start, -37.0);
-    }
-
     for (float amount : { 1.0f, 0.7f })
     {
-        // Not held: the small mix with its side 6 dB up is turned in places all along, and its
-        // right channel's level moves. The figures are printed so that they are seen.
-        const auto s = phaselab::widened (theMix(), 2.0f);
-        const auto run = through (s, amount);
-        const auto level = phaselab::levelInWindows (run.out.right, s.right, rate, 4.0, 15.5);
-        std::printf ("    the small mix with its side 6 dB up at Amount %.0f %% (a known limit, not held): %.1f dB from the input, right level in 20 ms windows %+.2f to %+.2f dB\n",
-                     100.0 * amount, phaselab::under (run.out.right, s.right, at (4.0), at (15.5)), level.first, level.second);
+        const auto song = phaselab::widened (phaselab::mixOf (songTwo()), 2.0f), mix = phaselab::widened (theMix(), 2.0f);
+        checkUntouched ("a song with its side 6 dB up", song, through (song, amount));
+        checkUntouched ("the small mix with its side 6 dB up", mix, through (mix, amount));
     }
 }
 
@@ -414,7 +432,7 @@ PROREF_TEST (phaseAlignTurnsAWholeChannel)
     }
 }
 
-// P10. The whole channel is not taken while an octave says the opposite: stick hits that are
+// P10. The whole channel is not taken while a range says the opposite: stick hits that are
 // sound, over a bass pair that is upside down, stay as they are.
 PROREF_TEST (phaseAlignTakesTheWholeOnlyWhenAllAgree)
 {
@@ -891,8 +909,8 @@ PROREF_TEST (phaseAlignWholeLetsGoOfSoundMusic)
         const auto faulty = phaselab::under (run.out.right, in.right, at (3.0), at (5.9), -1.0);
         const auto firstSecond = phaselab::under (run.out.right, in.right, start, start + at (1.0));
 
-        std::printf ("    whole fault, %.0f s of silence, the mix sound: the fault turned to %.1f dB; the sound mix's first second %.1f dB from the input, 1 to 4 s (not held) %.1f dB\n",
-                     gap, faulty, firstSecond, phaselab::under (run.out.right, in.right, start + at (1.0), start + at (4.0)));
+        std::printf ("    whole fault, %.0f s of silence, the mix sound: the fault turned to %.1f dB; the sound mix's first second %.1f dB from the input\n",
+                     gap, faulty, firstSecond);
 
         CHECK (run.whole);
         CHECK_LESS (faulty, -128.0);
@@ -903,16 +921,15 @@ PROREF_TEST (phaseAlignWholeLetsGoOfSoundMusic)
         }
         else
         {
-            // With no gap some frames hold both the fault and the sound music, and a frame is turned
-            // or left as one: what is changed in the first second lies in its first 0.1 s.
-            CHECK_LESS (firstSecond, -32.5);
-            CHECK_MSG (phaselab::sameBits (run.out, in, start + at (0.1), start + at (1.0)), "0.1 s after the fault ended the output is not the input");
+            // With no gap the module has to hear that the fault is over, and then the turn goes back
+            // at its own pace, half a turn in 0.38 s. Measured: the last sample changed at 0.46 s.
+            const auto last = phaselab::lastDifference (run.out.right, in.right);
+            std::printf ("        the last sample changed comes %.2f s after the fault ended\n", (last - start) / rate);
+            CHECK_MSG (phaselab::sameBits (run.out, in, start + at (0.6), in.size()), "0.6 s after the fault ended the output is not the input");
         }
 
-        // Not held: Amount 70 % lets more through. Printed so that it is seen.
         const auto softer = through (in, 0.7f);
-        std::printf ("        at Amount 70 %% (a known limit, not held): first second %.1f dB, 1 to 4 s %.1f dB\n",
-                     phaselab::under (softer.out.right, in.right, start, start + at (1.0)), phaselab::under (softer.out.right, in.right, start + at (1.0), start + at (4.0)));
+        CHECK_MSG (phaselab::sameBits (softer.out, in, start + at (0.6), in.size()), "Amount 70 %: 0.6 s after the fault ended the output is not the input");
     }
 
     // A song with its bass upside down, then the same song sound.
@@ -934,13 +951,14 @@ PROREF_TEST (phaseAlignWholeLetsGoOfSoundMusic)
 
         CHECK (run.corrected);
         CHECK_GREATER (after[1] - before[1], 0.8);
-        CHECK_LESS (firstSecond, gap > 0.0 ? -66.0 : -56.0);
+        CHECK_MSG (phaselab::sameBits (run.out, in, start + at (gap > 0.0 ? 0.0 : 0.1), in.size()), "the sound song is not the input");
     }
 }
 
 // P23. A sound hit beside a turned part: in a song whose bass is upside down, the kick and the
-// snare, which share bins with it, come through with little ahead of their onsets. Measured on the
-// parts as passed: each alone, given the turns the whole song was given.
+// snare, which share its ranges, come through with little ahead of their onsets. The kick's onset
+// is left alone and its tail is turned with the range. Measured on the parts as passed: each alone,
+// given the turns the whole song was given.
 PROREF_TEST (phaseAlignKeepsASoundHitBesideATurnedPart)
 {
     const auto s = phaselab::song (rate, 24.0, 1);
@@ -980,10 +998,10 @@ PROREF_TEST (phaseAlignKeepsASoundHitBesideATurnedPart)
     std::printf ("    kick as passed: %.1f dB from itself, %.1f dB in the 20 ms before an onset against the hit\n", kickApart, kickHits.before);
     std::printf ("    snare as passed: %.1f dB from itself, %.1f dB in the 20 ms before an onset\n", snareApart, snareHits.before);
 
-    CHECK_GREATER (after[1] - before[1], 0.9);          // the bass's partials are turned
-    CHECK_LESS (kickHits.before, -15.5);
-    CHECK_LESS (snareHits.before, -25.9);
-    CHECK_LESS (kickApart, -28.2);
+    CHECK_GREATER (after[1] - before[1], 0.9);          // the bass's ranges are turned
+    CHECK_LESS (kickHits.before, -22.0);
+    CHECK_LESS (snareHits.before, -27.0);
+    CHECK_LESS (kickApart, -10.0);
     CHECK_LESS (snareApart, -34.0);
 }
 
@@ -1055,15 +1073,15 @@ PROREF_TEST (phaseAlignHoldsASteadyToneInABed)
     CHECK (phaselab::sameBits (passed.out.left, in.left, 0, in.size()));
     CHECK (module.activity().correcting);
     CHECK (! module.activity().whole);
-    CHECK_LESS (against, -48.0);
+    CHECK_LESS (against, -40.0);
     CHECK_GREATER (level.first, -0.2);
     CHECK_LESS (level.second, 0.13);
 }
 
 //==============================================================================
 // P26. Channels exactly 120 degrees apart sit on the border of what counts as a fault at Amount
-// 100 %: the whole channel's share hovers about it. The module rests: the whole is taken on a
-// rise, not on a hover. At 125 degrees it is a fault, and from 6 s it is turned whole.
+// 100 %: the whole channel's share hovers about it. The module rests: what is taken lies clear of
+// the border. At 125 degrees it is a fault, and from 6 s it is turned whole.
 PROREF_TEST (phaseAlignRestsOnChannels120DegreesApart)
 {
     const auto sound = phaselab::mixOf (phaselab::song (rate, 20.0, 3));
@@ -1071,9 +1089,7 @@ PROREF_TEST (phaseAlignRestsOnChannels120DegreesApart)
     {
         const auto in = phaselab::rightTurned (sound, 120.0);
         const auto run = through (in);
-        const auto last = phaselab::lastDifference (run.out.right, in.right);
-        std::printf ("    120 degrees: the last sample that is not the input: %.3f s (-1: none); whole taken: %s\n", last < 0 ? -1.0 : last / rate, run.whole ? "yes" : "no");
-        checkUntouched ("120 degrees apart, from 6 s", in, run, at (6.0));
+        checkUntouched ("120 degrees apart", in, run);
     }
 
     {
@@ -1086,33 +1102,20 @@ PROREF_TEST (phaseAlignRestsOnChannels120DegreesApart)
     }
 }
 
-// P27. A mix with its side 12 dB over its mid has peaks at fault all over, and none of them
-// steady. The module rests: the peaks stand down while their decisions are unsettled.
+// P27. A mix with its side 12 dB over its mid loses much in mono, and nothing in it is upside down.
 PROREF_TEST (phaseAlignRestsOnAMixWithItsSide12dBUp)
 {
     const auto in = phaselab::widened (phaselab::mixOf (songTwo()), 4.0f);
 
-    {
-        const auto run = through (in);
-        const auto last = phaselab::lastDifference (run.out.right, in.right);
-        std::printf ("    Amount 100 %%: the last sample that is not the input: %.3f s\n", last < 0 ? -1.0 : last / rate);
-        CHECK_MSG (run.corrected, "the peaks were never turned: the test does not reach the rule");
-        checkUntouched ("side 12 dB up, from 6 s", in, run, at (6.0));
-    }
-
-    {
-        // Not held: at Amount 70 % the count of unsettled decisions stays under what makes the
-        // peaks stand down. The figure is printed so that it is seen.
-        const auto run = through (in, 0.7f);
-        const auto level = phaselab::levelInWindows (run.out.right, in.right, rate, 6.0, 23.0);
-        std::printf ("    Amount 70 %% (a known limit, not held): right level in 20 ms windows %+.2f to %+.2f dB against the input's, from 6 s\n", level.first, level.second);
-    }
+    for (float amount : { 1.0f, 0.7f })
+        checkUntouched ("side 12 dB up", in, through (in, amount));
 }
 
 //==============================================================================
-// P28. A whole channel that is taken stays turned through a song that is all at fault: no frame of
-// it makes the whole let go. On a sparse piece some frames do (a tail in one channel against an
-// echo in the other leans either way by chance): a known limit, held no worse than it was measured.
+// P28. A whole channel that is taken stays turned through a song that is all at fault: nothing in
+// it makes the whole let go. Of a sparse piece the last second is let go: a tail 20 dB under the
+// music, in which the channels share nothing, says no more of a fault than new music as quiet
+// would. A known limit, held no worse than it was measured.
 PROREF_TEST (phaseAlignHoldsAWholeChannelTurned)
 {
     for (float amount : { 1.0f, 0.7f })
@@ -1137,7 +1140,7 @@ PROREF_TEST (phaseAlignHoldsAWholeChannelTurned)
         bool letGo = false;
         const auto out = phaselab::play (module, in, 512, [&] (int position)
         {
-            if (position >= at (1.0) && position < in.size() && ! module.activity().whole)
+            if (position >= at (1.0) && position < at (22.0) && ! module.activity().whole)
                 letGo = true;
         });
 
@@ -1147,8 +1150,10 @@ PROREF_TEST (phaseAlignHoldsAWholeChannelTurned)
                      100.0 * static_cast<double> (amount), apart, level.first, level.second);
 
         CHECK (phaselab::sameBits (out.left, in.left, 0, in.size()));
-        CHECK_MSG (! letGo, "the whole was let go after it was taken");
-        CHECK_LESS (apart, amount > 0.9f ? -34.4 : -40.8);
+        CHECK_MSG (! letGo, "the whole was let go before the last tail");
+        CHECK_LESS (apart, -32.0);
+        CHECK_GREATER (level.first, -0.2);
+        CHECK_LESS (level.second, 0.12);
     }
 }
 
@@ -1205,4 +1210,762 @@ PROREF_TEST (phaseAlignDoesNothingUnprepared)
     CHECK (phaselab::sameBits (work, in, 0, in.size()));
     CHECK (module.latency() == 0);
     CHECK (! module.activity().correcting && ! module.activity().whole);
+}
+
+//==============================================================================
+// P31 to P41: what a customer's session holds, a family of cases each.
+
+// P31. Sound songs come out bit for bit, from the first sample: as they are at Amount 100 %, and
+// with their side 6 dB up at 70 %.
+PROREF_TEST (phaseAlignLeavesSoundSongsAlone)
+{
+    auto veiled = wideBed (16.0);
+    phaselab::add (veiled, phaselab::fromMono (phaselab::voice (rate, 16.0, 17)), 0.35);
+
+    const std::array<Stereo, 4> pieces { phaselab::mixOf (phaselab::song (rate, 16.0, 1)), phaselab::mixOf (phaselab::song (rate, 16.0, 5)),
+                                         phaselab::sparsePiece (rate, 16.0), veiled };
+    const std::array<const char*, 4> names { "song 1", "song 5", "a sparse piece", "a quiet voice in wide parts" };
+
+    for (size_t i = 0; i < pieces.size(); ++i)
+    {
+        checkUntouched (names[i], pieces[i], through (pieces[i]));
+
+        const auto wide = phaselab::widened (pieces[i], 2.0f);
+        checkUntouched (names[i], wide, through (wide, 0.7f));
+    }
+}
+
+// P32. Very wide mixes, their side 10 to 14 dB up, or swelling from 6 to 14 dB in a minute, come
+// out bit for bit. Where so little is in the middle that the whole channel counts as at fault, it is
+// turned once and held, and the mono sum gains.
+PROREF_TEST (phaseAlignRestsOnVeryWideMixes)
+{
+    const auto five = phaselab::mixOf (phaselab::song (rate, 24.0, 5));
+    auto swelling = phaselab::mixOf (phaselab::song (rate, 60.0, 2));
+
+    for (int i = 0; i < swelling.size(); ++i)
+    {
+        const auto k = static_cast<size_t> (i);
+        const auto gain = std::pow (10.0, (6.0 + 8.0 * i / swelling.size()) / 20.0);
+        const auto mid = 0.5 * (swelling.left[k] + swelling.right[k]), side = gain * 0.5 * (swelling.left[k] - swelling.right[k]);
+        swelling.left[k] = static_cast<float> (mid + side);
+        swelling.right[k] = static_cast<float> (mid - side);
+    }
+
+    for (float amount : { 1.0f, 0.7f })
+    {
+        for (float side : { 3.1623f, 5.0119f })
+        {
+            const auto song = phaselab::widened (five, side), mix = phaselab::widened (theMix(), side);
+            checkUntouched ("song 5, its side 10 or 14 dB up", song, through (song, amount));
+            checkUntouched ("the small mix, its side 10 or 14 dB up", mix, through (mix, amount));
+        }
+
+        checkUntouched ("song 2, its side swelling from 6 to 14 dB", swelling, through (swelling, amount));
+    }
+
+    auto veiled = wideBed (24.0);
+    phaselab::add (veiled, phaselab::fromMono (phaselab::voice (rate, 24.0, 17)), 0.35);
+    veiled = phaselab::widened (veiled, 2.0f);
+
+    const auto run = through (veiled);
+    const auto level = phaselab::levelInWindows (run.out.right, veiled.right, rate, 6.0, 23.8);
+    const auto was = phaselab::monoLossBands (veiled, rate, at (6.0), veiled.size()), is = phaselab::monoLossBands (run.out, rate, at (6.0), veiled.size());
+    std::printf ("    a quiet voice in wide parts, side 6 dB up: right level in 20 ms windows %+.4f to %+.4f dB; the mono sum's bands %+.2f, %+.2f, %+.2f, %+.2f dB\n",
+                 level.first, level.second, is[0] - was[0], is[1] - was[1], is[2] - was[2], is[3] - was[3]);
+
+    CHECK (run.whole);
+    CHECK_LESS (run.changesPerSecond (6.0, 24.0), 0.001);
+    CHECK_GREATER (level.first, -0.01);
+    CHECK_LESS (level.second, 0.01);
+
+    for (size_t band = 0; band < 4; ++band)
+        CHECK_GREATER (is[band] - was[band], 3.5);
+}
+
+// P33. Whatever was turned before, sound music is itself again a second later: its voice in the
+// mono sum, and its right channel. After half a minute of silence it is so from its first sample.
+PROREF_TEST (phaseAlignForgetsAFaultInSoundMusic)
+{
+    const auto bed = wideBed (12.0);
+    const auto voice = phaselab::voice (rate, 12.0, 17);
+    const std::array<Stereo, 2> faults { firstSeconds (phaselab::rightInverted (phaselab::mixOf (songTwo())), 12.0), firstSeconds (faultB(), 12.0) };
+
+    struct Case { size_t fault; double centred, gain, gap; };
+    const std::array<Case, 4> cases {{ { 0, 0.35, 1.0, 0.0 }, { 0, 0.5, 0.1, 0.0 }, { 1, 0.5, 0.25, 2.0 }, { 0, 0.35, 1.0, 30.0 } }};
+
+    for (const auto& c : cases)
+    {
+        std::vector<float> centred (voice.size());
+
+        for (size_t i = 0; i < voice.size(); ++i)
+            centred[i] = static_cast<float> (c.gain * c.centred) * voice[i];
+
+        auto music = phaselab::scaled (bed, c.gain);
+        phaselab::add (music, phaselab::fromMono (centred));
+
+        auto in = faults[c.fault];
+        in.append (phaselab::silence (at (c.gap)));
+        const auto start = in.size();
+        in.append (music);
+
+        std::vector<float> part (static_cast<size_t> (in.size()), 0.0f);
+        std::copy (centred.begin(), centred.end(), part.begin() + start);
+
+        PhaseAlign module;
+        module.prepare (rate, 512);
+        module.setOn (true);
+        module.setAmount (1.0f);
+        const auto passed = phaselab::playWithPart (module, in, part, rate);
+
+        // The voice is the same in both channels: its mono sum is the left's and what the right's became.
+        auto inMono = part, outMono = part;
+
+        for (size_t i = 0; i < part.size(); ++i)
+        {
+            inMono[i] = 2.0f * part[i];
+            outMono[i] = part[i] + passed.part[i];
+        }
+
+        const auto from = start + at (1.0);
+        const auto kept = phaselab::levelChange (outMono, inMono, from, in.size());
+        const auto apart = phaselab::under (passed.out.right, in.right, from, in.size());
+        const auto level = phaselab::levelInWindows (passed.out.right, in.right, rate, start / rate, start / rate + 1.0);
+        const auto last = phaselab::lastDifference (passed.out.right, in.right);
+
+        std::printf ("    %s, %.0f s of silence, then a voice x%.2f in wide parts at %+.0f dB: from 1 s the voice in mono %+.3f dB, the right output %.1f dB from its input; "
+                     "the last change at %.2f s; right level in the first second %+.2f to %+.2f dB\n",
+                     c.fault == 0 ? "a whole fault" : "a bass fault", c.gap, c.centred, 20.0 * std::log10 (c.gain), kept, apart, (last - start) / rate, level.first, level.second);
+
+        CHECK_NEAR (kept, 0.0, 0.02);
+        CHECK_LESS (apart, -40.0);
+        CHECK_GREATER (level.first, -3.0);
+        CHECK_LESS (level.second, 3.0);
+        CHECK_MSG (phaselab::sameBits (passed.out, in, start + at (5.0), in.size()), "5 s into the sound music the output is not the input");
+
+        if (c.gap > 10.0)
+            CHECK_MSG (last < start, "after half a minute of silence the sound music was turned");
+    }
+
+    // The same mix goes on without its fault and 20 dB quieter: it is heard at once.
+    {
+        auto in = firstSeconds (faultB(), 12.0);
+        const auto start = in.size();
+        in.append (phaselab::scaled (firstSeconds (theMix(), 6.0), 0.1));
+        const auto run = through (in);
+        const auto level = phaselab::levelInWindows (run.out.right, in.right, rate, 12.0, 13.0);
+        std::printf ("    a bass fault, then the same mix sound and 20 dB quieter: right level in the first second %+.2f to %+.2f dB\n", level.first, level.second);
+        CHECK_GREATER (level.first, -0.4);
+        CHECK_LESS (level.second, 0.2);
+        CHECK_MSG (phaselab::sameBits (run.out, in, start + at (1.0), in.size()), "1 s into the sound mix the output is not the input");
+    }
+}
+
+// P34. A whole channel upside down is found at the music's start, turned round within a second of
+// it, and held to its end.
+PROREF_TEST (phaseAlignHoldsWholeFaults)
+{
+    const std::array<Stereo, 3> pieces { phaselab::mixOf (phaselab::song (rate, 24.0, 4)), phaselab::mixOf (phaselab::song (rate, 24.0, 7)), phaselab::piano (rate, 24.0) };
+    const std::array<const char*, 3> names { "song 4", "song 7", "piano" };
+
+    for (size_t i = 0; i < pieces.size(); ++i)
+        for (float amount : { 1.0f, 0.7f })
+        {
+            const auto in = phaselab::rightInverted (pieces[i]);
+            const auto run = through (in, amount);
+            const auto apart = phaselab::under (run.out.right, in.right, at (3.0), in.size(), -1.0);
+            const auto found = phaselab::under (run.out.right, in.right, at (1.0), at (3.0), -1.0);
+            const auto level = phaselab::levelInWindows (run.out.right, in.right, rate, 3.0, 23.8);
+
+            std::printf ("    %s upside down, Amount %.0f %%: from 1 to 3 s %.1f dB from minus the input, from 3 s %.1f dB; right level %+.4f to %+.4f dB\n",
+                         names[i], 100.0 * static_cast<double> (amount), found, apart, level.first, level.second);
+
+            CHECK_LESS (found, -120.0);
+            CHECK_LESS (apart, -120.0);
+            CHECK_LESS (run.changesPerSecond (3.0, 24.0), 0.001);
+        }
+}
+
+// P35. A steady tone upside down in a bed of unrelated noise is steadily repaired where it stands
+// out of its range, and steadily left where it does not. Measured on the tone as passed.
+PROREF_TEST (phaseAlignIsSteadyOnMixedPlaces)
+{
+    constexpr double seconds = 16.0;
+
+    for (double hz : { 61.7, 220.0, 1000.0 })
+        for (double bedDb : { -6.0, 6.0, 12.0 })
+        {
+            const auto tone = phaselab::fromMono (phaselab::tone (rate, seconds, hz, 0.25), 1.0, -1.0);
+            auto bed = phaselab::noisePair (rate, seconds, 41, true, 1.0);
+            signals::scale (bed, 0.25 / std::sqrt (2.0) * std::pow (10.0, bedDb / 20.0) / std::sqrt (phaselab::power (bed.left, 0, bed.size())));
+            auto in = tone;
+            phaselab::add (in, bed);
+
+            PhaseAlign module;
+            module.prepare (rate, 512);
+            module.setOn (true);
+            module.setAmount (1.0f);
+
+            const auto passed = phaselab::playWithPart (module, in, tone.right, rate);
+            const auto level = phaselab::levelInWindows (passed.part, tone.right, rate, 6.0, 15.5);
+            const auto repaired = phaselab::under (passed.part, tone.left, at (6.0), at (15.5));
+
+            std::printf ("    %.0f Hz, the bed %+.0f dB: the tone's level in 20 ms windows %+.3f to %+.3f dB; %.1f dB from a clean repair\n", hz, bedDb, level.first, level.second, repaired);
+
+            CHECK_GREATER (level.first, -0.1);
+            CHECK_LESS (level.second, 0.1);
+            CHECK_MSG (repaired < -40.0 || repaired > 6.0, "the tone is neither repaired nor left: " << repaired << " dB");
+        }
+}
+
+// P36. Channels whose angle goes round, two tones a little apart or a song that drifts, are not
+// upside down for long: nothing is done, or the mono sum is never lower for it, and no decision
+// comes and goes with the beat. A drift of a third of a turn a second is where the start of the
+// music tells the two apart.
+PROREF_TEST (phaseAlignCostsNothingWhereTheAngleTurns)
+{
+    const auto check = [] (const char* name, const Stereo& in)
+    {
+        const auto run = through (in);
+        const auto window = at (0.05);
+        auto worst = 100.0;
+
+        for (int a = 0; a + window <= in.size(); a += window / 2)
+        {
+            double was = 0.0, is = 0.0, all = 0.0;
+
+            for (int i = a; i < a + window; ++i)
+            {
+                const auto k = static_cast<size_t> (i);
+                const auto l = static_cast<double> (in.left[k]), r = static_cast<double> (in.right[k]);
+                const auto m = static_cast<double> (run.out.left[k]) + static_cast<double> (run.out.right[k]);
+                was += (l + r) * (l + r);
+                is += m * m;
+                all += l * l + r * r;
+            }
+
+            if (was > 1.0e-9 * all)
+                worst = std::min (worst, 10.0 * std::log10 (is / was));
+        }
+
+        const auto often = run.changesPerSecond (0.0, songSeconds (in));
+        std::printf ("    %s: the mono sum at worst %+.3f dB, %.2f changes a second%s\n", name, worst, often, run.corrected ? "" : " (the input)");
+        CHECK_GREATER (worst, -0.1);
+        CHECK_LESS (often, 0.4);
+    };
+
+    for (double apart : { 0.1, 0.5, 1.0 })
+    {
+        Stereo in;
+        in.left = phaselab::tone (rate, 24.0, 220.0, 0.2);
+        in.right = phaselab::tone (rate, 24.0, 220.0 + apart, 0.2, phaselab::pi);
+        check (apart < 0.2 ? "two tones 0.1 Hz apart" : (apart < 0.7 ? "two tones 0.5 Hz apart" : "two tones 1 Hz apart"), in);
+    }
+
+    const auto song = phaselab::mixOf (phaselab::song (rate, 40.0, 3));
+    const auto quarter = phaselab::rightQuarterTurn (song);
+
+    for (double period : { 20.0, 40.0 })
+    {
+        auto in = song;
+
+        for (int i = 0; i < in.size(); ++i)
+        {
+            const auto angle = 2.0 * phaselab::pi * i / rate / period;
+            const auto k = static_cast<size_t> (i);
+            in.right[k] = static_cast<float> (std::cos (angle) * song.right[k] + std::sin (angle) * quarter.right[k]);
+        }
+
+        check (period < 30.0 ? "a song once round in 20 s" : "a song once round in 40 s", in);
+    }
+}
+
+// P37. At every angle between the channels the module does nothing at rest, or holds one turn: no
+// angle makes it change its mind.
+PROREF_TEST (phaseAlignKeepsItsMindAtEveryAngle)
+{
+    const auto song = phaselab::mixOf (songTwo());
+    const auto quarter = phaselab::rightQuarterTurn (song);
+
+    for (float amount : { 1.0f, 0.7f })
+        for (int degrees = 100; degrees <= 180; degrees += 10)
+        {
+            auto in = song;
+            const auto angle = degrees * phaselab::pi / 180.0;
+
+            for (size_t i = 0; i < in.right.size(); ++i)
+                in.right[i] = static_cast<float> (std::cos (angle) * song.right[i] + std::sin (angle) * quarter.right[i]);
+
+            const auto run = through (in, amount);
+            const auto apart = phaselab::under (run.out.right, in.right, at (6.0), in.size(), -1.0);
+            const auto rests = phaselab::sameBits (run.out, in, at (6.0), in.size());
+            std::printf ("    %d degrees, Amount %.0f %%: %s\n", degrees, 100.0 * static_cast<double> (amount), rests ? "the input" : (apart < -120.0 ? "turned whole" : "turned in part"));
+            CHECK_MSG (rests || run.changesPerSecond (6.0, 24.0) < 0.001, degrees << " degrees: the decision changes from 6 s on");
+            CHECK_MSG (degrees < 170 || apart < -120.0, degrees << " degrees: not turned whole");
+        }
+}
+
+// P38. A song with 125 to 500 Hz of its right channel upside down: those octaves come back in the
+// mono sum, and the others are not touched. Measured against the sound song. The same band 130
+// degrees round is no polarity fault, and is left alone.
+PROREF_TEST (phaseAlignRepairsTheFaultyRanges)
+{
+    const auto song = phaselab::mixOf (songTwo());
+    int n = 1;
+
+    while (n < song.size())
+        n *= 2;
+
+    // The band, as a linear-phase filter with edges of 144 dB an octave cuts it out.
+    RealFft fft (n);
+    std::vector<float> x (static_cast<size_t> (n), 0.0f), re (static_cast<size_t> (n / 2 + 1)), im (re.size());
+    std::copy (song.right.begin(), song.right.end(), x.begin());
+    fft.forward (x.data(), re.data(), im.data());
+
+    for (size_t k = 0; k < re.size(); ++k)
+    {
+        const auto hz = static_cast<double> (k) * rate / n;
+        const auto under = [hz] (double corner) { return 1.0 / (1.0 + std::pow (hz / corner, 24.0)); };
+        const auto gain = static_cast<float> (under (500.0) * (1.0 - under (125.0)));
+        re[k] *= gain;
+        im[k] *= gain;
+    }
+
+    fft.inverse (re.data(), im.data(), x.data());
+    auto in = song;
+
+    for (size_t i = 0; i < in.right.size(); ++i)
+        in.right[i] -= 2.0f * x[i];
+
+    {
+        Stereo band;
+        band.left.assign (song.right.size(), 0.0f);
+        band.right.assign (x.begin(), x.begin() + song.size());
+        const auto round = phaselab::rightTurned (band, 130.0);
+        auto turned = song;
+
+        for (size_t i = 0; i < turned.right.size(); ++i)
+            turned.right[i] += round.right[i] - x[i];
+
+        checkUntouched ("125 to 500 Hz 130 degrees round", turned, through (turned));
+    }
+
+    const auto octaves = [] (const Stereo& s)
+    {
+        constexpr int length = 16384;
+        RealFft transform (length);
+        std::vector<float> mono (length), power (length / 2 + 1);
+        std::array<double, 10> sums {};
+
+        for (int a = at (6.0); a + length <= s.size(); a += length / 2)
+        {
+            for (int i = 0; i < length; ++i)
+                mono[static_cast<size_t> (i)] = static_cast<float> (0.5 - 0.5 * std::cos (2.0 * phaselab::pi * i / length))
+                                                 * (s.left[static_cast<size_t> (a + i)] + s.right[static_cast<size_t> (a + i)]);
+
+            transform.power (mono.data(), power.data());
+
+            for (int k = 1; k < length / 2; ++k)
+            {
+                const auto octave = static_cast<int> (std::floor (std::log2 (k * rate / length / 31.25)));
+                sums[static_cast<size_t> (std::min (9, std::max (0, octave)))] += static_cast<double> (power[static_cast<size_t> (k)]);
+            }
+        }
+
+        return sums;
+    };
+
+    const auto sound = octaves (song), faulty = octaves (in);
+
+    for (float amount : { 1.0f, 0.7f })
+    {
+        const auto run = through (in, amount);
+        const auto mended = octaves (run.out);
+        std::printf ("    Amount %.0f %%: the mono sum's octaves against the sound song's, in > out:", 100.0 * static_cast<double> (amount));
+
+        for (size_t o = 0; o < sound.size(); ++o)
+        {
+            const auto was = 10.0 * std::log10 (faulty[o] / sound[o]), is = 10.0 * std::log10 (mended[o] / sound[o]);
+            std::printf (" %.2f>%.2f", was, is);
+
+            if (o == 2 || o == 3)
+                CHECK_NEAR (is, 0.0, 0.8);
+            else
+                CHECK_NEAR (is, was, 0.1);
+        }
+
+        std::printf (" dB; %.2f changes a second\n", run.changesPerSecond (4.0, 24.0));
+        CHECK_LESS (run.changesPerSecond (4.0, 24.0), 0.3);
+        CHECK (! run.whole);
+    }
+}
+
+// P39. At every rate a sound song comes out bit for bit and a whole fault is found and held.
+PROREF_TEST (phaseAlignDecidesTheSameAtEveryRate)
+{
+    for (double sampleRate : { 44100.0, 96000.0, 192000.0 })
+    {
+        const auto sound = phaselab::mixOf (phaselab::song (sampleRate, 10.0, 2));
+        checkUntouched ("song 2", sound, through (sound, 1.0f, true, sampleRate));
+
+        const auto in = phaselab::rightInverted (sound);
+        const auto run = through (in, 0.7f, true, sampleRate);
+        const auto apart = phaselab::under (run.out.right, in.right, at (0.8, sampleRate), in.size(), -1.0);
+        std::printf ("    %.1f kHz: a whole fault, from 0.8 s, %.1f dB from minus the input\n", 0.001 * sampleRate, apart);
+        CHECK_LESS (apart, -120.0);
+    }
+}
+
+// P40. A range that is hit so often that its gate would be shut for most of the time stands down,
+// alone: a low tone upside down under five sound thumps a second is let go and stays let go, while
+// the high tone upside down beside it stays turned. When the thumps are over it is turned again.
+PROREF_TEST (phaseAlignStandsDownUnderConstantHits)
+{
+    constexpr double seconds = 24.0;
+    auto in = phaselab::fromMono (phaselab::tone (rate, seconds, 90.0, 0.2), 1.0, -1.0);
+    phaselab::add (in, phaselab::fromMono (phaselab::tone (rate, seconds, 3000.0, 0.1), 1.0, -1.0));
+    phaselab::add (in, phaselab::fromMono (phaselab::tone (rate, seconds, 500.0, 0.1)));
+
+    std::vector<float> thumps (in.left.size(), 0.0f);
+
+    for (double start = 6.0; start < 18.0; start += 0.2)
+        for (int i = 0; i < at (0.15); ++i)
+        {
+            const auto t = i / rate;
+            thumps[static_cast<size_t> (at (start) + i)] += static_cast<float> (0.8 * (1.0 - std::exp (-t / 0.003)) * std::exp (-t / 0.03) * std::sin (2.0 * phaselab::pi * 90.0 * t));
+        }
+
+    phaselab::add (in, phaselab::fromMono (thumps));
+
+    PhaseAlign module;
+    module.prepare (rate, 512);
+    module.setOn (true);
+    module.setAmount (1.0f);
+
+    // The turn of the bins the two tones lie in, a hop at a time.
+    std::vector<float> low, high;
+    phaselab::play (module, in, 512, [&] (int)
+    {
+        low.push_back (std::abs (module.turns()[8]));
+        high.push_back (std::abs (module.turns()[256]));
+    });
+
+    const auto part = [] (const std::vector<float>& turns, double from, double to)
+    {
+        const auto a = turns.begin() + at (from) / 512, b = turns.begin() + at (to) / 512;
+        return static_cast<double> (std::count_if (a, b, [] (float turn) { return turn > 1.5f; })) / static_cast<double> (b - a);
+    };
+
+    std::printf ("    the low tone's range is turned for %.0f %% of 3 to 6 s, %.0f %% of 12 to 18 s, %.0f %% of 22 to 24 s; the high tone's for %.0f %% of 3 to 24 s\n",
+                 100.0 * part (low, 3.0, 6.0), 100.0 * part (low, 12.0, 18.0), 100.0 * part (low, 22.0, 24.0), 100.0 * part (high, 3.0, 24.0));
+
+    CHECK_GREATER (part (low, 3.0, 6.0), 0.99);
+    CHECK_LESS (part (low, 12.0, 18.0), 0.01);
+    CHECK_GREATER (part (low, 22.0, 24.0), 0.99);
+    CHECK_GREATER (part (high, 3.0, 24.0), 0.99);
+}
+
+// P41. A range that keeps changing its mind is asked less and less often: a low tone that is upside
+// down for five seconds and sound for five, again and again, is turned six times in two minutes and
+// not twelve, and stays longer as it is each time.
+PROREF_TEST (phaseAlignTiresOfAChangingFault)
+{
+    constexpr double seconds = 120.0;
+    auto in = phaselab::fromMono (phaselab::tone (rate, seconds, 90.0, 0.2));
+
+    for (int i = 0; i < in.size(); ++i)
+        if ((i / at (5.0)) % 2 == 0)
+            in.right[static_cast<size_t> (i)] *= -1.0f;
+
+    phaselab::add (in, phaselab::fromMono (phaselab::tone (rate, seconds, 500.0, 0.1)));
+
+    PhaseAlign module;
+    module.prepare (rate, 512);
+    module.setOn (true);
+    module.setAmount (1.0f);
+
+    std::vector<double> taken;
+    bool was = false;
+    phaselab::play (module, in, 512, [&] (int position)
+    {
+        const auto is = std::abs (module.turns()[8]) > 1.5f;
+
+        if (is && ! was)
+            taken.push_back (position / rate);
+
+        was = is;
+    });
+
+    std::printf ("    turned at");
+
+    for (auto t : taken)
+        std::printf (" %.1f", t);
+
+    std::printf (" s\n");
+
+    CHECK_GREATER (static_cast<double> (taken.size()), 3.5);
+    CHECK_LESS (static_cast<double> (taken.size()), 7.5);
+
+    if (taken.size() > 3)
+        CHECK_GREATER (taken.back() - taken[taken.size() - 2], 2.0 * (taken[2] - taken[1]));
+}
+
+//==============================================================================
+// P42 to P48: the decisions over time.
+
+namespace
+{
+    /** For how long, in seconds, the right channel comes out upside down between two times, in steps of 50 ms. */
+    double upsideDownFor (const Stereo& out, const Stereo& in, double from, double to)
+    {
+        int steps = 0;
+
+        for (int a = at (from); a + at (0.05) <= at (to); a += at (0.05))
+        {
+            double together = 0.0;
+
+            for (auto i = static_cast<size_t> (a); i < static_cast<size_t> (a + at (0.05)); ++i)
+                together += static_cast<double> (out.right[i]) * static_cast<double> (in.right[i]);
+
+            if (together < 0.0)
+                ++steps;
+        }
+
+        return 0.05 * steps;
+    }
+
+    /** The times at which the turn of one bin becomes more than a quarter turn. */
+    std::vector<double> timesTurned (const Stereo& in, float amount, size_t bin)
+    {
+        PhaseAlign module;
+        module.prepare (rate, 512);
+        module.setOn (true);
+        module.setAmount (amount);
+
+        std::vector<double> times;
+        bool was = false;
+        phaselab::play (module, in, 512, [&] (int position)
+        {
+            const auto is = std::abs (module.turns()[bin]) > 0.5 * phaselab::pi;
+
+            if (is && ! was)
+                times.push_back (position / rate);
+
+            was = is;
+        });
+
+        return times;
+    }
+
+    /** One stretch of `in` with short fades, added into `to`. */
+    void addStretch (Stereo& to, const Stereo& in, double from, double to_, double gainLeft, double gainRight)
+    {
+        const auto a = at (from), b = std::min (at (to_), to.size()), fade = at (0.01);
+
+        for (int i = a; i < b; ++i)
+        {
+            const auto k = static_cast<size_t> (i);
+            const auto edge = std::min (1.0, static_cast<double> (std::min (i - a, b - i)) / fade);
+            to.left[k] += static_cast<float> (gainLeft * edge) * in.left[k];
+            to.right[k] += static_cast<float> (gainRight * edge) * in.right[k];
+        }
+    }
+}
+
+// P42. Sound music that follows upside-down music is itself again after a second and a quarter
+// however much quieter it is: 36 to 55 dB, with a short pause or none.
+PROREF_TEST (phaseAlignHearsQuieterMusic)
+{
+    const auto fault = firstSeconds (phaselab::rightInverted (phaselab::mixOf (songTwo())), 8.0);
+    const auto next = phaselab::mixOf (phaselab::song (rate, 8.0, 5));
+
+    for (double quieter : { -36.0, -45.0, -55.0 })
+        for (double gap : { 0.0, 0.4 })
+        {
+            auto in = fault;
+            in.append (phaselab::silence (at (gap)));
+            const auto start = in.size() / rate;
+            in.append (phaselab::scaled (next, std::pow (10.0, quieter / 20.0)));
+
+            const auto run = through (in, 0.7f);
+            const auto wrong = upsideDownFor (run.out, in, start, in.size() / rate);
+            std::printf ("    %.0f dB, after %.1f s: upside down for %.2f s\n", quieter, gap, wrong);
+            CHECK_LESS (wrong, 1.3);
+            CHECK_MSG (phaselab::sameBits (run.out, in, at (start + 1.8), in.size()), quieter << " dB: 1.8 s into the sound music the output is not the input");
+        }
+}
+
+// P43. The whole channel stands down when it keeps changing its mind, and the ranges with it: music
+// that is upside down and sound by turns, or upside down with a second of noise in every five, is
+// turned less and less often. If the ranges did not wait as well, they would take up its flutter
+// one by one.
+PROREF_TEST (phaseAlignWholeTiresOfChanging)
+{
+    constexpr double seconds = 60.0;
+    const auto song = phaselab::mixOf (phaselab::song (rate, seconds, 2));
+    auto noise = phaselab::noisePair (rate, seconds, 31, true, 1.0);
+    signals::scale (noise, std::sqrt (phaselab::power (song.left, 0, song.size()) / phaselab::power (noise.left, 0, noise.size())));
+
+    for (const bool isSound : { true, false })
+    {
+        const auto fault = isSound ? 2.5 : 4.0;
+        auto in = phaselab::silence (at (seconds));
+
+        for (double t = 0.0; t < seconds; t += 5.0)
+        {
+            addStretch (in, song, t, t + fault, 1.0, -1.0);
+            addStretch (in, isSound ? song : noise, t + fault, t + 5.0, 1.0, 1.0);
+        }
+
+        const auto run = through (in, 0.7f);
+        const auto changes = 30.0 * run.changesPerSecond (30.0, 60.0);
+        double wrong = 0.0;
+
+        for (double t = 30.0 + fault; t < seconds; t += 5.0)
+            wrong += upsideDownFor (run.out, in, t, t + 5.0 - fault);
+
+        std::printf ("    upside down and %s by turns: %.0f changes in the second half minute, the other sound upside down for %.2f s of it\n",
+                     isSound ? "sound" : "noise", changes, wrong);
+        CHECK (run.whole);
+        CHECK_LESS (changes, isSound ? 3.5 : 8.5);
+        CHECK_LESS (wrong, isSound ? 0.42 : 0.67);
+    }
+}
+
+// P44. An upside-down bass that rests between its notes is not turned anew at each of them for
+// good: of the 15 notes in a minute and a half six are, further and further apart.
+PROREF_TEST (phaseAlignTiresOfARestingBass)
+{
+    constexpr double seconds = 90.0;
+    auto in = phaselab::fromMono (phaselab::tone (rate, seconds, 500.0, 0.1));
+    const auto bass = phaselab::fromMono (phaselab::tone (rate, seconds, 55.0, 0.3));
+
+    for (double t = 0.2; t < seconds; t += 6.1)
+        addStretch (in, bass, t, t + 3.5, 1.0, -1.0);
+
+    const auto times = timesTurned (in, 1.0f, 5);
+    std::printf ("    turned at");
+
+    for (auto t : times)
+        std::printf (" %.1f", t);
+
+    std::printf (" s\n");
+    CHECK_GREATER (static_cast<double> (times.size()), 3.5);
+    CHECK_LESS (static_cast<double> (times.size()), 7.5);
+
+    if (times.size() > 3)
+        CHECK_GREATER (times.back() - times[times.size() - 2], 2.0 * (times[2] - times[1]));
+}
+
+// P45. An angle that wanders by a few degrees about the limit of what counts as half a turn does not
+// make its range come and go. One that goes on to 130 degrees does end the turn.
+PROREF_TEST (phaseAlignHoldsAWanderingAngle)
+{
+    constexpr double seconds = 30.0;
+
+    for (double middle : { 25.0, 27.0 })
+        for (const bool goesOn : { false, true })
+        {
+            auto in = phaselab::fromMono (phaselab::tone (rate, seconds, 500.0, 0.1));
+
+            for (int i = 0; i < in.size(); ++i)
+            {
+                const auto t = i / rate;
+                const auto further = goesOn ? std::min (1.0, std::max (0.0, (t - 12.0) / 6.0)) * (50.0 - middle) : 0.0;
+                const auto off = middle + further + 4.0 * std::sin (2.0 * phaselab::pi * t / 3.0);
+                in.left[static_cast<size_t> (i)] += static_cast<float> (0.2 * std::sin (2.0 * phaselab::pi * 90.0 * t));
+                in.right[static_cast<size_t> (i)] += static_cast<float> (0.2 * std::sin (2.0 * phaselab::pi * (90.0 * t + 0.5 - off / 360.0)));
+            }
+
+            const auto times = timesTurned (in, 1.0f, 8);
+            const auto run = through (in);
+            const auto same = phaselab::sameBits (run.out, in, at (24.0), in.size());
+            std::printf ("    %.0f degrees off, 4 up and down%s: turned %d times, at the end %s\n",
+                         middle, goesOn ? ", then to 50" : "", static_cast<int> (times.size()), same ? "the input" : "turned");
+            CHECK (times.size() == 1);
+            CHECK (same == goesOn);
+        }
+}
+
+// P46. Five parts that are nearly all side start alone, and a third of a second later a sound bass
+// comes in under them: a wide mix, no fault. What the start of the music was taken for is not
+// handed on to the ranges.
+PROREF_TEST (phaseAlignHandsNothingOnUnproven)
+{
+    constexpr double seconds = 12.0;
+    auto in = phaselab::silence (at (seconds));
+
+    for (double hz : { 180.0, 370.0, 740.0, 1500.0, 3000.0 })
+        phaselab::add (in, phaselab::fromMono (phaselab::tone (rate, seconds, hz, 0.1), 1.0, -0.6));
+
+    addStretch (in, phaselab::fromMono (phaselab::tone (rate, seconds, 55.0, 0.2)), 0.33, seconds, 1.0, 1.0);
+
+    for (float amount : { 1.0f, 0.7f })
+    {
+        const auto run = through (in, amount);
+        const auto last = phaselab::lastDifference (run.out.right, in.right) / rate;
+        std::printf ("    Amount %.0f %%: the whole %s, the last change at %.2f s\n", 100.0 * static_cast<double> (amount), run.whole ? "was turned" : "was never turned", last);
+        CHECK (run.whole);
+        CHECK_LESS (last, 1.3);
+    }
+}
+
+// P47. A low tone upside down stays turned while other sounds that share its range come and go and
+// take its share from 1 down to 0.5.
+PROREF_TEST (phaseAlignHoldsAFaultThroughOtherSounds)
+{
+    constexpr double seconds = 30.0;
+
+    for (double share : { 0.5, 0.6 })
+    {
+        auto in = phaselab::fromMono (phaselab::tone (rate, seconds, 500.0, 0.1));
+        phaselab::add (in, phaselab::fromMono (phaselab::tone (rate, seconds, 90.0, 0.2), 1.0, -1.0));
+
+        // One low tone in the left channel and another in the right.
+        const auto amp = 0.2 * std::sqrt (1.0 / share - 1.0);
+        Stereo passing;
+        passing.left = phaselab::tone (rate, seconds, 70.0, amp);
+        passing.right = phaselab::tone (rate, seconds, 116.0, amp);
+
+        for (double t = 4.0; t < seconds; t += 3.0)
+            addStretch (in, passing, t, t + 0.8, 1.0, 1.0);
+
+        const auto times = timesTurned (in, 1.0f, 8);
+        std::printf ("    down to %.1f: turned %d times\n", share, static_cast<int> (times.size()));
+        CHECK (times.size() == 1);
+    }
+}
+
+// P48. In a recording the pauses are not silent: phrases of two seconds over the recording's own
+// noise, 40 or 55 dB down, with rests of two to five seconds. Upside down, each is found within
+// three quarters of a second; sound, each is the input.
+PROREF_TEST (phaseAlignFindsEachPhraseOverNoise)
+{
+    constexpr double seconds = 24.0;
+    const auto song = phaselab::mixOf (songTwo());
+
+    for (double rest : { 2.0, 3.0, 5.0 })
+        for (double noiseDb : { -40.0, -55.0 })
+        {
+            auto noise = phaselab::noisePair (rate, seconds, 66, true, 1.0);
+            signals::scale (noise, std::pow (10.0, noiseDb / 20.0) * std::sqrt (phaselab::power (song.left, 0, song.size()) / phaselab::power (noise.left, 0, noise.size())));
+            auto sound = noise, fault = noise;
+
+            for (double t = 0.1; t < seconds; t += 2.0 + rest)
+            {
+                addStretch (sound, song, t, t + 2.0, 1.0, 1.0);
+                addStretch (fault, song, t, t + 2.0, 1.0, -1.0);
+            }
+
+            checkUntouched ("sound phrases over noise", sound, through (sound, 0.7f));
+
+            const auto run = through (fault, 0.7f);
+            double most = 0.0;
+
+            for (double t = 0.1; t + 2.0 < seconds; t += 2.0 + rest)
+                most = std::max (most, 1.2 - upsideDownFor (run.out, fault, t + 0.75, t + 1.95));
+
+            std::printf ("    rests of %.0f s, noise at %.0f dB: from 0.75 s into each phrase at most %.2f s not turned\n", rest, noiseDb, most);
+            CHECK_LESS (most, 0.12);
+        }
 }

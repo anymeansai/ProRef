@@ -17,7 +17,7 @@ namespace
     constexpr double piAsDouble = 3.14159265358979323846;
 
     // Every value below is this project's own: "reasoned" from the public idea named, or
-    // "measured" on the module's prototype with the figure that decided it.
+    // "measured", with the figure that decided it. The decisions' own are in PhaseJudge.cpp.
 
     // The frame at 44.1 and 48 kHz, and how many frames cover a sample. Measured: four frames
     // leave stray components at -64.5 dB beside a turned tone where eight leave -79.5 dB; a frame
@@ -33,54 +33,28 @@ namespace
     // Hann in and out. Reasoned (overlap-add): Hann squared, eight times round, adds up to 3.
     constexpr float synthesisScale = 8.0f / (3.0f * static_cast<float> (overlap));
 
-    // The averages' time constant. Measured: at 1 s an inverted snare hit is only half turned
-    // (+3.05 dB at its peak).
-    constexpr double averageSeconds = 3.0;
-
-    // A fault share of 0.5 is three decibels lost in mono: what counts as a fault at Amount 1.
-    // At Amount 0 it is 1, which nothing reaches. Reasoned.
-    constexpr float faultShareAtFull = 0.5f;
-
-    // Nats: how unlikely by chance a steady share must be (e^-24 a test). Reasoned; measured: the
-    // largest seen on sound material is 19.5.
-    constexpr float evidenceOn = 24.0f;
-
-    // Independent looks to a counted look, and the looks that prove nothing (one frame length is
-    // one event, however clean). Measured on two unrelated noises.
-    constexpr float looksScale = 0.5f;
-    constexpr int looksNotCounted = overlap;
-
-    // The coherence is not taken nearer to 1 than this. Reasoned: it bounds the evidence.
-    constexpr double leastIncoherence = 1.0e-6;
-
-    // Bins either side of a peak that go with it: a Hann main lobe and its first side lobes.
-    // Measured: 2, 4 and 8 leave -85.7, -90.4 and -73.9 dB beside a clean repair.
-    constexpr int reach = 4;
-
-    // Under the loudest averaged bin by this much, a peak is not judged. Reasoned; not tuned.
-    constexpr float floorDb = -70.0f;
-
-    // What is judged: peaks from 30 Hz (and not under bin 3: a Hann window cannot tell a lower one
-    // from DC) to 20 kHz. Bins outside go with the whole. Reasoned.
-    constexpr double lowestHz = 30.0;
-    constexpr int lowestPeakBin = 3;
+    // The ten ranges are octaves: under 62.5 Hz, then doubling, the last from 16 to 20 kHz. The
+    // bins outside them, DC and what nobody hears, go with the whole. Reasoned.
+    constexpr double firstOctaveHz = 31.25;
     constexpr double highestHz = 20000.0;
 
-    // The ten octaves: under 62.5 Hz, then doubling, the last over 16 kHz. Reasoned.
-    constexpr double firstOctaveHz = 31.25;
+    // How far a border between two ranges may be laid from its octave: a tenth of its bin, one to
+    // four bins. Four is a Hann main lobe and its first side lobes. Measured: at a quarter the drum
+    // hits over an inverted bass lose 1.3 dB of their peak, at a tenth 0.7 dB.
+    constexpr double aroundPart = 0.1;
+    constexpr int mostAround = 4;
 
-    // Octaves that must say "fault" before the whole channel is taken, with none saying "sound",
-    // and how far under the loudest octave one may lie and still have a say. Measured: without the
-    // vote a loud inverted bass turned the whole channel (stick hits 3.26 dB down).
-    constexpr int wholeYes = 3;
-    constexpr double voteFloorDb = -50.0;
+    // Between two ranges treated alike the border lies in the weakest bin near it, by the power of
+    // the last second, and moves only to one 3 dB weaker. Reasoned.
+    constexpr double usualSeconds = 1.0;
+    constexpr float weaker = 0.5f;
 
-    // An octave whose channels differ by a quarter turn half as much as by a half turn is late, or
-    // turned by a filter, not upside down: its peaks are left alone. Taken at 0.5, given back at
-    // 0.35. Reasoned (a polarity fault lies on the real axis) and measured: without it 14.5 % of
-    // the bins of a mix with its right channel 0.5 ms late are turned.
-    constexpr double quadratureOn = 0.5;
-    constexpr double quadratureOff = 0.7 * quadratureOn;
+    // Between a turned range and one that is not, it lies where the shared sound of the last two
+    // seconds changes from opposite to alike, and moves only for this part of all that is there.
+    // Measured: a song's inverted 125 to 500 Hz comes back to within 0.0 to 0.6 dB of the sound
+    // song with it, 1.9 to 3.0 dB with the weakest bin alone.
+    constexpr double leanSeconds = 2.0;
+    constexpr float betterCut = 0.1f;
 
     // The furthest a turn moves in a hop: half a turn in 36 hops (0.384 s at 48 kHz). Measured:
     // the level dips 0.05 dB (1 kHz) to 0.11 dB (82 Hz) while a tone is turned; at four times
@@ -94,37 +68,8 @@ namespace
     // Reasoned: it keeps the squared sums finite in float at the longest frame.
     constexpr float soundLimit = 1000.0f;
 
-    // The loudest averaged bin under this (about -310 dB): there is nothing to decide on, and the
-    // statistics are dropped. Reasoned.
-    constexpr float silencePower = 1.0e-25f;
-
-    // The whole is taken on a rise: its share at least `wholeRise` over the lowest it has lately
-    // been (a lowest that comes up to the share over `wholeRiseSeconds`, and starts at -1, so that
-    // the first seconds after a start count as a rise), or `wholeFirm` over what counts as a fault.
-    // Measured: with the channels 120 degrees apart the share hovers from 0.471 to 0.504 about the
-    // 0.5 of Amount 1, and without this rule the whole was taken 3.7 s and 11 s into two such
-    // pieces; a share that steady moves 0.03, so 0.05 is not reached, and a fault that begins in
-    // running music rises through it.
-    constexpr float wholeRise = 0.05f;
-    constexpr double wholeRiseSeconds = 1.0;
-    constexpr float wholeFirm = 0.1f;
-
-    // The peaks stand down while their decisions are unsettled: decisions changed and gates shut,
-    // counted over every judged bin, a bin and second, smoothed over `unrestSeconds`. Measured: a
-    // mix with its side 12 dB over its mid reaches 6.7 and stays over 2.5; the most on a part
-    // fault (a voice over an opposite noise bed) is 1.52. They are heard again under `unrestOff`.
-    constexpr double unrestOn = 2.0;
-    constexpr double unrestOff = 0.5;
-    constexpr double unrestSeconds = 1.0;
-
     // Not "== 0.0f": the compilers' warning about comparing floats is right nearly always.
     inline bool isZero (float x) noexcept       { return ! (x < 0.0f || x > 0.0f); }
-
-    inline float smoothStep (float x) noexcept
-    {
-        x = std::min (1.0f, std::max (0.0f, x));
-        return x * x * (3.0f - 2.0f * x);
-    }
 
     int nextPowerOfTwo (int n) noexcept
     {
@@ -180,38 +125,27 @@ void PhaseAlign::prepare (double sampleRate, int /*maxBlock*/)
     for (auto& r : imaginary)
         r.assign (static_cast<size_t> (slots) * n, 0.0f);
 
-    gates.assign (static_cast<size_t> (slots) * n, 1.0f);
-
-    for (auto* v : { &powerLeft, &powerRight, &crossReal, &crossImaginary, &meanLeft, &meanRight, &meanReal, &meanImaginary,
-                     &targetRight, &turnRight, &appliedRight, &correctionReal, &correctionImaginary })
+    for (auto* v : { &turnRight, &appliedRight, &correctionReal, &correctionImaginary, &usual, &lean })
         v->assign (n, 0.0f);
 
-    meanSquares.assign (n, 0.0);
-    held.assign (n, 1.0f);
-    scratch.assign (4 * n, 0.0f);
-    on.assign (n, 0);
-    gateSeen.assign (n, 0);
-    octaveOf.assign (n, 0);
-
     const auto binHz = rate / size;
-
-    for (int k = 1; k < bins; ++k)
-        octaveOf[static_cast<size_t> (k)] = static_cast<std::int8_t> (std::min (numOctaves - 1, std::max (0, static_cast<int> (std::floor (std::log2 (k * rate / size / firstOctaveHz))))));
-
     low = 1;
     high = std::min (bins - 2, static_cast<int> (std::floor (highestHz / binHz)));
-    lowestPeak = std::max (lowestPeakBin, static_cast<int> (std::ceil (lowestHz / binHz)));
-    follower = std::min (bins - 1, high + 1);
 
-    alpha = static_cast<float> (1.0 - std::exp (-static_cast<double> (hop) / (averageSeconds * rate)));
-    floorRatio = std::pow (10.0f, floorDb / 10.0f);
+    octave[0] = low;
+
+    for (int b = 1; b < numRanges; ++b)
+        octave[static_cast<size_t> (b)] = std::min (high + 1, static_cast<int> (std::ceil (firstOctaveHz * std::pow (2.0, b) / binHz)));
+
+    octave[static_cast<size_t> (numRanges)] = high + 1;
+
+    const auto blend = [this] (double seconds) { return static_cast<float> (1.0 - std::exp (-static_cast<double> (hop) / (seconds * rate))); };
+    usualBlend = blend (usualSeconds);
+    leanBlend = blend (leanSeconds);
+    judge.prepare (rate / hop);
 
     for (int s = 0; s < numStages; ++s)
         stageAt[static_cast<size_t> (s)] = s * hop / 16;
-
-    wholeLowBlend = 1.0 - std::exp (-static_cast<double> (hop) / (wholeRiseSeconds * rate));
-    unrestBlend = static_cast<float> (1.0 - std::exp (-static_cast<double> (hop) / (unrestSeconds * rate)));
-    unrestScale = static_cast<float> (rate / hop / static_cast<double> (high - low + 1));       // events in a hop to events a bin and second
 
     reset();
 }
@@ -219,15 +153,16 @@ void PhaseAlign::prepare (double sampleRate, int /*maxBlock*/)
 // Everything that has been learned, and every turn: as after prepare(), but for the delay line.
 void PhaseAlign::forget() noexcept
 {
-    for (auto* v : { &powerLeft, &powerRight, &crossReal, &crossImaginary, &meanLeft, &meanRight, &meanReal, &meanImaginary,
-                     &targetRight, &turnRight, &appliedRight })
+    for (auto* v : { &turnRight, &appliedRight, &usual, &lean })
         std::fill (v->begin(), v->end(), 0.0f);
 
-    std::fill (meanSquares.begin(), meanSquares.end(), 0.0);
-    std::fill (held.begin(), held.end(), 1.0f);
-    std::fill (gates.begin(), gates.end(), 1.0f);
-    std::fill (on.begin(), on.end(), static_cast<std::int8_t> (0));
-    std::fill (gateSeen.begin(), gateSeen.end(), static_cast<std::int8_t> (0));
+    for (auto& g : gates)
+        g.fill (1.0f);
+
+    held.fill (1.0f);
+    readings.fill (PhaseReading());
+    firstBin = octave;
+    judge.reset();
 
     for (auto& r : real)
         std::fill (r.begin(), r.end(), 0.0f);
@@ -236,30 +171,7 @@ void PhaseAlign::forget() noexcept
         std::fill (r.begin(), r.end(), 0.0f);
 
     anyTurn = false;
-    globalOn = false;
-    globalSquares = 0.0;
-    wholeLow = -1.0;
-    notPolarity = {};
-    standing = false;
-    unrest = 0.0;
     shown = {};
-}
-
-// The averages and what was decided from them; the turns go back by themselves.
-void PhaseAlign::forgetStatistics() noexcept
-{
-    for (auto* v : { &meanLeft, &meanRight, &meanReal, &meanImaginary, &targetRight })
-        std::fill (v->begin(), v->end(), 0.0f);
-
-    std::fill (meanSquares.begin(), meanSquares.end(), 0.0);
-    std::fill (on.begin(), on.end(), static_cast<std::int8_t> (0));
-
-    globalOn = false;
-    globalSquares = 0.0;
-    wholeLow = -1.0;
-    notPolarity = {};
-    standing = false;
-    unrest = 0.0;
 }
 
 void PhaseAlign::reset() noexcept
@@ -422,8 +334,10 @@ void PhaseAlign::spectrumOf (int channel) noexcept
     fft->forward (time.data(), real[static_cast<size_t> (channel)].data() + slot, imaginary[static_cast<size_t> (channel)].data() + slot);
 }
 
-// Power and cross-spectrum of the newest frame, three bins wide, and their averages over time.
-void PhaseAlign::measure() noexcept
+// Where the range ends and the next begins. Each bin near there is heard first: its power, and
+// what the channels share in it, of that of all of them, so that a loud moment counts for no more
+// than a quiet one. A hit says nothing of the fault under it.
+void PhaseAlign::layBorder (int range) noexcept
 {
     const auto slot = static_cast<size_t> (hopIndex % slots) * static_cast<size_t> (bins);
     const auto* lr = real[0].data() + slot;
@@ -431,368 +345,155 @@ void PhaseAlign::measure() noexcept
     const auto* rr = real[1].data() + slot;
     const auto* ri = imaginary[1].data() + slot;
 
-    const auto n = static_cast<size_t> (bins);
-    auto* pl = scratch.data();
-    auto* pr = pl + n;
-    auto* cr = pr + n;
-    auto* ci = cr + n;
-
-    for (int k = 0; k <= follower; ++k)
-    {
-        pl[k] = lr[k] * lr[k] + li[k] * li[k];
-        pr[k] = rr[k] * rr[k] + ri[k] * ri[k];
-        cr[k] = lr[k] * rr[k] + li[k] * ri[k];      // left times the conjugate of right
-        ci[k] = li[k] * rr[k] - lr[k] * ri[k];
-    }
-
-    // The squares' average is kept in double: in float it runs out at low levels.
-    const auto keep = 1.0 - static_cast<double> (alpha), keepSquared = keep * keep, alphaSquared = static_cast<double> (alpha) * alpha;
-
-    for (int k = low; k <= high; ++k)
-    {
-        const auto i = static_cast<size_t> (k);
-        const auto a = 0.25f * (pl[k - 1] + pl[k + 1]) + 0.5f * pl[k];
-        const auto b = 0.25f * (pr[k - 1] + pr[k + 1]) + 0.5f * pr[k];
-        const auto c = 0.25f * (cr[k - 1] + cr[k + 1]) + 0.5f * cr[k];
-        const auto d = 0.25f * (ci[k - 1] + ci[k + 1]) + 0.5f * ci[k];
-
-        powerLeft[i] = a;
-        powerRight[i] = b;
-        crossReal[i] = c;
-        crossImaginary[i] = d;
-
-        meanLeft[i] += alpha * (a - meanLeft[i]);
-        meanRight[i] += alpha * (b - meanRight[i]);
-        meanReal[i] += alpha * (c - meanReal[i]);
-        meanImaginary[i] += alpha * (d - meanImaginary[i]);
-        meanSquares[i] = keepSquared * meanSquares[i] + alphaSquared * static_cast<double> (a + b) * static_cast<double> (a + b);
-    }
-}
-
-// What is at fault: the whole right channel, then each peak; and how far the newest frame itself
-// agrees with what the averages say (its gates).
-void PhaseAlign::decide() noexcept
-{
-    auto* total = scratch.data();           // the averaged power of both channels, bin by bin
-
-    float loudest = 0.0f;
-
-    for (int k = low - 1; k <= high + 1; ++k)
-    {
-        total[k] = meanLeft[static_cast<size_t> (k)] + meanRight[static_cast<size_t> (k)];
-        loudest = std::max (loudest, total[k]);
-    }
-
-    Terms terms;
-    terms.amount = wantOn ? amount : 0.0f;
-    terms.onAt = 1.0f - (1.0f - faultShareAtFull) * terms.amount;
-    terms.offAt = 0.5f * terms.onAt;
-    terms.floor = loudest * floorRatio;
-    terms.silent = ! (loudest > silencePower);
-
-    if (terms.silent && loudest > 0.0f)
-        forgetStatistics();
-
-    unrestEvents = 0;
-
-    // The whole spectrum as one thing: is the right channel as a whole the wrong way up?
-    {
-        double sumLeft = 0.0, sumRight = 0.0, sumReal = 0.0, sumImaginary = 0.0, frame = 0.0, frameReal = 0.0;
-        std::array<double, numOctaves> octavePower {}, octaveReal {}, octaveAxis {}, octaveQuadrature {};
-
-        for (int k = low; k <= high; ++k)
-        {
-            const auto i = static_cast<size_t> (k);
-            const auto octave = static_cast<size_t> (octaveOf[i]);
-
-            sumLeft += meanLeft[i];
-            sumRight += meanRight[i];
-            sumReal += meanReal[i];
-            sumImaginary += meanImaginary[i];
-            frame += powerLeft[i] + powerRight[i];
-            frameReal += crossReal[i];
-            octavePower[octave] += meanLeft[i] + meanRight[i];
-            octaveReal[octave] += meanReal[i];
-            octaveAxis[octave] += std::abs (meanReal[i]);
-            octaveQuadrature[octave] += std::abs (meanImaginary[i]);
-        }
-
-        for (size_t b = 0; b < octaveAxis.size(); ++b)
-        {
-            const auto q = octaveAxis[b] > 0.0 ? octaveQuadrature[b] / octaveAxis[b] : 0.0;
-            notPolarity[b] = notPolarity[b] ? q > quadratureOff : q >= quadratureOn;
-        }
-
-        const auto keep = 1.0 - static_cast<double> (alpha);
-        globalSquares = keep * keep * globalSquares + static_cast<double> (alpha) * alpha * frame * frame;
-
-        // Each octave that is loud enough to have a say: yes (it loses in mono), no (it is sound
-        // as it is), or neither.
-        const auto voteFloor = *std::max_element (octavePower.begin(), octavePower.end()) * std::pow (10.0, voteFloorDb / 10.0);
-        int yes = 0, no = 0;
-
-        for (size_t b = 0; b < octavePower.size(); ++b)
-            if (octavePower[b] > 0.0 && octavePower[b] >= voteFloor)
-            {
-                const auto fault = -2.0 * octaveReal[b] / octavePower[b];
-
-                if (fault >= terms.offAt)
-                    ++yes;
-
-                if (fault <= -terms.offAt)
-                    ++no;
-            }
-
-        const auto all = sumLeft + sumRight;
-        const auto fault = all > 0.0 ? -2.0 * sumReal / all : 0.0;
-
-        // The whole is taken on a rise. A share that only hovers at what counts as a fault has not
-        // risen, and the whole stays as it is.
-        auto risen = true;
-
-        if (all > 0.0 && ! terms.silent)
-        {
-            risen = fault - wholeLow >= wholeRise || fault >= terms.onAt + wholeFirm;
-            wholeLow = std::min (fault, wholeLow + wholeLowBlend * (fault - wholeLow));
-        }
-
-        if (terms.amount <= 0.0f || terms.silent || ! (all > 0.0) || no > 0)
-        {
-            globalOn = false;
-        }
-        else if (globalOn)
-        {
-            globalOn = fault > -static_cast<double> (terms.offAt);      // kept until the opposite is seen
-        }
-        else if (fault >= terms.onAt && risen && yes >= wholeYes && sumLeft > 0.0 && sumRight > 0.0 && globalSquares > 0.0)
-        {
-            const auto coherence = std::min (1.0, (sumReal * sumReal + sumImaginary * sumImaginary) / (sumLeft * sumRight));
-            const auto looks = all * all / globalSquares;
-            const auto evidence = looksScale * std::max (0.0, looks - looksNotCounted) * -std::log (std::max (leastIncoherence, 1.0 - coherence));
-            globalOn = evidence >= evidenceOn;
-        }
-
-        // The whole is let go for a frame that is itself sound: closed where turning it would lose
-        // as much as counts as a fault, open from half of that.
-        const auto frameFault = frame > 0.0 ? static_cast<float> (-2.0 * frameReal / frame) : 0.0f;
-        wholeAgree = globalOn ? smoothStep ((frameFault + terms.onAt) / (terms.onAt - terms.offAt)) : 1.0f;
-    }
-
-    decidePeaks (terms);
-
-    // How unsettled the peaks' decisions are, over the whole judged range. From `unrestOn` the
-    // peaks stand down, from the next hop on; they go on being decided, and counted, as if they
-    // did not, so that standing down does not itself settle the count.
-    unrest += static_cast<double> (unrestBlend) * (static_cast<double> (unrestScale) * unrestEvents - unrest);
-    standing = standing ? unrest > unrestOff : unrest >= unrestOn;
-
-    shown.whole = globalOn;
-}
-
-void PhaseAlign::decidePeaks (const Terms& terms) noexcept
-{
-    const auto n = static_cast<size_t> (bins);
-    auto* gate = gates.data() + static_cast<size_t> (hopIndex % slots) * n;
-    const auto* total = scratch.data();
-    auto* shape = scratch.data() + n;       // the newest frame's own power
-
-    // The bins that are not judged (0, and over 20 kHz) go with the whole, so that a whole channel
-    // turned is turned whole. Every bin over `high` is the same at every moment: only the first of
-    // them, the follower, is worked out, and turn() copies it to the rest.
-    const auto wholeTurn = globalOn ? pi : 0.0f;
-    const auto mark = static_cast<std::int8_t> (wholeAgree < 1.0f ? slots : 0);
-
-    for (int k = 0; k < low; ++k)
-    {
-        targetRight[static_cast<size_t> (k)] = wholeTurn;
-        gate[k] = wholeAgree;
-        gateSeen[static_cast<size_t> (k)] = std::max (gateSeen[static_cast<size_t> (k)], mark);
-    }
-
-    targetRight[static_cast<size_t> (follower)] = wholeTurn;
-    gate[follower] = wholeAgree;
-    gateSeen[static_cast<size_t> (follower)] = std::max (gateSeen[static_cast<size_t> (follower)], mark);
-
-    for (int k = low - 1; k <= high + 1; ++k)
-        shape[k] = powerLeft[static_cast<size_t> (k)] + powerRight[static_cast<size_t> (k)];
-
-    // The peaks are those of the averaged spectrum (what has been sounding, and is decided on) and
-    // the newest frame's own (what sounds now, so that a new partial is whole). Every bin within
-    // `reach` of a peak goes with the nearest, a tie to the lower; a bin near none is its own.
-    int previous = -1, start = low;
-
-    for (int k = low; k <= high; ++k)
-    {
-        if ((total[k] > total[k - 1] && total[k] >= total[k + 1]) || (shape[k] > shape[k - 1] && shape[k] >= shape[k + 1]))
-        {
-            if (previous >= 0)
-            {
-                const auto border = std::min ((previous + k) / 2, previous + reach);
-                settle (start, border, previous, terms);
-                start = border + 1;
-            }
-
-            const auto first = std::max (start, k - reach);
-
-            for (int lone = start; lone < first; ++lone)
-                settle (lone, lone, lone, terms);
-
-            start = first;
-            previous = k;
-        }
-    }
-
-    if (previous >= 0)
-    {
-        const auto border = std::min (high, previous + reach);
-        settle (start, border, previous, terms);
-        start = border + 1;
-    }
-
-    for (int lone = start; lone <= high; ++lone)
-        settle (lone, lone, lone, terms);
-}
-
-// One peak and the bins `from` to `to` that go with it: at fault or not, the turn wanted, and the
-// newest frame's gates.
-void PhaseAlign::settle (int from, int to, int peak, const Terms& terms) noexcept
-{
-    const auto n = static_cast<size_t> (bins);
-    auto* gate = gates.data() + static_cast<size_t> (hopIndex % slots) * n;
-    const auto* gateBefore = gates.data() + static_cast<size_t> ((hopIndex + lookAhead) % slots) * n;      // the frame before this one
-    const auto p = static_cast<size_t> (peak);
-    const auto t = scratch[p];              // the peak's averaged power, both channels
-
-    auto isOn = false;
-
-    if (! terms.silent && peak >= lowestPeak && t >= terms.floor && t > 0.0f)
-    {
-        // The share as it is once the whole has been turned.
-        const auto fault = (globalOn ? 2.0f : -2.0f) * meanReal[p] / t;
-
-        if (terms.amount <= 0.0f || (! globalOn && notPolarity[static_cast<size_t> (octaveOf[p])]))
-        {
-            isOn = false;
-        }
-        else if (on[p] != 0)
-        {
-            isOn = fault > terms.offAt;
-        }
-        else if (fault >= terms.onAt)
-        {
-            // Products of averages in double. Measured: in float they run out at a millionth of a
-            // millionth of full level, and the turn with them (-44 dB from what it should be).
-            const auto product = static_cast<double> (meanLeft[p]) * meanRight[p];
-            const auto crossSquared = static_cast<double> (meanReal[p]) * meanReal[p] + static_cast<double> (meanImaginary[p]) * meanImaginary[p];
-            const auto coherence = product > 0.0 ? static_cast<float> (std::min (1.0, crossSquared / product)) : 0.0f;
-            const auto looks = meanSquares[p] > 0.0 ? static_cast<float> (static_cast<double> (t) * t / meanSquares[p]) : 1.0f;
-            const auto evidence = looksScale * std::max (0.0f, looks - static_cast<float> (looksNotCounted)) * -std::log (std::max (static_cast<float> (leastIncoherence), 1.0f - coherence));
-            isOn = evidence >= evidenceOn;
-        }
-    }
-
-    // The right channel's polarity, and nothing else. Under the whole, a peak that is at fault once
-    // the whole has been turned is the one left as it came. While the peaks stand down, each is
-    // turned as if it were not at fault; what it would be is still kept in `on` and counted.
-    const auto acts = isOn && ! standing;
-    const auto wanted = (acts != globalOn && terms.amount > 0.0f) ? pi : 0.0f;
-
-    // The peak's own gate, from its bins together: is this frame, around this peak, itself at
-    // fault? Closed at half of what counts as a fault, open from it.
-    float peakAgree = 1.0f;
-
-    if (! globalOn)
-    {
-        float c = 0.0f, power = 0.0f;
-
-        for (int k = from; k <= to; ++k)
-        {
-            c += crossReal[static_cast<size_t> (k)];
-            power += powerLeft[static_cast<size_t> (k)] + powerRight[static_cast<size_t> (k)];
-        }
-
-        if (power > 0.0f)
-            peakAgree = smoothStep ((-2.0f * c / power - terms.offAt) / (terms.onAt - terms.offAt));
-    }
+    const auto end = static_cast<size_t> (range + 1);
+    const auto around = std::max (1, std::min (mostAround, static_cast<int> (aroundPart * octave[end])));
+    const auto from = std::max (low + 1, octave[end] - around);
+    const auto to = std::min (high, octave[end] + around);
+    auto border = std::min (high, firstBin[end]);
+    float power = 0.0f;
 
     for (int k = from; k <= to; ++k)
     {
-        const auto i = static_cast<size_t> (k);
+        const auto own = lr[k] * lr[k] + li[k] * li[k] + rr[k] * rr[k] + ri[k] * ri[k];
+        auto& average = usual[static_cast<size_t> (k)];
+        average += usualBlend * (own - average);
+        power += own;
+    }
 
-        if ((on[i] != 0) != isOn)
-            ++unrestEvents;
-
-        on[i] = isOn ? 1 : 0;
-        targetRight[i] = wanted;
-
-        // A bin is turned for a frame only as far as that frame, in that bin, is itself at fault:
-        // closed at a share of 0, open from half of what counts as a fault. Asked of every bin that
-        // has a turn, also one on its way back. Under the whole: the whole's gate.
-        float agree = 1.0f;
-
-        if (globalOn)
+    if (power > 0.0f && ! judge.struck (range) && ! judge.struck (range + 1))
+        for (int k = from; k <= to; ++k)
         {
-            agree = wholeAgree;
-        }
-        else if (isOn || ! isZero (turnRight[i]))
-        {
-            const auto power = powerLeft[i] + powerRight[i];
-
-            if (power > 0.0f)
-                agree = smoothStep (-2.0f * crossReal[i] / power / terms.offAt);
-
-            agree = std::min (agree, peakAgree);
+            auto& average = lean[static_cast<size_t> (k)];
+            average += leanBlend * ((lr[k] * rr[k] + li[k] * ri[k]) / power - average);
         }
 
-        if (isOn && ! globalOn && agree < 1.0f && gateBefore[k] >= 1.0f)
-            ++unrestEvents;
+    if (judge.turned (range) == judge.turned (range + 1))
+    {
+        for (int k = from; k <= to; ++k)
+            if (usual[static_cast<size_t> (k)] < weaker * usual[static_cast<size_t> (border)])
+                border = k;
+    }
+    else
+    {
+        // What is alike is to lie on the side that is not turned.
+        const auto sign = judge.turned (range) ? -1.0f : 1.0f;
+        float sum = 0.0f, all = 0.0f, most = 0.0f, here = 0.0f;
+        auto best = from;
 
-        gate[k] = agree;
+        for (int k = from; k <= to; ++k)
+        {
+            if (k == border)
+                here = sum;
 
-        if (agree < 1.0f)
-            gateSeen[i] = static_cast<std::int8_t> (slots);
+            if (sum > most)
+            {
+                most = sum;
+                best = k;
+            }
+
+            sum += sign * lean[static_cast<size_t> (k)];
+            all += std::abs (lean[static_cast<size_t> (k)]);
+        }
+
+        if (most > here + betterCut * all)
+            border = best;
+    }
+
+    firstBin[end] = std::max (border, firstBin[end - 1]);
+}
+
+// What the newest frame says of each range.
+void PhaseAlign::measure() noexcept
+{
+    for (int b = 0; b < numRanges - 1; ++b)
+        layBorder (b);
+
+    const auto slot = static_cast<size_t> (hopIndex % slots) * static_cast<size_t> (bins);
+    const auto* lr = real[0].data() + slot;
+    const auto* li = imaginary[0].data() + slot;
+    const auto* rr = real[1].data() + slot;
+    const auto* ri = imaginary[1].data() + slot;
+
+    for (size_t b = 0; b < numRanges; ++b)
+    {
+        float power = 0.0f, along = 0.0f, across = 0.0f;
+
+        for (int k = firstBin[b]; k < firstBin[b + 1]; ++k)
+        {
+            power += lr[k] * lr[k] + li[k] * li[k] + rr[k] * rr[k] + ri[k] * ri[k];
+            along += lr[k] * rr[k] + li[k] * ri[k];
+            across += li[k] * rr[k] - lr[k] * ri[k];
+        }
+
+        auto& r = readings[b];
+        r.power = static_cast<double> (power);
+        r.real = static_cast<double> (along);
+        r.imaginary = static_cast<double> (across);
     }
 }
 
-// Each bin's turn moves towards the one wanted, and is held back by the gates of the frame that
-// is turned now and of those that wait behind it.
+void PhaseAlign::decide() noexcept
+{
+    judge.hop (readings, wantOn ? amount : 0.0f);
+
+    auto& newest = gates[static_cast<size_t> (hopIndex % slots)];
+
+    for (int b = 0; b < numRanges; ++b)
+        newest[static_cast<size_t> (b)] = judge.gate (b);
+
+    newest[static_cast<size_t> (rest)] = 1.0f;
+    shown.whole = judge.whole();
+}
+
+// Moves every bin's turn towards what was decided, and gates it for the frame that has waited.
 void PhaseAlign::turn() noexcept
 {
-    const auto n = static_cast<size_t> (bins);
-    const auto oldest = (hopIndex - lookAhead) % slots;     // negative before the first frames: no gate is read then
-
+    const auto oldest = (hopIndex + 1) % slots;     // the slot of the frame that is turned now
     bool any = false;
 
-    for (int k = 0; k <= follower; ++k)
+    for (int b = 0; b <= numRanges; ++b)
     {
-        const auto i = static_cast<size_t> (k);
+        const auto i = static_cast<size_t> (b);
+        const auto isRest = b == rest;
 
-        turnRight[i] += std::min (slew, std::max (-slew, targetRight[i] - turnRight[i]));
+        // The gates of the frames behind it close ahead of a hit, a step a frame.
+        auto open = 1.0f;
 
-        if (isZero (turnRight[i]))
-        {
-            held[i] = 1.0f;
-            appliedRight[i] = 0.0f;
-            continue;
-        }
-
-        float open = 1.0f;
-
-        if (hopIndex >= lookAhead && (held[i] < 1.0f || gateSeen[i] != 0))
-            for (int s = 0; s < slots; ++s)
-                open = std::min (open, gates[static_cast<size_t> ((oldest + s) % slots) * n + i] + static_cast<float> (s) * gateStep);
-
-        if (gateSeen[i] > 0)
-            --gateSeen[i];
+        for (int s = 0; s < slots; ++s)
+            open = std::min (open, gates[static_cast<size_t> ((oldest + s) % slots)][i] + static_cast<float> (s) * gateStep);
 
         held[i] = std::min (open, held[i] + gateStep);
-        appliedRight[i] = turnRight[i] * held[i];
-        any = true;
+
+        const auto side = (isRest ? judge.side() : judge.side (b)) < 0.0 ? -1.0f : 1.0f;
+        const auto wanted = (isRest ? judge.whole() : judge.turned (b)) ? pi : 0.0f;
+        const auto first = isRest ? high + 1 : firstBin[i];
+        const auto end = isRest ? high + 2 : firstBin[i + 1];
+
+        for (int k = first; k < end; ++k)
+        {
+            auto& t = turnRight[static_cast<size_t> (k)];
+
+            // Behind a shut gate a turn is not heard: one that is let go there is gone at once.
+            if (wanted < pi && isZero (held[i]))
+                t = 0.0f;
+
+            // Half a turn is the same both ways round: the way back is free to choose again.
+            if (std::abs (t) >= pi && wanted < pi)
+                t = side * pi;
+
+            const auto way = isZero (t) ? side : (t > 0.0f ? 1.0f : -1.0f);
+            t += std::min (slew, std::max (-slew, way * wanted - t));
+            appliedRight[static_cast<size_t> (k)] = t * held[i];
+            any = any || ! isZero (t);
+        }
     }
 
-    if (follower + 1 < bins)
-        std::fill (appliedRight.begin() + follower + 1, appliedRight.end(), appliedRight[static_cast<size_t> (follower)]);
-
+    // The rest are the same at every moment: DC and all above 20 kHz.
+    const auto one = static_cast<size_t> (high + 1);
+    std::fill (turnRight.begin() + high + 1, turnRight.end(), turnRight[one]);
+    std::fill (appliedRight.begin() + high + 1, appliedRight.end(), appliedRight[one]);
+    turnRight[0] = turnRight[one];
+    appliedRight[0] = appliedRight[one];
     anyTurn = any;
 }
 
@@ -827,7 +528,7 @@ void PhaseAlign::correction() noexcept
 
         if (angle < lastAngle || angle > lastAngle)
         {
-            const auto flip = angle >= pi;      // exactly the other polarity: no turn is further than half
+            const auto flip = std::abs (angle) >= pi;       // exactly the other polarity: no turn goes further
             c = flip ? -1.0f : std::cos (angle);
             s = flip ? 0.0f : std::sin (angle);
             lastAngle = angle;

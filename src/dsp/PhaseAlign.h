@@ -1,34 +1,29 @@
 #pragma once
 
 #include "Fft.h"
+#include "PhaseJudge.h"
 
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
-/** Polarity repair between the two channels of a stream: where the right channel, or one part of
+/** Polarity repair between the two channels of a stream: where the right channel, or a range of
     it, is upside down against the left, so that the two cancel in mono, it is turned back.
 
-    The stream is looked at in overlapping frames. For every frequency the module keeps, over
-    about three seconds, how much the two channels would lose when added: the fault share
-    F = -2 Re (L conj R) / (|L|^2 + |R|^2), which is +1 for the same sound upside down, 0 for
-    two sounds that have nothing in common and -1 for the same sound the right way up. A spectral
-    peak whose share stays high, and is too steady to be chance, is at fault; so is the whole
-    right channel when the whole spectrum says so and no octave says the opposite.
+    The stream is looked at in overlapping frames. Every frame is summed up in ten ranges, about
+    an octave each, and PhaseJudge decides from that which ranges, or whether the whole right
+    channel, are at fault. A range is turned as one: no part of the music is split but where a
+    turned range meets one that is not, and that border is laid where it costs least.
 
     The only thing done is half a turn of the right channel's frequencies: its polarity. The left
     channel is only delayed: its output is its input `latency()` samples later, the bits as they
     came. So is the right channel's while no frame with a turn in it covers the output.
 
-    A turn comes and goes by five degrees a hop. A frame that is itself sound where the averages
-    say fault (a drum hit over an inverted bass) is turned less, or not at all: each frame waits
-    three hops before it is turned, so that the gate can close ahead of the hit.
-
-    Two rules bring the module to rest on material where its decisions would not hold still. The
-    whole channel is taken only on a rise of its share, not where the share hovers at the border.
-    And while the decisions of the peaks, counted together, change faster than they do on any
-    part fault this was measured on (a very wide mix), the peaks stand down.
+    A turn comes and goes by five degrees a hop, on the side that takes the two channels through
+    agreement and not through opposition. A hit that is itself sound (a drum over an upside-down
+    bass) is left alone: each frame waits three hops before it is turned, so that the gate can
+    close ahead of the hit.
 
     Everything is allocated in prepare(). Nothing else here allocates, and nothing locks or waits.
 */
@@ -95,36 +90,25 @@ public:
 
 private:
     static constexpr int numStages = 10;
-    static constexpr int numOctaves = 10;
-
-    /** What one hop's decisions go by. */
-    struct Terms
-    {
-        float amount = 0.0f;                // 0 while the key is off
-        float onAt = 1.0f, offAt = 0.5f;    // the fault share a fault is taken at, and let go at
-        float floor = 0.0f;                 // averaged power under which a peak is not judged
-        bool silent = true;                 // nothing to decide on
-    };
+    static constexpr int numSlots = 4;          // the frames that wait, and the one turned now
+    static constexpr int numRanges = PhaseJudge::numRanges;
+    static constexpr int rest = numRanges;      // the bins judged by nothing: they go with the whole
 
     void runStage (int stage) noexcept;
     void frameOf (int channel) noexcept;
     void spectrumOf (int channel) noexcept;
+    void layBorder (int range) noexcept;
     void measure() noexcept;
     void decide() noexcept;
-    void decidePeaks (const Terms&) noexcept;
-    void settle (int from, int to, int peak, const Terms&) noexcept;
     void turn() noexcept;
     void correction() noexcept;
     void addCorrection() noexcept;
     void forget() noexcept;
-    void forgetStatistics() noexcept;
 
     double rate = 0.0;
     int size = 0, bins = 0, hop = 0, late = 0;
-    int low = 1, high = 1, lowestPeak = 3, follower = 1;
-    float alpha = 0.0f, floorRatio = 0.0f;
-    double wholeLowBlend = 0.0;
-    float unrestBlend = 0.0f, unrestScale = 0.0f;
+    int low = 1, high = 1;
+    float usualBlend = 0.0f, leanBlend = 0.0f;
 
     std::unique_ptr<RealFft> fft;
     std::vector<float> window;
@@ -140,16 +124,18 @@ private:
 
     // The spectra and the gates of the frames that wait to be turned.
     std::array<std::vector<float>, 2> real, imaginary;          // [channel][slot * bins + bin]
-    std::vector<float> gates;                                   // [slot * bins + bin]
+    std::array<std::array<float, numRanges + 1>, numSlots> gates {};
 
-    // Per bin.
-    std::vector<float> powerLeft, powerRight, crossReal, crossImaginary;    // the newest frame, smoothed over bins
-    std::vector<float> meanLeft, meanRight, meanReal, meanImaginary;        // their averages over time
-    std::vector<double> meanSquares;                            // of the squared power, for the looks
-    std::vector<float> targetRight, turnRight, appliedRight, held;
-    std::vector<std::int8_t> octaveOf;                          // which of the ten octaves a bin is in
-    std::vector<std::int8_t> on, gateSeen;                      // gateSeen: hops for which a waiting gate is under 1
-    std::vector<float> correctionReal, correctionImaginary, scratch;
+    std::vector<float> turnRight, appliedRight, correctionReal, correctionImaginary;
+
+    PhaseJudge judge;
+    std::array<PhaseReading, numRanges> readings {};
+    std::array<float, numRanges + 1> held {};                   // how much of its turn each range is given
+
+    // The first bin of each range, and one past the last range's last: an octave's, and as laid.
+    std::array<int, numRanges + 1> octave {}, firstBin {};
+    std::vector<float> usual;                                   // near the borders: the power, averaged,
+    std::vector<float> lean;                                    // and Re (L conj R), of that of the bins beside it
 
     // The clock.
     int hopPosition = 0;
@@ -162,18 +148,6 @@ private:
     bool outputLive = false;                    // the hop being put out is covered by a frame with a turn in it
     bool wantOn = false;
     float amount = 0.7f;
-
-    // The whole.
-    bool globalOn = false;                      // the whole right channel is taken as upside down
-    double globalSquares = 0.0;                 // for the looks of the whole spectrum
-    double wholeLow = -1.0;                     // the lowest the whole's share has lately been
-    float wholeAgree = 1.0f;                    // the whole's gate for the newest frame
-    std::array<bool, numOctaves> notPolarity {};
-
-    // The peaks together.
-    bool standing = false;                      // the peaks stand down
-    double unrest = 0.0;                        // decisions changed and gates shut, a judged bin and second
-    int unrestEvents = 0;                       // ... those of the hop being decided
 
     PhaseActivity shown;
 };
