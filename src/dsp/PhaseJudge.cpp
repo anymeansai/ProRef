@@ -83,16 +83,104 @@ namespace
     constexpr double settledShare = 0.5;
     constexpr int hitFrames = 16;
 
+    // A hit in the low end is found by what is in phase there, however loud a bass is over it: a
+    // fifth of the frame, eight times what it was (at four times, a tone in noise is let through
+    // now and then), and eight times as much new as of the fault: a sound in one channel alone
+    // brings as much of both. Its first frames leave the low end as it came: with six of them the
+    // first 100 ms of a kick lose 0.08 dB in mono on average, with these 0.03.
+    constexpr double kickRise = 8.0;
+    constexpr double newOverFaulty = 8.0;
+    constexpr int shutFrames = 8;
+
     // Hits in the last four seconds before a range stands down: three and a half a second. At that
     // rate a hit is on for more than half of the time; the busiest repair measured has 2.1.
     constexpr double hitSeconds = 4.0;
     constexpr double mostHits = 14.0;
+
+    // One that says no more than this part of what counts as a fault stands down at a quarter of
+    // that. Without it a voice upside down in a wide bed is turned on and off six times a second,
+    // a word at a time.
+    constexpr double weakPart = 0.9;
+    constexpr double mostHitsWhenWeak = 3.5;
 
     // Standing down, a range or the whole: four seconds at the second change of mind, twice as long
     // at each one more, up to 64; forgotten when a turn has been held for ten.
     constexpr int waitSeconds = 4;
     constexpr int mostDoublings = 4;
     constexpr int calmSeconds = 10;
+
+    // A rest: this many frames in which a part, or the whole, was not heard. A shorter one is a gap
+    // between two notes.
+    constexpr int restFrames = 24;
+
+    // The music is back when it is heard as before, or when a frame is 10 dB over all that was
+    // heard in the twelve frames that ended four frames ago.
+    constexpr double louder = 10.0;
+    constexpr int onsetFrames = 4;
+
+    // What is remembered is on trial for this many frames of the new music, by their power. Under
+    // the first share they plainly say the opposite; at the end of the trial they have to say
+    // more than nothing at all. Measured over 1800 returns of nine songs: a whole channel at fault
+    // says 0.42 or more after four frames. What a range says is not known as soon: the first
+    // frames are cut out of the music, and a loud neighbour spreads into it.
+    constexpr int trialFrames = 4, rangeTrialFrames = 12;
+    constexpr double plainly = -0.3;
+    constexpr double wholeTrialShare = 0.35, rangeTrialShare = 0.1, plainlySound = -0.4;
+    constexpr double quietKept = 0.85;
+    constexpr double enoughQuiet = 4.0;
+
+    // What spoke against it 15 dB under the music it was decided on was a recording's noise, or
+    // another part: 6 to 10 dB more is another trial.
+    constexpr double quiet = 0.0316227766;
+    constexpr double littleLouder = 4.0;
+    constexpr int votesAgainst = 10;
+
+    // The low end's angle: the 45 degrees that hold most frames, weighed by what the channels share.
+    // Over four seconds they have to hold most of all that is not in phase, and a good part of
+    // everything (at 0.3 a kick upside down alone, beside a sound bass, is taken); and over the
+    // last half second the same angle.
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double shortSeconds = 0.5;
+    constexpr double mostOfFaulty = 0.55;
+    constexpr double partOfAll = 0.36;
+    constexpr double sameAngle = 12.0 * pi / 180.0;
+    constexpr double besideAngle = 45.0 * pi / 180.0;
+
+    // Nearer to agreement than this is in phase.
+    constexpr double soundAngle = 40.0 * pi / 180.0;
+
+    // It stands still: under 24 degrees a second, by frames 15 apart (the tangent of 3.84 degrees).
+    // Without it a song whose angle goes round is taken on the way, 8.6 dB down in mono for 50 ms.
+    constexpr double standsStill = 0.0671;
+
+    // This near to half a turn it is half a turn, as in the ranges over it.
+    constexpr double polarity = 7.0 * pi / 180.0;
+
+    // Taken when it leaves this of the mono sum's power: 2 decibels lost at the full Amount, 3.3 at
+    // 70 %, a little more than a quarter turn loses.
+    constexpr double leftAtNone = 0.094, leftAtAll = 0.631;
+
+    // Let go when so few of the last frames stand at the angle (at 0.25 sound music that follows is
+    // still turned after a second), and at once when they stand together at another, which is not in
+    // phase: the angle turns.
+    constexpr double lowKept = 0.35;
+    constexpr double together = 0.85;
+
+    // A turned low end's angle is followed when it is this far off, a third of a degree a hop at
+    // most: 28 degrees a second, under 3 cents at 50 Hz.
+    constexpr double farOff = 8.0 * pi / 180.0, nearEnough = 1.0 * pi / 180.0;
+    constexpr double follow = 0.3 * pi / 180.0;
+
+    // What a frame of the low end has to say before it is turned again after a hit, and what shuts
+    // the gate without one. One 15 dB under the loudest has to say half more. With one limit for
+    // both an orchestra's low end comes and goes 2.4 times a second.
+    constexpr double lowOpens = 0.3, lowShuts = -0.1;
+    constexpr double lowOpenQuiet = 0.5;
+
+    inline double wrapped (double x) noexcept
+    {
+        return x > pi ? x - 2.0 * pi : (x < -pi ? x + 2.0 * pi : x);
+    }
 
     inline double shareOf (double power, double real) noexcept      { return power > 0.0 ? -2.0 * real / power : 0.0; }
 
@@ -110,23 +198,96 @@ void PhaseJudge::prepare (double hopsPerSecond) noexcept
 {
     hopsInSecond = static_cast<int> (hopsPerSecond);
     levelKept = std::pow (10.0, -levelFallDb / 10.0 / hopsPerSecond);
+    loudKept = std::pow (10.0, -0.1 / hopsPerSecond);
     recentBlend = 1.0 - kept (recentSeconds, hopsPerSecond);
     secondBlend = 1.0 - kept (slowSeconds, hopsPerSecond);
     rangeVotesKept = static_cast<float> (kept (rangeVoteSeconds, hopsPerSecond));
     wholeVotesKept = static_cast<float> (kept (wholeVoteSeconds, hopsPerSecond));
     hitsKept = kept (hitSeconds, hopsPerSecond);
+    shortVotesKept = kept (shortSeconds, hopsPerSecond);
     reset();
 }
 
-void PhaseJudge::reset() noexcept
+// From nothing.
+void PhaseJudge::begin() noexcept
 {
     ranges.fill (Range());
-    all = Range();
+    all = low = Range();
     wholeOn = false;
+    longVotes = shortVotes = Angles();
+    angle = pi;
+    strength = recentAlong = recentAcross = 0.0;
+    lowStill = lowTurning = lowLoudest = 0.0;
+    following = false;
     still = turning = 0.0;
-    position = silent = 0;
+    position = 0;
     levels.fill (0.0);
 }
+
+void PhaseJudge::reset() noexcept       { recall (memory()); }
+
+PhaseMemory PhaseJudge::memory() const noexcept
+{
+    PhaseMemory m;
+    m.whole = wholeOn ? static_cast<float> (usually (all, wholePart)) : all.kept;
+
+    if (m.whole <= 0.0f)
+    {
+        for (size_t b = 0; b < numRanges; ++b)
+            m.ranges[b] = ranges[b].on ? worth (ranges[b]) : ranges[b].kept;
+
+        m.low = low.on ? worth (low) : low.kept;
+        m.lowAngle = static_cast<float> (angle);
+    }
+
+    if (remembers())
+        m.level = static_cast<float> (all.keptLevel);
+
+    return m;
+}
+
+void PhaseJudge::recall (const PhaseMemory& m) noexcept
+{
+    begin();
+
+    if (! (m.level >= 0.0f && std::isfinite (m.level)))
+        return;
+
+    const auto isShare = [] (float share) { return share > 0.0f && share <= 1.0f; };
+
+    if (isShare (m.whole))
+        all.kept = m.whole;
+    else
+    {
+        for (size_t b = numLow; b < numRanges; ++b)
+            ranges[b].kept = isShare (m.ranges[b]) ? m.ranges[b] : 0.0f;
+
+        // No low end is turned by less.
+        if (isShare (m.low) && std::abs (m.lowAngle) >= static_cast<float> (soundAngle) && std::abs (m.lowAngle) <= static_cast<float> (pi) + 1.0e-6f)
+        {
+            low.kept = m.low;
+            angle = static_cast<double> (m.lowAngle);
+        }
+    }
+
+    if (remembers())
+    {
+        all.level = all.keptLevel = static_cast<double> (m.level);
+
+        for (auto& r : ranges)
+            r.keptLevel = 0.1 * all.keptLevel;
+
+        low.keptLevel = 0.1 * all.keptLevel;
+    }
+}
+
+bool PhaseJudge::remembers() const noexcept
+{
+    const auto isKept = [] (const Range& r) { return r.on || r.trial > 0 || r.kept > 0.0f; };
+    return wholeOn || isKept (all) || isKept (low) || std::any_of (ranges.begin(), ranges.end(), isKept);
+}
+
+double PhaseJudge::lowRecently() const noexcept     { return std::atan2 (recentAcross, recentAlong); }
 
 double PhaseJudge::side (int range) const noexcept
 {
@@ -161,8 +322,14 @@ double PhaseJudge::usually (const Range& r, float part) noexcept
     return 1.0;
 }
 
+// What is remembered of it.
+float PhaseJudge::worth (const Range& r) const noexcept
+{
+    return static_cast<float> (&r == &low ? strength : usually (r, rangePart));
+}
+
 //==============================================================================
-void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, float amount) noexcept
+void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, const PhaseReading& lowEnd, float amount) noexcept
 {
     PhaseReading sum;
     double loudest = 0.0;
@@ -175,27 +342,60 @@ void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, float am
         loudest = std::max (loudest, f.power);
     }
 
-    // After a second of silence nothing is proven any more: what follows starts as from a reset. So
-    // does music that is suddenly 25 dB over all that was heard: in the pauses of a recording there
-    // is its noise, and after a longer one the next phrase would come too late for the quick start.
-    if (all.age >= quickTo / 2 && leastOfOwn * sum.power >= levels[static_cast<size_t> (position)])
-        reset();
+    // With nothing to remember, a second of silence is a new beginning, and so is music that is
+    // suddenly 25 dB over all that was heard: in the pauses of a recording there is its noise.
+    if (! remembers() && all.age >= quickTo / 2 && leastOfOwn * sum.power >= levels[static_cast<size_t> (position)])
+        begin();
 
-    all.level = std::max (sum.power, all.level * levelKept);
-    const auto live = sum.power > 0.0 && sum.power >= leastOfOwn * all.level;
-    silent = live ? 0 : silent + 1;
+    all.atOnce = false;
+    const auto keeps = remembers();
+    const auto back = listen (all, sum.power, shareOf (sum.power, sum.real), true, keeps);
+    const auto live = sum.power > 0.0 && all.resting == 0;
 
-    if (silent >= hopsInSecond)
+    if (! keeps && all.resting >= hopsInSecond)
     {
-        reset();
+        begin();
         return;
+    }
+
+    if (wholeOn ? back != Return::none : waits (all, sum.power))
+    {
+        startTrial (all);
+        cameQuietly = back == Return::quietly;
     }
 
     const auto before = static_cast<size_t> ((position + numBack - decayFrames) % numBack);
     levels[static_cast<size_t> (position)] = all.level;
 
-    findHits (frame);
+    const auto lowNow = fromAngle (lowEnd);
+
+    const auto attend = [&] (Range& r, const PhaseReading& f)
+    {
+        r.atOnce = false;
+        listen (r, f.power, shareOf (f.power, f.real), live && f.power >= leastInMix * loudest, r.on || r.kept > 0.0f);
+
+        if (r.on && back != Return::none)
+            startTrial (r);
+
+        if (! wholeOn && ! r.on && waits (r, f.power))
+        {
+            take (r);
+            startTrial (r);
+        }
+    };
+
+    for (size_t b = 0; b < numRanges; ++b)
+        attend (ranges[b], frame[b]);
+
+    attend (low, lowNow);
+
+    findHits (frame, lowEnd);
     watchAngle (frame, loudest);
+
+    const auto isHeard = [&] (const Range& r, double power)
+    {
+        return live && power >= leastInMix * loudest && power >= leastOfOwn * r.level && power >= decay * r.power[before];
+    };
 
     double top = 0.0, shares = 0.0;
     int heard = 0;
@@ -204,10 +404,9 @@ void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, float am
     {
         auto& r = ranges[b];
         const auto power = frame[b].power;
-        r.level = std::max (power, r.level * levelKept);
         top = std::max (top, r.level);
 
-        const auto counts = live && power >= leastInMix * loudest && power >= leastOfOwn * r.level && power >= decay * r.power[before];
+        const auto counts = isHeard (r, power);
         const auto share = shareOf (power, frame[b].real);
 
         if (counts)
@@ -219,6 +418,17 @@ void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, float am
         hear (r, frame[b], share, live, counts, rangeVotesKept);
     }
 
+    {
+        const auto counts = isHeard (low, lowEnd.power);
+        hear (low, lowNow, shareOf (lowNow.power, lowNow.real), live, counts, rangeVotesKept);
+
+        low.real[static_cast<size_t> (position)] = lowEnd.real;
+        low.imaginary[static_cast<size_t> (position)] = lowEnd.imaginary;
+
+        if (counts)
+            hearLow (lowEnd);
+    }
+
     // The whole's share is its energy's or the ranges' own on average, whichever is higher: one
     // loud wide part does not speak for nine ranges, nor nine quiet ones for the sound.
     hear (all, sum, std::max (shareOf (sum.power, sum.real), heard > 0 ? shares / heard : -1.0),
@@ -228,14 +438,7 @@ void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, float am
 
     if (amount <= 0.0f)
     {
-        wholeOn = false;
-
-        for (auto& r : ranges)
-        {
-            r.on = false;
-            r.gate = 1.0f;
-        }
-
+        begin();
         return;
     }
 
@@ -257,33 +460,77 @@ void PhaseJudge::hop (const std::array<PhaseReading, numRanges>& frame, float am
                 lowestSound = std::min (lowestSound, b);
         }
 
+    if (remembers() && all.resting == 0 && all.trial == 0 && all.kept <= 0.0f && all.level > quiet * all.keptLevel)
+        all.keptLevel = all.level;
+
+    decideLow (onAt, leftAtNone + (leftAtAll - leftAtNone) * static_cast<double> (amount), lowEnd.power, top);
+
+    // The ranges on trial speak together.
+    double trialShare = 0.0, trialPower = 0.0;
+
+    for (const auto& r : ranges)
+        if (r.trial > 0)
+        {
+            trialShare += r.trialShare;
+            trialPower += r.trialPower;
+        }
+
     for (size_t b = 0; b < numRanges; ++b)
-        decideRange (ranges[b], onAt, top, leaning > widthRanges && lowestSound < b);
+        decideRange (ranges[b], onAt, top, b < numLow || (leaning > widthRanges && lowestSound < b), trialPower > 0.0 ? trialShare / trialPower : 0.0);
 }
 
 // A hit is energy that was not there four frames ago, sound itself, over something at fault; or a
 // frame that is plainly sound, as when the fault has stopped. The turned ranges that lie side by
 // side are one fault: what hits one of them hits them all.
-void PhaseJudge::findHits (const std::array<PhaseReading, numRanges>& frame) noexcept
+void PhaseJudge::findHits (const std::array<PhaseReading, numRanges>& frame, const PhaseReading& lowEnd) noexcept
 {
     const auto before = static_cast<size_t> ((position + numBack - riseFrames) % numBack);
+
+    const auto isStruck = [&] (const Range& r, const PhaseReading& f)
+    {
+        const auto more = f.power - r.power[before];
+        const auto own = shareOf (f.power, f.real);
+        const auto isNew = more >= newPart * f.power && own < settledShare && shareOf (more, f.real - r.real[before]) <= newSound;
+        return r.hit <= 1 && r.settled && f.power >= leastInMix * all.level && (isNew || own <= sound);
+    };
+
+    // A kick is heard under a louder bass by what is in phase.
+    const auto lowIsStruck = [&]
+    {
+        const auto now = partsOf (lowEnd), then = partsOf ({ low.power[before], low.real[before], low.imaginary[before] });
+        const auto more = now.sound - then.sound;
+        return low.hit <= 1 && lowEnd.power >= leastInMix * all.level && more >= newPart * (now.sound + now.faulty)
+                && more >= newOverFaulty * (now.faulty - then.faulty) && now.sound >= kickRise * then.sound;
+    };
+
+    const auto strike = [] (Range& r, bool struckNow)
+    {
+        if (r.hit > 0)
+            --r.hit;
+
+        if (struckNow && r.hit <= 0)
+        {
+            r.hit = hitFrames;
+            r.hits += 1.0;
+            r.settled = false;
+        }
+    };
+
+    // What hits the turned low end hits the turned ranges over it, but not the other way round.
+    strike (low, lowIsStruck());
+    const auto lowStruck = low.on && low.hit == hitFrames;
 
     for (size_t first = 0; first < numRanges;)
     {
         size_t end = first;
         double power = 0.0, real = 0.0;
-        bool struckNow = false;
+        bool struckNow = lowStruck && first <= numLow;
 
         for (; end < numRanges && (ranges[end].on || ranges[end].leaning); ++end)
         {
-            const auto& r = ranges[end];
-            const auto& f = frame[end];
-            const auto more = f.power - r.power[before];
-            power += f.power;
-            real += f.real;
-            const auto own = shareOf (f.power, f.real);
-            const auto isNew = more >= newPart * f.power && own < settledShare && shareOf (more, f.real - r.real[before]) <= newSound;
-            struckNow = struckNow || (r.hit <= 1 && r.settled && f.power >= leastInMix * all.level && (isNew || own <= sound));
+            power += frame[end].power;
+            real += frame[end].real;
+            struckNow = struckNow || isStruck (ranges[end], frame[end]);
         }
 
         if (end == first)
@@ -294,18 +541,8 @@ void PhaseJudge::findHits (const std::array<PhaseReading, numRanges>& frame) noe
 
         for (; first < end; ++first)
         {
-            auto& r = ranges[first];
-            r.together = shareOf (power, real);
-
-            if (r.hit > 0)
-                --r.hit;
-
-            if (struckNow && r.hit <= 0)
-            {
-                r.hit = hitFrames;
-                r.hits += 1.0;
-                r.settled = false;
-            }
+            ranges[first].together = shareOf (power, real);
+            strike (ranges[first], struckNow);
         }
     }
 }
@@ -353,19 +590,19 @@ void PhaseJudge::hear (Range& r, const PhaseReading& f, double share, bool live,
         ++r.unheard;
     }
 
+    if (r.trial > 0)
+    {
+        r.trialShare += share * f.power;
+        r.trialPower += f.power;
+        r.trialPeak = std::max (r.trialPeak, f.power);
+    }
+
     if (! heard)
     {
-        // A range that has said nothing for two seconds knows nothing of what plays now. To be let
-        // go is a change of mind here too: a bass that rests between its notes would come and go
-        // with each of them.
-        if (r.unheard == 2 * hopsInSecond && &r != &all)
-        {
-            const auto was = r.on;
+        // A range that has said nothing for two seconds knows nothing of what plays now. What was
+        // decided on it waits for its return.
+        if (r.unheard == 2 * hopsInSecond && ! r.on && &r != &all)
             forget (r);
-
-            if (was)
-                letGo (r, 0);
-        }
 
         return;
     }
@@ -415,6 +652,52 @@ void PhaseJudge::decideWhole (double onAt, double top) noexcept
     if (all.wait > 0)
         --all.wait;
 
+    // The look-ahead is as long as the trial: nothing of the new music is turned, or left, before
+    // it is known.
+    if (all.trial > 0)
+    {
+        if (all.trial++ < trialFrames)
+            return;
+
+        all.trial = 0;
+        const auto fits = all.trialShare >= wholeTrialShare * all.trialPower;
+        const auto peak = all.trialPeak;
+
+        if (fits != wholeOn)
+        {
+            if (fits)
+            {
+                for (auto& r : ranges)
+                    forget (r);
+
+                forget (low);
+                take (all);
+            }
+            else
+            {
+                // Another music: from nothing, but for what may still come back louder.
+                const auto usual = static_cast<float> (usually (all, wholePart));
+                const auto level = all.keptLevel;
+                begin();
+                all.kept = usual;
+                all.keptLevel = level;
+                all.level = peak;
+            }
+
+            // Quiet music that was there before it was heard is turned back step by step.
+            wholeOn = fits;
+            all.atOnce = ! cameQuietly;
+        }
+
+        if (! fits)
+            all.enough = littleLouder * peak;
+
+        return;
+    }
+
+    if (all.resting > 0)
+        return;
+
     if (! wholeOn)
     {
         const auto quick = all.age >= quickFrom && all.age <= quickTo && all.counted >= quickVotes
@@ -423,6 +706,10 @@ void PhaseJudge::decideWhole (double onAt, double top) noexcept
         const auto proven = all.counted >= enoughVotes && all.recent >= onAt && usually (all, wholePart) >= onAt + margin;
 
         wholeOn = any && ! anySound && all.wait == 0 && (quick || proven);
+
+        if (wholeOn)
+            all.kept = 0.0f;
+
         return;
     }
 
@@ -443,6 +730,9 @@ void PhaseJudge::decideWhole (double onAt, double top) noexcept
             forget (r);
             r.wait = std::max (r.wait, all.wait);
         }
+
+        forget (low);
+        low.wait = std::max (low.wait, all.wait);
     }
     else if (anySound)
     {
@@ -462,63 +752,495 @@ void PhaseJudge::letGoWhole() noexcept
     letGo (all, 0);
 }
 
+// The loudest of the twelve frames that ended four frames ago.
+double PhaseJudge::lastLoudest (const Range& r) const noexcept
+{
+    double most = 0.0;
+
+    for (int i = onsetFrames; i < numBack; ++i)
+        most = std::max (most, r.power[static_cast<size_t> ((position + numBack - i) % numBack)]);
+
+    return most;
+}
+
+// Whether the music comes back to a range, or to the whole, with this frame.
+PhaseJudge::Return PhaseJudge::listen (Range& r, double power, double share, bool heard, bool keeps) noexcept
+{
+    const auto rested = r.resting >= restFrames;
+    const auto level = std::max (power, r.level * levelKept);
+    ++r.since;
+
+    if (heard && power >= leastOfOwn * level)
+    {
+        r.level = level;
+        r.resting = 0;
+        r.quietShare = r.quietFrames = 0.0;
+        return rested ? Return::music : Return::none;
+    }
+
+    // In a rest the level stands still: how long it lasts says nothing of what comes after it.
+    if (! keeps)
+        r.level = level;
+
+    // A tail says nothing.
+    const auto counts = power >= decay * r.power[static_cast<size_t> ((position + numBack - decayFrames) % numBack)];
+    r.quietShare = quietKept * r.quietShare + (counts ? share : 0.0);
+    r.quietFrames = quietKept * r.quietFrames + (counts ? 1.0 : 0.0);
+    ++r.resting;
+
+    if (! keeps || ! rested || ! heard || power <= 0.0)
+        return Return::none;
+
+    const auto isSound = r.quietFrames >= enoughQuiet && r.quietShare <= plainly * r.quietFrames;
+    const auto onset = power > (&r == &all ? littleLouder : louder) * lastLoudest (r);
+
+    if (! isSound && ! onset)
+        return Return::none;
+
+    r.level = power;
+    r.resting = 0;
+    r.quietShare = r.quietFrames = 0.0;
+    return onset ? Return::music : Return::quietly;
+}
+
+void PhaseJudge::startTrial (Range& r) noexcept
+{
+    r.trial = 1;
+    r.trialShare = r.trialPower = r.trialPeak = 0.0;
+    r.since = 0;
+    r.hit = 0;
+    r.settled = true;
+}
+
+// The turn ends with the music it does not fit. What spoke against it, or was heard in its place,
+// may have been a recording's noise: then it waits for louder music. Else half a second of votes
+// that say the same as before are enough.
+void PhaseJudge::suspend (Range& r) noexcept
+{
+    const auto usual = worth (r);
+    const auto peak = r.trialPeak, share = r.trialPower > 0.0 ? r.trialShare / r.trialPower : 0.0;
+    const auto waits = peak < quiet * r.keptLevel;
+    r.since = r.trial = 0;
+    r.atOnce = true;
+    r.on = false;
+
+    if (waits)
+    {
+        forget (r);
+        r.kept = usual;
+        r.enough = std::max ((&r == &low ? 1.0 : littleLouder) * peak, quiet * r.keptLevel);
+        return;
+    }
+
+    const auto less = static_cast<float> (votesAfter) / std::max (1.0f, r.weight);
+
+    for (auto& v : r.votes)
+        v *= less;
+
+    if (&r == &low)
+    {
+        longVotes.fade (static_cast<double> (less));
+        shortVotes = Angles();
+    }
+
+    r.weight *= less;
+    r.counted = enoughVotes - votesAfter;
+    r.recent = r.second = share;
+    r.held = 0;
+}
+
+// Whether what waits is to be tried on this frame.
+bool PhaseJudge::waits (Range& r, double power) const noexcept
+{
+    if (r.kept <= 0.0f || r.trial > 0 || power <= r.enough)
+        return false;
+
+    // A tenth of a second of plainly sound music, as loud: that is what plays now.
+    if (&r != &low && r.counted >= votesAgainst && r.recent <= plainly)
+        r.kept = 0.0f;
+
+    return r.kept > 0.0f;
+}
+
+// What waited is decided again, on the votes it had.
+void PhaseJudge::take (Range& r) noexcept
+{
+    forget (r);
+    r.votes[static_cast<size_t> (std::min (numCells - 1, static_cast<int> ((r.kept + 1.0f) * 0.5f * numCells)))] = static_cast<float> (enoughVotes);
+    r.weight = static_cast<float> (enoughVotes);
+    r.counted = enoughVotes;
+    r.age = quickTo + 1;
+    r.recent = r.second = static_cast<double> (r.kept);
+    r.side = r.quadrature = 0.0;
+    r.settled = true;
+
+    if (&r == &low)
+    {
+        strength = static_cast<double> (r.kept);
+        longVotes = shortVotes = Angles();
+        longVotes.put (angle, strength, enoughVotes);
+        shortVotes.put (angle, strength, votesAfter);
+        recentAlong = strength * std::cos (angle);
+        recentAcross = strength * std::sin (angle);
+    }
+
+    r.kept = 0.0f;
+}
+
 void PhaseJudge::letGo (Range& r, int waitAtLeast) noexcept
 {
     r.on = false;
     r.held = 0;
+
+    // What does not fit the music after a rest was no change of mind.
+    if (r.since < hopsInSecond)
+        return;
+
     r.wait = std::max (waitAtLeast, r.changes > 0 ? (waitSeconds * hopsInSecond) << std::min (mostDoublings, r.changes - 1) : 0);
     ++r.changes;
 }
 
-void PhaseJudge::decideRange (Range& r, double onAt, double top, bool width) noexcept
+// A frame passes for a range, or for the low end. Whether it is its own to decide: while the whole
+// is turned, nothing is.
+bool PhaseJudge::goesAlone (Range& r) const noexcept
 {
     r.hits *= hitsKept;
 
     if (r.wait > 0)
         --r.wait;
 
-    if (wholeOn)
+    if (! wholeOn)
+        return true;
+
+    r.on = r.leaning = false;
+    r.gate = 1.0f;
+    return false;
+}
+
+void PhaseJudge::decideRange (Range& r, double onAt, double top, bool width, double inTrial) noexcept
+{
+    const auto usual = usually (r, rangePart);
+
+    if (! goesAlone (r))
+        return;
+
+    r.leaning = r.counted >= enoughVotes && usual >= onAt;
+
+    if (r.on || r.trial > 0)
+        goOn (r, onAt, inTrial);
+    else if (! width && mayTake (r, top) && std::abs (r.quadrature) <= standing * std::abs (r.second) && r.second >= onAt
+              && r.recent >= std::max (onAt, retakenPart * usual) && usual >= onAt + margin)
     {
-        r.on = false;
-        r.gate = 1.0f;
+        // Proven by quiet music while it waited: what is louder has it from its first sample.
+        r.on = true;
+        r.atOnce = r.kept > 0.0f && r.power[static_cast<size_t> ((position + numBack - 1) % numBack)] > louder * lastLoudest (r);
+        r.kept = 0.0f;
+    }
+
+    setGate (r, onAt);
+}
+
+bool PhaseJudge::mayTake (const Range& r, double top) const noexcept
+{
+    return ! wholeOn && r.counted >= enoughVotes && r.unheard == 0 && r.hit <= 0 && r.wait == 0 && r.level >= leastInMix * top;
+}
+
+// Whether what is turned stays so.
+void PhaseJudge::goOn (Range& r, double onAt, double inTrial) noexcept
+{
+    if (r.trial > 0)
+    {
+        // On or off with what the first frames say so far. The look-ahead holds three of them back.
+        const auto frames = r.trial++;
+        const auto mayBe = frames == trialFrames || (r.on && frames < rangeTrialFrames);
+        const auto fits = inTrial > (mayBe ? plainlySound : rangeTrialShare);
+
+        if (frames >= trialFrames && fits != r.on)
+        {
+            r.on = fits;
+            r.atOnce = true;
+        }
+
+        if (frames >= rangeTrialFrames)
+        {
+            r.trial = 0;
+
+            if (! r.on)
+                suspend (r);
+        }
+
         return;
     }
 
-    // A polarity fault stands at half a turn: what lies across it is small.
-    const auto stands = std::abs (r.quadrature) <= (r.on ? stillStanding : standing) * std::abs (r.second);
-    const auto usual = usually (r, rangePart);
-    r.leaning = r.counted >= enoughVotes && usual >= onAt;
-
-    if (r.on)
+    if (r.resting > 0)
     {
-        if (++r.held >= calmSeconds * hopsInSecond)
-            r.changes = 0;
-
-        const auto everHit = r.hits > mostHits;
-
-        if (everHit || ! stands)
+        // The music has played without it for two seconds: it waits, and what little is there is not
+        // turned.
+        if (r.unheard >= 2 * hopsInSecond)
         {
-            forget (r);
-            letGo (r, everHit ? waitSeconds * hopsInSecond : 0);
+            r.trialPeak = lastLoudest (r);
+            suspend (r);
         }
-        else if (r.recent < std::max (keptPart * usual, 0.5 * onAt))
-        {
-            r.counted = std::min (r.counted, enoughVotes - votesAfter);
-            letGo (r, 0);
-        }
-    }
-    else
-    {
-        r.on = r.counted >= enoughVotes && r.unheard == 0 && r.hit <= 0 && r.wait == 0 && stands && ! width
-                && r.level >= leastInMix * top && r.second >= onAt
-                && r.recent >= std::max (onAt, retakenPart * usual) && usual >= onAt + margin;
+
+        return;
     }
 
-    // Once a hit has shut the gate, it stays shut for as long as the frames are sound: sound music
-    // that begins after a fault is not turned while the range finds out.
+    r.keptLevel = r.level;
+
+    if (++r.held >= calmSeconds * hopsInSecond)
+        r.changes = 0;
+
+    if (&r == &low)
+    {
+        keepLow();
+        return;
+    }
+
+    // Beside the turned low end the hits are the kick's: they say nothing of this fault.
+    const auto isWeak = usually (r, rangePart) < weakPart * onAt && ! (low.on && &r == &ranges[numLow]);
+    const auto everHit = r.hits > (isWeak ? mostHitsWhenWeak : mostHits);
+
+    if (everHit || std::abs (r.quadrature) > stillStanding * std::abs (r.second))
+    {
+        forget (r);
+        letGo (r, everHit ? waitSeconds * hopsInSecond : 0);
+    }
+    else if (r.recent < std::max (keptPart * usually (r, rangePart), 0.5 * onAt))
+    {
+        r.counted = std::min (r.counted, enoughVotes - votesAfter);
+        letGo (r, 0);
+    }
+}
+
+// Once a hit has shut the gate, it stays shut for as long as the frames are sound: sound music that
+// begins after a fault is not turned while the range finds out.
+void PhaseJudge::setGate (Range& r, double onAt) noexcept
+{
     const auto share = std::min (r.share, r.together);
     const auto gated = r.on && (r.hit > 0 || (r.gate < 1.0f && share <= 0.0));
     r.gate = gated ? smoothStep (share / (0.5 * onAt)) : 1.0f;
+}
+
+//==============================================================================
+// Two sounds, one at the angle and one in phase, each as loud on both sides, are told apart by the
+// sums alone: with C = L conj R and the angle a, the one at it has (P - 2 Re C) / (2 - 2 cos a) and
+// the other the same with C e^(-j a) in the place of C. Nothing of what they do to each other is
+// left in it.
+PhaseJudge::Two PhaseJudge::partsOf (const PhaseReading& f) const noexcept
+{
+    const auto c = std::cos (angle), s = std::sin (angle);
+    const auto scale = 0.5 / (1.0 - c);
+    return { std::max (0.0, (f.power - 2.0 * f.real) * scale), std::max (0.0, (f.power - 2.0 * (f.real * c + f.imaginary * s)) * scale) };
+}
+
+// The low end seen from its angle: what lies there reads like the upside down, what is in phase
+// like the sound, whatever the angle is, and where a turn gains no more than it loses, nothing.
+PhaseReading PhaseJudge::fromAngle (const PhaseReading& f) const noexcept
+{
+    const auto parts = partsOf (f);
+    const auto both = parts.faulty + parts.sound;
+
+    PhaseReading r;
+    r.power = f.power;
+    r.real = both > 0.0 ? 0.5 * f.power * (parts.sound - parts.faulty) / both : 0.0;
+    r.imaginary = f.imaginary * std::cos (angle) - f.real * std::sin (angle);
+    return r;
+}
+
+void PhaseJudge::Angles::fade (double kept) noexcept
+{
+    for (auto* v : { &votes, &along, &across })
+        for (auto& c : *v)
+            c *= kept;
+}
+
+void PhaseJudge::Angles::add (double x, double y, double kept) noexcept
+{
+    fade (kept);
+    const auto c = static_cast<size_t> (std::min (cells - 1, static_cast<int> ((std::atan2 (y, x) / pi + 1.0) * 0.5 * cells)));
+    votes[c] += 1.0;
+    along[c] += x;
+    across[c] += y;
+}
+
+void PhaseJudge::Angles::put (double a, double strong, double frames) noexcept
+{
+    const auto c = static_cast<size_t> (std::min (cells - 1, static_cast<int> ((a / pi + 1.0) * 0.5 * cells)));
+    votes[c] = frames;
+    along[c] = frames * strong * std::cos (a);
+    across[c] = frames * strong * std::sin (a);
+}
+
+PhaseJudge::Angles::Peak PhaseJudge::Angles::peak() const noexcept
+{
+    double most = 0.0, frames = 0.0, x = 0.0, y = 0.0, everything = 0.0, inPhase = 0.0;
+
+    for (int i = 0; i < cells; ++i)
+    {
+        double n = 0.0, a = 0.0, b = 0.0;
+
+        for (int j = i + cells - 1; j <= i + cells + 1; ++j)
+        {
+            const auto c = static_cast<size_t> (j % cells);
+            n += votes[c];
+            a += along[c];
+            b += across[c];
+        }
+
+        const auto own = votes[static_cast<size_t> (i)];
+        everything += own;
+
+        if (std::abs ((2.0 * (i + 0.5) / cells - 1.0) * pi) <= soundAngle)
+            inPhase += own;
+        else if (std::sqrt (a * a + b * b) > most)
+        {
+            most = std::sqrt (a * a + b * b);
+            frames = n;
+            x = a;
+            y = b;
+        }
+    }
+
+    if (most <= 0.0)
+        return {};
+
+    return { std::atan2 (y, x), most / frames, most / everything, most / (everything - inPhase) };
+}
+
+double PhaseJudge::Angles::near (double a, double& off) const noexcept
+{
+    double x = 0.0, y = 0.0, everything = 0.0;
+
+    for (int i = 0; i < cells; ++i)
+    {
+        const auto c = static_cast<size_t> (i);
+        everything += votes[c];
+
+        if (std::abs (wrapped ((2.0 * (i + 0.5) / cells - 1.0) * pi - a)) <= besideAngle)
+        {
+            x += along[c];
+            y += across[c];
+        }
+    }
+
+    off = x * x + y * y > 0.0 ? wrapped (std::atan2 (y, x) - a) : 0.0;
+    return everything > 0.0 ? std::sqrt (x * x + y * y) / everything : 0.0;
+}
+
+void PhaseJudge::hearLow (const PhaseReading& f) noexcept
+{
+    if (low.counted <= 1)
+        longVotes = shortVotes = Angles();
+
+    const auto x = 2.0 * f.real / f.power, y = 2.0 * f.imaginary / f.power;
+    longVotes.add (x, y, static_cast<double> (rangeVotesKept));
+
+    // A hit's first frames say nothing of what lies under it.
+    if (low.hit <= hitFrames - shutFrames)
+        shortVotes.add (x, y, shortVotesKept);
+
+    const auto part = std::max (recentBlend, 1.0 / low.counted);
+    recentAlong += part * (x - recentAlong);
+    recentAcross += part * (y - recentAcross);
+
+    // How fast the angle goes: from frames a sixth of a second apart, both of them at fault.
+    const auto before = static_cast<size_t> ((position + 1) % numBack);
+    const auto power = low.power[before];
+
+    if (power > leastInMix * low.level)
+    {
+        const auto a = 2.0 * low.real[before] / power, b = 2.0 * low.imaginary[before] / power;
+        const auto along = x * a + y * b, across = y * a - x * b;
+
+        if (std::abs (across) <= along && std::abs (std::atan2 (y, x)) > soundAngle)
+        {
+            lowStill = shortVotesKept * lowStill + along;
+            lowTurning = shortVotesKept * lowTurning + across;
+        }
+    }
+}
+
+void PhaseJudge::decideLow (double onAt, double leftAt, double power, double top) noexcept
+{
+    if (! goesAlone (low))
+        return;
+
+    if (low.on || low.trial > 0)
+        goOn (low, 0.0, low.trialPower > 0.0 ? low.trialShare / low.trialPower : 0.0);
+    else if (mayTake (low, top) && low.hits <= mostHits)
+    {
+        const auto found = longVotes.peak(), now = shortVotes.peak();
+        const auto left = (1.0 + found.strength * std::cos (found.angle)) / (1.0 + found.strength);
+
+        if (found.strength >= onAt && left <= leftAt && found.ofAll >= partOfAll && found.ofFaulty >= mostOfFaulty
+             && now.ofAll >= partOfAll && std::abs (wrapped (now.angle - found.angle)) <= sameAngle
+             && std::abs (lowTurning) <= standsStill * lowStill)
+        {
+            angle = pi - std::abs (found.angle) <= polarity ? pi : found.angle;
+            low.kept = static_cast<float> (found.strength);
+            take (low);
+            low.on = true;
+        }
+    }
+
+    // Where a frame holds more of what is sound than of the fault, a turn costs more than it wins:
+    // a kick goes through as it came. The first frames of one do so whatever lies under it.
+    if (! low.on)
+        low.gate = 1.0f;
+    else if (low.hit > hitFrames - shutFrames)
+        low.gate = 0.0f;
+    else if (power >= leastOfOwn * low.level)
+    {
+        const auto share = low.share - (power >= quiet * low.level ? 0.0 : lowOpenQuiet);
+
+        if (share >= lowOpens || share <= lowShuts)
+            low.gate = share >= lowOpens ? 1.0f : 0.0f;
+    }
+}
+
+// Whether the turned low end stays so, and by what angle.
+void PhaseJudge::keepLow() noexcept
+{
+    lowLoudest = std::max (low.power[static_cast<size_t> ((position + numBack - 1) % numBack)], lowLoudest * loudKept);
+    double off = 0.0;
+    const auto there = shortVotes.near (angle, off);
+    const auto size = std::sqrt (recentAlong * recentAlong + recentAcross * recentAcross);
+    const auto recently = std::atan2 (recentAcross, recentAlong);
+    const auto everHit = low.hits > mostHits;
+    const auto turns = size >= together && std::abs (wrapped (recently - angle)) > besideAngle && std::abs (recently) > soundAngle;
+
+    // What plays without the bass is not the low end's fault gone: the turn waits for it.
+    const auto peak = lastLoudest (low);
+
+    if (there < lowKept && peak < quiet * lowLoudest)
+    {
+        low.keptLevel = lowLoudest;
+        low.trialPeak = peak;
+        suspend (low);
+        return;
+    }
+
+    if (everHit || turns || there < lowKept || std::abs (angle) < soundAngle)
+    {
+        low.counted = std::min (low.counted, enoughVotes - votesAfter);
+        letGo (low, everHit ? waitSeconds * hopsInSecond : 0);
+        return;
+    }
+
+    if (there < partOfAll || low.hit > 0)
+        return;
+
+    // Followed slowly, and not for a little.
+    auto to = wrapped (angle + off);
+
+    if (pi - std::abs (to) <= polarity)
+        to = pi;
+
+    off = wrapped (to - angle);
+    following = std::abs (off) > (following ? nearEnough : farOff);
+
+    if (following)
+        angle = wrapped (angle + std::min (follow, std::max (-follow, off)));
 }
 
 } // namespace proref::dsp
