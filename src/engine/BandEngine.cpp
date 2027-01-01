@@ -330,9 +330,9 @@ void BandEngine::letGoIfUnheard() noexcept
 //==============================================================================
 void BandEngine::start (int index) noexcept
 {
-    // Its split holds nothing (see leave()), or only my signal as it came (after a locked
-    // plug-in): either way its bands are not those of a split that has been running all along
-    // until it has been given this much audio.
+    // Its split holds nothing, or (the linear-phase one) only my signal as it came: either way
+    // its bands are not those of a split that has been running all along until it has been
+    // given this much audio.
     auto& path = paths[static_cast<size_t> (index)];
     path.state = Path::State::warming;
     path.warmLeft = warmSamplesFor (rate, path.tree);
@@ -346,7 +346,7 @@ void BandEngine::leave (int index) noexcept
     if (path.tree)
         treeSplit.reset();
     else
-        fir.reset();
+        fir.forgetBands();
 
     path.state = Path::State::idle;
     path.warmLeft = 0;
@@ -564,6 +564,11 @@ void BandEngine::render (float* left, float* right, int count) noexcept
     // The tree first: it reads my signal before the other split puts the late one in its place.
     if (treeRuns)
         treeSplit.process (left, right, count, low.block);
+
+    // Low latency has no use for the linear-phase split's delay, but the plug-in may be locked
+    // and its mode changed at any moment: my signal of just before is then there to be heard.
+    if (! firRuns)
+        fir.processDelayOnly (left, right, count, nullptr, nullptr);
 
     std::array<const float*, 2> dry { left, right };        // my signal as it came: Low latency's
     std::array<const float*, 2> delayed { left, right };    // and as late as the linear-phase split: Mastering's
@@ -858,14 +863,9 @@ void BandEngine::processLocked (float* left, float* right, int numSamples, bool 
                 band.reset();
         }
 
-        // The tree is not given anything while the plug-in is locked, and in Low latency the
-        // linear-phase split is not either: a split that is left standing would come back
-        // with audio from before in it.
+        // The tree is not given anything while the plug-in is locked: left standing, it would
+        // come back with audio from before in it. The linear-phase split's delay goes on.
         treeSplit.reset();
-
-        if (lowLatency)
-            fir.reset();
-
         incoming = -1;
         cross = crossGoal = 0;
 
@@ -880,8 +880,8 @@ void BandEngine::processLocked (float* left, float* right, int numSamples, bool 
         started = true;
     }
 
-    if (! lowLatency)
-        fir.processDelayOnly (left, right, numSamples, left, right);
+    // (In Low latency my signal passes at once, and is only kept: see render().)
+    fir.processDelayOnly (left, right, numSamples, lowLatency ? nullptr : left, lowLatency ? nullptr : right);
 
     blockCount.fetch_add (1, std::memory_order_relaxed);
     handBackRetired();

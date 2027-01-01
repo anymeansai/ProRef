@@ -116,6 +116,7 @@ public:
     */
     float getMatchReadoutRoom() const;
     static juce::String getKeyHints();
+    static juce::String getSmoothCaption();         // printed over Smooth's key
 
     /** What the read-out says for a few seconds when MATCH made no dynamics match, and so no
         stereo match either.
@@ -134,6 +135,16 @@ public:
     static juce::String stereoBandText (const dsp::StereoBand&, int band);
     static bool stereoBandIsHeld (const dsp::StereoBand&) noexcept;
     static juce::String stereoTooltip (const engine::StereoView&, int split);
+
+    /** True while the bands play a match that was made for another Phase setting than the one
+        that stands, so that MATCH has to be pressed again for the two to belong together. It goes
+        by the match that is held and by the parameters, in the latency mode as it is: `phaseOn`
+        and `phaseAmount` are the Phase key and its Amount in percent (with the key off the setting
+        is 0, whatever the Amount). Never while a solve is running, nor in Low latency, which has
+        no phase repair, nor with the Dynamics key and the Stereo key both off.
+    */
+    static bool phaseLineShows (const engine::DynamicsView&, bool lowLatency, bool dynamicsOn, bool stereoOn,
+                                bool phaseOn, float phaseAmount) noexcept;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -181,6 +192,7 @@ private:
     void refreshSlots();
     void refreshLevelReadout();
     void refreshTone();
+    void showSmoothing (int choice);
     void refreshDynamics();
     void pressMatch();
     void chooseFile();
@@ -211,8 +223,8 @@ private:
 
     // The EQ match.
     KnobSlider toneKnob;
-    KeyButton toneKey;
-    Segmented smoothSelector;
+    KeyButton toneKey, smoothKey;
+    int smoothing = 0;                      // which of Smooth's choices its key shows
 
     // The dynamics match.
     KnobSlider dynamicsKnob;

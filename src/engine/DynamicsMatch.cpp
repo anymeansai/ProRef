@@ -3,11 +3,15 @@
 #include "dsp/Convolver.h"
 #include "dsp/EqDesign.h"
 #include "dsp/Packed.h"
+#include "dsp/PhaseAlign.h"
 #include "dsp/Spectrum.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -132,6 +136,65 @@ namespace
         return program;
     }
 
+    /** My mix on its way to the solver through the EQ of the press, if there is one: in place, and
+        in step with itself again. What the EQ puts out first is from before my mix began, by as
+        much as the EQ is late: that is left out, and finish() puts in as much silence after the
+        end to bring out the rest. What the writers get is then my mix from its first sample to
+        its last, and exactly as long: the EQ takes nothing off a capture that is only just long
+        enough.
+    */
+    class ThroughTheEq
+    {
+    public:
+        /** `kernelToUse` may be nullptr: no EQ. It has to outlive this. */
+        ThroughTheEq (const dsp::ConvolverKernel* kernelToUse, std::initializer_list<dsp::SeriesWriter*> writersToFill)
+            : kernel (kernelToUse), late (kernelToUse != nullptr ? kernelToUse->getLatency() : 0), toDiscard (late), writers (writersToFill)
+        {
+            if (kernel != nullptr)
+            {
+                convolver.prepare (kernel->getLength(), late);
+                convolver.setKernel (kernel);
+            }
+        }
+
+        void push (float* left, float* right, int numSamples)
+        {
+            if (kernel != nullptr)
+                convolver.process (left, right, nullptr, nullptr, numSamples);
+
+            const auto skip = std::min (numSamples, toDiscard);
+            toDiscard -= skip;
+
+            for (auto* writer : writers)
+                writer->push (left + skip, right + skip, numSamples - skip);
+        }
+
+        /** After the last push. The two buffers hold `capacity` samples each, and are written over. */
+        void finish (float* left, float* right, int capacity)
+        {
+            for (auto remaining = late; remaining > 0;)
+            {
+                const auto numSamples = std::min (capacity, remaining);
+                std::fill_n (left, numSamples, 0.0f);
+                std::fill_n (right, numSamples, 0.0f);
+                push (left, right, numSamples);
+                remaining -= numSamples;
+            }
+
+            for (auto* writer : writers)
+                writer->finish();
+        }
+
+    private:
+        const dsp::ConvolverKernel* kernel;
+        dsp::Convolver convolver;
+        const int late;
+        int toDiscard;
+        const std::vector<dsp::SeriesWriter*> writers;
+
+        JUCE_DECLARE_NON_COPYABLE (ThroughTheEq)
+    };
+
     /** Lets go of my mix when a job is over, whichever way it ends, unless that was done before. */
     struct HeldCapture
     {
@@ -154,6 +217,27 @@ namespace
 
         JUCE_DECLARE_NON_COPYABLE (HeldCapture)
     };
+}
+
+//==============================================================================
+float DynamicsMatch::phaseAsKept (float percent) noexcept
+{
+    // (Written so that a setting that is not a number is none.)
+    return percent > 0.0f ? static_cast<float> (std::lround (10.0f * std::min (percent, 100.0f))) / 10.0f : 0.0f;
+}
+
+juce::String DynamicsMatch::phaseToText (float percent)
+{
+    return percent < 0.0f ? juce::String ("unknown") : juce::String (phaseAsKept (percent), 1);
+}
+
+float DynamicsMatch::phaseFromText (const juce::String& text)
+{
+    if (text.isEmpty() || ! text.containsOnly ("0123456789.") || ! text.containsAnyOf ("0123456789") || text.indexOfChar ('.') != text.lastIndexOfChar ('.'))
+        return phaseNotKnown;
+
+    const auto percent = text.getDoubleValue();
+    return percent <= 100.0 ? phaseAsKept (static_cast<float> (percent)) : phaseNotKnown;
 }
 
 //==============================================================================
@@ -405,6 +489,7 @@ void DynamicsMatch::showData()
     view.matched = data.valid;
     view.bands = data.bands;
     view.referenceName = data.valid ? data.referenceName : juce::String();
+    view.phasePercent = data.valid ? data.phasePercent : 0.0f;
 
     // The stereo match of the same press. "Matched" is said of what the band engine is given
     // (see stereoProgramOf): an answer of all zeros is no match to play, and its note and its
@@ -445,7 +530,7 @@ bool DynamicsMatch::forget (Note note, const juce::String& hash, reference::Regi
     return gone;
 }
 
-void DynamicsMatch::startMatch (const juce::String& referenceName, const juce::String& referenceHash, reference::Region region)
+void DynamicsMatch::startMatch (const juce::String& referenceName, const juce::String& referenceHash, reference::Region region, float phasePercent)
 {
     // My mix is held still from this moment, and the EQ is the one of this moment: what is
     // solved is what was heard when MATCH was pressed, however long the solving takes.
@@ -454,6 +539,7 @@ void DynamicsMatch::startMatch (const juce::String& referenceName, const juce::S
     job.name = referenceName;
     job.hash = referenceHash;
     job.region = region;
+    job.phase = phaseAsKept (phasePercent);
     job.tone = readTone();
     job.hold = capture.freeze();
 
@@ -742,8 +828,6 @@ bool DynamicsMatch::readMine (const Job& job, double rate, dsp::SeriesWriter& fi
     // linear-phase EQ, whichever latency mode plays: the two are the same in level, and this
     // one can be put back in step with my mix exactly.
     std::unique_ptr<dsp::ConvolverKernel> kernel;
-    dsp::Convolver convolver;
-    auto latency = 0;
 
     if (job.tone.match.valid && job.tone.settings.on)
     {
@@ -754,60 +838,94 @@ bool DynamicsMatch::readMine (const Job& job, double rate, dsp::SeriesWriter& fi
         if (makeToneTaps (job.tone.match, job.tone.settings, dsp::EqPhase::linear, designer, taps, response))
         {
             dsp::ConvolverKernel::Builder builder;
-            latency = designer.getLatency (dsp::EqPhase::linear);
-            kernel = builder.build (taps.data(), designer.getLength(), latency);
-            convolver.prepare (designer.getLength(), latency);
-            convolver.setKernel (kernel.get());
+            kernel = builder.build (taps.data(), designer.getLength(), designer.getLatency (dsp::EqPhase::linear));
         }
     }
 
-    std::array<std::vector<float>, 2> chunk;
+    using Chunk = std::array<std::vector<float>, 2>;
+    const auto empty = std::vector<float> (static_cast<size_t> (CaptureBuffer::maxRead), 0.0f);
+    Chunk chunk { empty, empty };
 
-    for (auto& channel : chunk)
-        channel.assign (static_cast<size_t> (CaptureBuffer::maxRead), 0.0f);
-
-    auto* left = chunk[0].data();
-    auto* right = chunk[1].data();
-
-    // What the EQ puts out first is from before my mix began, by as much as the EQ is late:
-    // that is left out, and as much silence is put in after the end to bring out the rest. The
-    // stretch that is measured is then my mix from its first sample to its last, and exactly
-    // as long: the EQ takes nothing off a capture that is only just long enough.
-    auto toDiscard = latency;
-
-    const auto pass = [&] (int numSamples)
+    // My mix from the sample at `from` to the one before `to`, a chunk at a time. False if it
+    // cannot be read any more, or need not be.
+    const auto read = [&] (std::int64_t from, std::int64_t to, const auto& take)
     {
-        if (kernel != nullptr)
-            convolver.process (left, right, nullptr, nullptr, numSamples);
+        for (auto offset = from; offset < to;)
+        {
+            const auto numSamples = static_cast<int> (std::min (static_cast<std::int64_t> (CaptureBuffer::maxRead), to - offset));
 
-        const auto skip = std::min (numSamples, toDiscard);
-        toDiscard -= skip;
-        fir.push (left + skip, right + skip, numSamples - skip);
-        tree.push (left + skip, right + skip, numSamples - skip);
+            if (isCancelled (job) || ! capture.read (job.hold, offset, chunk[0].data(), chunk[1].data(), numSamples))
+                return false;
+
+            take (numSamples);
+            offset += numSamples;
+        }
+
+        return true;
     };
 
-    for (std::int64_t offset = 0; offset < count;)
+    // Phase off: both splits' bands get the same.
+    if (job.phase <= 0.0f)
     {
-        const auto numSamples = static_cast<int> (std::min (static_cast<std::int64_t> (CaptureBuffer::maxRead), count - offset));
+        ThroughTheEq both (kernel.get(), { &fir, &tree });
 
-        if (isCancelled (job) || ! capture.read (job.hold, offset, left, right, numSamples))
+        if (! read (0, count, [&] (int numSamples) { both.push (chunk[0].data(), chunk[1].data(), numSamples); }))
             return false;
 
-        pass (numSamples);
-        offset += numSamples;
+        both.finish (chunk[0].data(), chunk[1].data(), CaptureBuffer::maxRead);
+        return true;
     }
 
-    for (auto remaining = latency; remaining > 0;)
+    // Phase on: in Mastering the bands stand behind the phase repair, and get my mix as a repair
+    // of the solver's own puts it out, at the setting of the press. First it hears the start of
+    // my mix without anybody listening (see phaseLeadIn), and goes on from there.
+    dsp::PhaseAlign repair;
+    repair.prepare (rate, CaptureBuffer::maxRead);
+    repair.setOn (true);
+    repair.setAmount (0.01f * job.phase);
+
+    if (! read (0, std::min (count, static_cast<std::int64_t> (std::llround (phaseLeadIn * rate))),
+                [&] (int numSamples) { repair.process (chunk[0].data(), chunk[1].data(), numSamples); }))
+        return false;
+
+    ThroughTheEq mastering (kernel.get(), { &fir }), lowLatency (kernel.get(), { &tree });
+    Chunk repaired { empty, empty };
+
+    // (What it puts out first is still the end of what nobody listened to, by as much as it is
+    // late: that is left out here, before the EQ, and brought out of it at the other end.)
+    auto toDiscard = repair.latency();
+
+    const auto throughTheRepair = [&] (int numSamples)
+    {
+        repair.process (repaired[0].data(), repaired[1].data(), numSamples);
+        const auto skip = std::min (numSamples, toDiscard);
+        toDiscard -= skip;
+        mastering.push (repaired[0].data() + skip, repaired[1].data() + skip, numSamples - skip);
+    };
+
+    if (! read (0, count, [&] (int numSamples)
+        {
+            for (size_t c = 0; c < repaired.size(); ++c)
+                std::copy_n (chunk[c].data(), numSamples, repaired[c].data());
+
+            throughTheRepair (numSamples);
+            lowLatency.push (chunk[0].data(), chunk[1].data(), numSamples);
+        }))
+        return false;
+
+    for (auto remaining = repair.latency(); remaining > 0;)
     {
         const auto numSamples = std::min (CaptureBuffer::maxRead, remaining);
-        std::fill_n (left, numSamples, 0.0f);
-        std::fill_n (right, numSamples, 0.0f);
-        pass (numSamples);
+
+        for (auto& channel : repaired)
+            std::fill_n (channel.data(), numSamples, 0.0f);
+
+        throughTheRepair (numSamples);
         remaining -= numSamples;
     }
 
-    fir.finish();
-    tree.finish();
+    mastering.finish (repaired[0].data(), repaired[1].data(), CaptureBuffer::maxRead);
+    lowLatency.finish (chunk[0].data(), chunk[1].data(), CaptureBuffer::maxRead);
     return true;
 }
 
@@ -966,6 +1084,7 @@ bool DynamicsMatch::runJob()
     solved.referenceName = job.name;
     solved.referenceHash = job.hash;
     solved.region = job.region;
+    solved.phasePercent = job.phase;
 
     for (size_t b = 0; b < solved.bands.size(); ++b)
         solved.bands[b] = solution.bands[b];

@@ -119,6 +119,11 @@ public:
     void processDelayOnly (const float* left, const float* right, int numSamples,
                            float* delayedLeft, float* delayedRight) noexcept;
 
+    /** Forgets what the filters have heard, and not what the delay holds: for when the bands are
+        no longer wanted and the delay still is.
+    */
+    void forgetBands() noexcept         { forgetFilters(); }
+
 private:
     struct Channel
     {
@@ -138,7 +143,8 @@ private:
     int ringMask = 0, writePosition = 0;
     int fill = 0;                                   // samples in the block being filled
     int newest = 0;                                 // where in the line the latest spectrum is
-    bool stale = false;                             // only the delay has been kept up
+    bool blank = true;                              // the filters have heard nothing since they were made to forget
+    bool stale = false;                             // they have, and only the delay has been kept up since
     std::array<AlignedFloats, 3> spectra;           // per low-pass: its parts that are not zeros, scaled for the way back
     std::array<Channel, 2> channels;
     RealFft fft;

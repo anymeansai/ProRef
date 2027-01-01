@@ -360,6 +360,7 @@ void FirBandSplit::forgetFilters() noexcept
 
     fill = 0;
     newest = 0;
+    blank = true;
     stale = false;
 }
 
@@ -417,6 +418,9 @@ void FirBandSplit::process (const float* left, const float* right, int numSample
     // Only the delay has been kept up: the filters start from silence.
     if (stale)
         forgetFilters();
+
+    if (numSamples > 0)
+        blank = false;
 
     int done = 0;
 
@@ -496,7 +500,7 @@ void FirBandSplit::processDelayOnly (const float* left, const float* right, int 
         return;
     }
 
-    stale = true;
+    stale = ! blank;
 
     for (size_t c = 0; c < 2; ++c)
     {

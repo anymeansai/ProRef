@@ -154,7 +154,8 @@ private:
         int position = 0;                       // samples of that move that are done, up to fadeSamples
     };
 
-    /** One split and everything that goes with it. Idle: not given any audio, and reset.
+    /** One split and everything that goes with it. Idle: not given any audio, and reset (but for
+        the linear-phase split's delay, which is fed in every state: see render()).
         Warming: given audio, but its bands are not whole yet, so nothing is made of them.
         Running: its bands are listened to, and played if there is a program.
     */

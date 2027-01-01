@@ -263,7 +263,7 @@ PROREF_TEST (amountDefaultsToHalfAndNothingHappensBeforeAMatch)
     // No match yet: whatever the controls say, my mix comes out as it went in, late by the latency.
     const auto input = toBuffer (session.mine);
     const auto latency = p.getLatencySamples();
-    CHECK (latency == 6142);
+    CHECK (latency == 12286);
 
     setParameter (p, params::id::toneAmount, 100.0f);
     setParameter (p, params::id::toneSmooth, 0.0f);
@@ -417,7 +417,7 @@ PROREF_TEST (latencyIsTheLatencyModesAlone)
         Session session (sampleRate);
         auto& p = session.processor;
         const auto scale = sampleRate > 100000.0 ? 4 : (sampleRate > 50000.0 ? 2 : 1);
-        const auto mastering = 6144 * scale - 2;      // the EQ's 4096 * scale - 1 and the band split's 2048 * scale - 1
+        const auto mastering = 12288 * scale - 2;     // the phase repair's 6144 * scale, the EQ's 4096 * scale - 1 and the band split's 2048 * scale - 1
         CHECK (p.getLatencySamples() == mastering);
 
         // Nothing but the mode moves it: not a match, the Amount, the power button or the bypass.
@@ -673,9 +673,10 @@ PROREF_TEST (eqRecoversFromSamplesThatAreNotNumbers)
         for (int i = 0; i < output.getNumSamples(); ++i)
             CHECK (std::isfinite (output.getSample (c, i)));
 
-    // (The FIR is 8192 samples long, and its blocks hold a sample for up to 2048 more; the band
-    // split after it passes what it is given 2047 samples later.)
-    CHECK (identicalFrom (output, clean, 5002 + 8192 + 2048 + 2047));
+    // (The phase repair before the FIR hands them on 6144 samples later. The FIR is 8192 samples
+    // long, and its blocks hold a sample for up to 2048 more; the band split after it passes
+    // what it is given 2047 samples later.)
+    CHECK (identicalFrom (output, clean, 5002 + 6144 + 8192 + 2048 + 2047));
 }
 
 PROREF_TEST (aFaultAheadOfThePlugInIsNoPartOfTheEqMatch)

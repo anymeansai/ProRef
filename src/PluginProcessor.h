@@ -4,6 +4,7 @@
 #include "engine/BandEngine.h"
 #include "engine/DynamicsMatch.h"
 #include "engine/Monitor.h"
+#include "engine/PhaseStage.h"
 #include "engine/ToneMatch.h"
 #include "licensing/Activation.h"
 #include "reference/ReferenceLibrary.h"
@@ -21,8 +22,9 @@ namespace proref
 /** The plug-in. Stereo in, stereo out.
 
     A is my signal through the plug-in's chain, B is a reference track brought to my loudness;
-    both are measured all the time. The chain as it stands is the EQ match and, after it, the
-    dynamics match on four bands: until MATCH has been pressed it does nothing, and A is my
+    both are measured all the time. The chain as it stands is the phase repair, the EQ match and,
+    after it, the dynamics match and the stereo match on four bands. The phase repair does
+    nothing until its key is pressed, the rest nothing until MATCH has been: A is then my
     signal bit for bit, late by the plug-in's latency. Each further module of the build plan
     (docs/BUILD_PLAN.md) is added here in its own milestone.
 
@@ -73,11 +75,12 @@ public:
     double getTailLengthSeconds() const override { return tailSeconds; }
 
     /** How long the plug-in can go on sounding after its input has stopped and its latency has
-        passed, in seconds: the second half of the linear-phase EQ and of the band split in
-        Mastering, the minimum-phase EQ and the tree in Low latency. With a match in place the
-        last sample that is not nothing comes 0.280 s after the input's end at the longest (Low
-        latency at 44.1 kHz; 0.135 s in Mastering), and nothing over -144 dBFS after 0.17 s;
-        without a match there is no tail. A host that stops calling a plug-in whose input is
+        passed, in seconds: the last frame of the phase repair and the second half of the
+        linear-phase EQ and of the band split in Mastering, the minimum-phase EQ and the tree in
+        Low latency. With a match in place the last sample that is not nothing comes 0.280 s after
+        the input's end at the longest (Low latency at 44.1 kHz; in Mastering 0.135 s, and 0.205 s
+        with a phase repair at work), and nothing over -144 dBFS after 0.17 s; without a match and
+        without a repair there is no tail. A host that stops calling a plug-in whose input is
         silent, or bounces a clip with its tail, goes by this.
     */
     static constexpr double tailSeconds = 0.3;
@@ -94,7 +97,7 @@ public:
     juce::AudioProcessorValueTreeState& getState() noexcept { return state; }
 
     /** The version written into every saved state, and the newest one this build reads. */
-    static constexpr int stateVersion = 3;
+    static constexpr int stateVersion = 4;
 
     /** The activation this plug-in waits for, or nullptr if it needs none. */
     const std::shared_ptr<licensing::Activation>& getActivation() const noexcept { return activation; }
@@ -118,6 +121,9 @@ public:
     bool isMatchKnown() const noexcept { return matchKnown.load (std::memory_order_acquire); }
 
     //==============================================================================
+    /** The phase repair, before the EQ. */
+    const engine::PhaseStage& getPhase() const noexcept { return phase; }
+
     /** The EQ match. */
     engine::ToneMatch& getTone() noexcept { return tone; }
 
@@ -142,6 +148,11 @@ public:
     */
     MatchOutcome matchNow();
 
+    /** The Phase setting that stands, as a match keeps the one it was made for: the Phase Amount
+        in percent with the Phase key on, 0 with it off (DynamicsMatch::startMatch). Any thread.
+    */
+    float getPhaseSetting() const noexcept;
+
     /** Forgets the match, the EQ's and the dynamics': the chain does nothing again. */
     void clearMatch();
 
@@ -160,14 +171,20 @@ public:
         still being solved, in milliseconds. A host saves from its message thread, and its
         window stands still for as long. Measured on the build machine, with the stereo
         match solved in the same job: a minute of my mix at 48 kHz takes 1.3 s once the
-        reference has been measured, and 1.5 s where the press has that to do as well. A
-        longer solve (a higher rate, a busy machine) is saved as the EQ alone, and the host
-        is told once more when the dynamics and the stereo match are there.
+        reference has been measured, 1.5 s where the press has that to do as well, and 1.6 s
+        with the Phase key on. A longer solve (Phase, a higher rate, a busy machine) is saved
+        as the EQ alone, and the host is told once more when the dynamics and the stereo match
+        are there.
     */
     static constexpr int saveWaitMs = 1500;
 
     /** How much of my mix has to have played before a match can be made, in seconds. */
     static constexpr double minimumCaptureSeconds = 3.0;
+
+    /** How late the plug-in is at a sample rate, in samples: its latency mode decides, and
+        nothing else.
+    */
+    static int latencyFor (double sampleRate, bool lowLatency) noexcept;
 
     /** Reports the latency of the latency mode as it is now. The plug-in does this by itself
         when the mode changes; the tests do not wait for the message it sends itself.
@@ -184,6 +201,7 @@ private:
     void render (juce::AudioBuffer<float>&, bool forceBypass) noexcept;
     engine::ToneSettings readToneSettings() const noexcept;
     engine::BandControls readBandControls() const noexcept;
+    engine::PhaseControls readPhaseControls() const noexcept;
     void checkLatencyMode();
     void handleAsyncUpdate() override;
 
@@ -207,11 +225,14 @@ private:
     std::atomic<float>* dynamicsOn = nullptr;
     std::atomic<float>* stereoAmount = nullptr;
     std::atomic<float>* stereoOn = nullptr;
+    std::atomic<float>* phaseAmount = nullptr;
+    std::atomic<float>* phaseOn = nullptr;
 
     reference::ReferencePlayer player;                  // before the library, which feeds it
     reference::ReferenceLibrary references { player };
     engine::Analysis analysis;
     engine::Monitor monitor;
+    engine::PhaseStage phase;                           // the first in the chain
     engine::ToneMatch tone;
     engine::BandEngine bands;                           // after the EQ in the chain
     engine::DynamicsMatch dynamics;                     // after everything it reads from and gives to

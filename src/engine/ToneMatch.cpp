@@ -99,6 +99,9 @@ void ToneMatch::prepare (double newSampleRate, int maxBlockSize)
         fadeSamples = std::max (1, static_cast<int> (std::lround (newSampleRate * fadeSeconds)));
         bypassMix = 0.0f;
         started = false;
+        begun = false;
+        locked = false;
+        unheard = 0;
 
         dirty.store (false);
         design (readSettings(), true);
@@ -248,20 +251,39 @@ void ToneMatch::takeKernel() noexcept
     handBackRetired();
 }
 
-void ToneMatch::process (float* left, float* right, int numSamples, bool bypass) noexcept
+void ToneMatch::beginBlock() noexcept
 {
     takeKernel();
+    begun = true;
+}
+
+void ToneMatch::process (float* left, float* right, int numSamples, bool bypass) noexcept
+{
+    if (! begun)
+        takeKernel();
+
+    begun = false;
 
     const auto capacity = static_cast<int> (dry[0].size());
     const auto goal = bypass ? 1.0f : 0.0f;
     const auto step = 1.0f / static_cast<float> (fadeSamples);
 
-    if (! started)
+    if (locked)
+    {
+        // The plug-in was locked until now: what was heard was my late signal, and the FIR has no
+        // record of it. That goes on until the FIR has one again; then the EQ fades in.
+        locked = false;
+        bypassMix = 1.0f;
+        unheard = convolver.getKernelLength();
+    }
+    else if (! started)
+    {
         bypassMix = goal;
+    }
 
     for (int done = 0; done < numSamples;)
     {
-        const auto count = std::min (numSamples - done, capacity);
+        const auto count = std::min (numSamples - done, unheard > 0 ? std::min (capacity, unheard) : capacity);
         auto* l = left + done;
         auto* r = right + done;
         const auto* dryLeft = dry[0].data();
@@ -269,9 +291,9 @@ void ToneMatch::process (float* left, float* right, int numSamples, bool bypass)
 
         convolver.process (l, r, dry[0].data(), dry[1].data(), count);
 
-        if (juce::exactlyEqual (bypassMix, goal))
+        if (unheard > 0 || juce::exactlyEqual (bypassMix, goal))
         {
-            if (bypass)
+            if (unheard > 0 || bypass)
             {
                 std::copy (dryLeft, dryLeft + count, l);
                 std::copy (dryRight, dryRight + count, r);
@@ -287,6 +309,7 @@ void ToneMatch::process (float* left, float* right, int numSamples, bool bypass)
             }
         }
 
+        unheard = std::max (0, unheard - count);
         done += count;
     }
 
@@ -296,6 +319,8 @@ void ToneMatch::process (float* left, float* right, int numSamples, bool bypass)
 
 void ToneMatch::processLocked (float* left, float* right, int numSamples) noexcept
 {
+    begun = false;
+    locked = true;
     convolver.processDelayOnly (left, right, numSamples);
     handBackRetired();
 }
@@ -311,6 +336,9 @@ void ToneMatch::reset() noexcept
     convolver.reset();
     handBackRetired();
     started = false;
+    begun = false;
+    locked = false;
+    unheard = 0;
 }
 
 } // namespace proref::engine

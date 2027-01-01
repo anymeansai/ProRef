@@ -329,6 +329,19 @@ namespace
         return pixelsThatDiffer (a, b, a.getHeight());
     }
 
+    /** How many pixels outside `inside` differ between two pictures of one size. */
+    int changedOutside (const juce::Image& a, const juce::Image& b, juce::Rectangle<int> inside)
+    {
+        auto count = 0;
+
+        for (int y = 0; y < a.getHeight(); ++y)
+            for (int x = 0; x < a.getWidth(); ++x)
+                if (! inside.contains (x, y) && a.getPixelAt (x, y) != b.getPixelAt (x, y))
+                    ++count;
+
+        return count;
+    }
+
     float largest (const std::array<float, ui::BandGainView::numBands>& gains)
     {
         auto most = 0.0f;
@@ -733,8 +746,10 @@ PROREF_TEST (windowShowsWhatIsMeasured)
     CHECK (w.meters()->getReading (ui::MetersView::shortTerm, true) != "--");
     CHECK (w.panel()->getLevelReadout() == ui::formatSigned (w.processor.getMonitor().getAppliedGainDb()) + " dB");
 
-    // Reset starts A's integrated loudness afresh.
+    // Reset starts A's integrated loudness afresh. (A is measured as it leaves, 256 ms after it
+    // came: a much quieter noise has been playing for that long when the key is pressed.)
     w.set (params::id::listenB, 0.0f);
+    w.play (noise (0.3, 9, 0.05, 800.0));
     w.meters()->getResetKey().triggerClick();
     pump (30);
     w.play (noise (1.0, 8, 0.05, 800.0));
@@ -858,24 +873,22 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
     w.click (Panel::toneOnId);
     CHECK (w.value (params::id::toneOn) > 0.5f);
 
-    // Smooth and the latency mode.
-    auto* smooth = dynamic_cast<ui::Segmented*> (w.get (Panel::toneSmoothId));
+    // Smooth: a third of an octave as a session opens. It was a selector of five until the strip
+    // had to hold five cells; it is a key that steps now (smoothKeyStepsThroughTheFive).
+    CHECK (w.get (Panel::toneSmoothId) != nullptr && w.get (Panel::toneSmoothId)->getTitle() == "Smoothing: 1/3 octave");
+    w.click (Panel::toneSmoothId);
+    CHECK_NEAR (w.value (params::id::toneSmooth), 3.0, 0.01);
+
+    // The latency mode.
     auto* latency = dynamic_cast<ui::Segmented*> (w.get (Panel::latencyModeId));
-    CHECK (smooth != nullptr && latency != nullptr);
+    CHECK (latency != nullptr);
 
-    if (smooth != nullptr && latency != nullptr)
+    if (latency != nullptr)
     {
-        CHECK (smooth->getSelected() == 2);
-        smooth->getSegment (0)->triggerClick();
-        pump (30);
-        CHECK_NEAR (w.value (params::id::toneSmooth), 0.0, 0.01);
-        w.set (params::id::toneSmooth, 4.0f);
-        CHECK (smooth->getSelected() == 4);
-
         // Mastering as a session opens: the plug-in is as late as the window says.
         CHECK (latency->getSelected() == 0);
-        CHECK (w.processor.getLatencySamples() == 6142);
-        CHECK (w.panel()->getLatencyReadout() == "128 ms");
+        CHECK (w.processor.getLatencySamples() == 12286);
+        CHECK (w.panel()->getLatencyReadout() == "256 ms");
 
         // The host is told once the new filter is made, on another thread: within moments, not at once.
         const auto latencyBecomes = [&w] (int samples)
@@ -896,8 +909,8 @@ PROREF_TEST (windowToneControlsMoveTheirParametersAndFollowThem)
         w.set (params::id::latencyMode, 0.0f);
         w.panel()->refreshNow();
         CHECK (latency->getSelected() == 0);
-        CHECK (latencyBecomes (6142));
-        CHECK (w.panel()->getLatencyReadout() == "128 ms");
+        CHECK (latencyBecomes (12286));
+        CHECK (w.panel()->getLatencyReadout() == "256 ms");
     }
 }
 
@@ -905,11 +918,11 @@ PROREF_TEST (masteringSaysHowLateItIsAtTheSessionsRate)
 {
     // The read-out beside the latency mode and what the Mastering segment says of itself (its
     // tooltip, and what a screen reader is told) give one figure: how late the plug-in is at the
-    // rate the session runs at, which is what the host is told. 128 ms in the 48 kHz family of
-    // rates, 139 ms in the 44.1 kHz family.
+    // rate the session runs at, which is what the host is told. 256 ms in the 48 kHz family of
+    // rates, 279 ms in the 44.1 kHz family.
     struct Session { double sampleRate; int samples; const char* late; };
 
-    for (const auto& session : { Session { 48000.0, 6142, "128 ms" }, Session { 44100.0, 6142, "139 ms" }, Session { 176400.0, 24574, "139 ms" } })
+    for (const auto& session : { Session { 48000.0, 12286, "256 ms" }, Session { 44100.0, 12286, "279 ms" }, Session { 176400.0, 49150, "279 ms" } })
     {
         Window w;
         w.processor.setPlayConfigDetails (2, 2, session.sampleRate, 512);
@@ -937,7 +950,7 @@ PROREF_TEST (masteringSaysHowLateItIsAtTheSessionsRate)
         CHECK (mastering->getHelpText() == mastering->getTooltip());
 
         // No figure of another rate is left in it.
-        for (const auto* other : { "128 ms", "139 ms" })
+        for (const auto* other : { "256 ms", "279 ms" })
             CHECK_MSG (juce::String (other) == session.late || ! mastering->getTooltip().contains (other), session.sampleRate << " Hz: " << mastering->getTooltip());
 
         // In Low latency the read-out is the mode's, and Mastering still says what Mastering costs.
@@ -1049,17 +1062,18 @@ PROREF_TEST (dynamicsControlsUseTheSharedSkin)
     CHECK (knob->getTooltip().isNotEmpty() && key->getTooltip().isNotEmpty() && bars->getTooltip().isNotEmpty());
 
     // Where the strip puts them, in the panel's own coordinates.
-    CHECK_MSG (toneKnob->getBounds() == juce::Rectangle<int> (28, 514, 112, 134), toneKnob->getBounds().toString());
-    CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (356, 514, 112, 134), knob->getBounds().toString());
-    CHECK_MSG (toneKey->getKeyBounds() == juce::Rectangle<int> (152, 532, 52, 32), toneKey->getKeyBounds().toString());
-    CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (468, 532, 52, 32), key->getKeyBounds().toString());
-    CHECK_MSG (bars->getGlassBounds() == juce::Rectangle<int> (468, 574, 52, 54), bars->getGlassBounds().toString());
-    CHECK_MSG (w.get (Panel::toneSmoothId)->getBounds() == juce::Rectangle<int> (152, 596, 192, 32), w.get (Panel::toneSmoothId)->getBounds().toString());
+    CHECK_MSG (toneKnob->getBounds() == juce::Rectangle<int> (28, 514, 108, 134), toneKnob->getBounds().toString());
+    CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (186, 514, 108, 134), knob->getBounds().toString());
+    CHECK_MSG (toneKey->getKeyBounds() == juce::Rectangle<int> (136, 524, 52, 32), toneKey->getKeyBounds().toString());
+    CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (294, 524, 52, 32), key->getKeyBounds().toString());
+    CHECK_MSG (bars->getGlassBounds() == juce::Rectangle<int> (294, 566, 52, 54), bars->getGlassBounds().toString());
+    CHECK_MSG (w.get (Panel::toneSmoothId)->getBounds().reduced (ember::keyMargin) == juce::Rectangle<int> (136, 588, 52, 32),
+               w.get (Panel::toneSmoothId)->getBounds().toString());
     CHECK_MSG (w.get (Panel::latencyModeId)->getBounds() == juce::Rectangle<int> (836, 598, 190, 32), w.get (Panel::latencyModeId)->getBounds().toString());
 
-    // MATCH and CLEAR MATCH stood at the end of this strip (538, 532 and 682, 539) until the
-    // stereo match took their place. They have a row of their own over the analyzer now: these
-    // two places changed on purpose, and matchRowAndStereoCellAreWhereTheyBelong holds the row.
+    // MATCH and CLEAR MATCH stood at the end of this strip until the stereo match took their
+    // place. They have a row of their own over the analyzer now:
+    // matchRowAndStereoCellAreWhereTheyBelong holds it.
     if (auto* match = dynamic_cast<ui::KeyButton*> (w.get (Panel::matchId)))
         CHECK_MSG (match->getKeyBounds() == juce::Rectangle<int> (28, 66, 132, 32), match->getKeyBounds().toString());
 
@@ -1085,10 +1099,16 @@ PROREF_TEST (dynamicsControlsUseTheSharedSkin)
     CHECK (! bars->hitTest (bars->getWidth() / 2, ember::keyMargin - 2));
 
     // And the glass lies clear of the knob and of the key: the bars are drawn again up to thirty
-    // times a second, and what they ask to have drawn again is the glass (the test
+    // times a second, and what they ask to have drawn again is their part of the glass (the test
     // gainBarsAskToBeDrawnWhenWhatIsSeenChanges), so neither neighbour is drawn again with them.
+    // Nor is the knob of the next cell, over whose edge the glass's end lies. (In a window sized so
+    // that the edge between the two falls inside a pixel, that one is.)
+    auto* nextKnob = w.get (Panel::stereoId);
+    CHECK (nextKnob != nullptr);
     CHECK_MSG (! bars->getGlassBounds().intersects (knob->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the knob " << knob->getBounds().toString());
     CHECK_MSG (! bars->getGlassBounds().intersects (key->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the key " << key->getBounds().toString());
+    CHECK_MSG (nextKnob != nullptr && ! bars->getBarsBounds().intersects (nextKnob->getBounds()),
+               "the bars " << bars->getBarsBounds().toString() << ", the next cell's knob " << (nextKnob != nullptr ? nextKnob->getBounds().toString() : juce::String()));
 
     // The key draws as the EQ's key does, to the pixel, in each of its states: on; off and
     // dimmed (nothing matched yet); and, further down, off with a match behind it.
@@ -1163,15 +1183,18 @@ PROREF_TEST (dynamicsControlsAreDimmedUntilAMatch)
     Window w;
     auto* knob = w.get (Panel::dynamicsId);
     auto* toneKnob = w.get (Panel::toneId);
+    auto* smooth = w.get (Panel::toneSmoothId);
     auto* clear = w.button (Panel::matchClearId);
     auto* bars = w.bars();
-    CHECK (knob != nullptr && toneKnob != nullptr && clear != nullptr && bars != nullptr);
+    CHECK (knob != nullptr && toneKnob != nullptr && smooth != nullptr && clear != nullptr && bars != nullptr);
 
-    if (knob == nullptr || toneKnob == nullptr || clear == nullptr || bars == nullptr)
+    if (knob == nullptr || toneKnob == nullptr || smooth == nullptr || clear == nullptr || bars == nullptr)
         return;
 
     // As a session opens there is nothing for the module to scale: it is dimmed as the EQ is,
-    // and nothing is lit.
+    // Smooth's key with it, and nothing is lit.
+    CHECK_NEAR (toneKnob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (smooth->getAlpha(), 0.55, 0.001);
     CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
     CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
     CHECK (! bars->isMatched() && ! clear->isEnabled());
@@ -1185,6 +1208,7 @@ PROREF_TEST (dynamicsControlsAreDimmedUntilAMatch)
     w.match();
     CHECK (w.processor.getTone().getView().matched && ! w.processor.getDynamics().getView().matched);
     CHECK_NEAR (toneKnob->getAlpha(), 1.0, 0.001);
+    CHECK_NEAR (smooth->getAlpha(), 1.0, 0.001);
     CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
     CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
     CHECK (clear->isEnabled());
@@ -1216,6 +1240,7 @@ PROREF_TEST (dynamicsControlsAreDimmedUntilAMatch)
     w.panel()->refreshNow();
     CHECK (! w.processor.getTone().getView().matched && ! w.processor.getDynamics().getView().matched);
     CHECK_NEAR (toneKnob->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (smooth->getAlpha(), 0.55, 0.001);
     CHECK_NEAR (knob->getAlpha(), 0.45, 0.001);
     CHECK_NEAR (bars->getAlpha(), 0.45, 0.001);
     CHECK (! bars->isMatched() && ! clear->isEnabled());
@@ -1557,6 +1582,12 @@ PROREF_TEST (gainBarsJumpUpAndFallBack)
 
     bars.setGains (Gains { 12.0f, -12.0f, 0.05f, 4.5f }, 0.033);
 
+    // The bars, the first and the last of them full, change nothing outside the part of the glass
+    // they ask to have drawn again.
+    bars.setGains (Gains { 12.0f, 0.0f, 0.0f, 12.0f }, 0.033);
+    CHECK_MSG (changedOutside (picture (bars), resting, bars.getBarsBounds() - bars.getPosition()) == 0,
+               changedOutside (picture (bars), resting, bars.getBarsBounds() - bars.getPosition()) << " pixels outside the bars' own part change with them");
+
     // Nothing is drawn outside the glass and its rim.
     auto outside = 0;
 
@@ -1597,7 +1628,8 @@ PROREF_TEST (gainBarsAskToBeDrawnWhenWhatIsSeenChanges)
     bars.setVisible (true);
     auto* asked = new Asked();
     bars.setCachedComponentImage (asked);       // the view owns it
-    const auto glass = bars.getLocalBounds().reduced (ember::keyMargin);
+    const auto itsBars = bars.getLocalBounds().reduced (ember::keyMargin).reduced (2, 0);
+    CHECK (bars.getBarsBounds() == itsBars + bars.getPosition());
 
     // The screen draws the view: all of it, or only the top two rows of its margin (as when the
     // key over it is drawn again).
@@ -1618,12 +1650,12 @@ PROREF_TEST (gainBarsAskToBeDrawnWhenWhatIsSeenChanges)
     CHECK (askedSince() >= 1);
     draw (true);
 
-    // A change that can be seen: the glass is asked for, once, and no more than the glass. (Its
-    // rim never changes, and the margin round it lies over the knob and the key beside it, which
-    // would be drawn again with it.)
+    // A change that can be seen: the bars' part of the glass is asked for, once, and no more. (The
+    // glass's ends and the margin round it never change, and lie over the knobs and the key beside
+    // them, which would be drawn again with them.)
     bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f }, 0.033);
     CHECK (askedSince() == 1);
-    CHECK_MSG (! asked->whole && asked->last == glass, "asked for " << asked->last.toString() << ", the glass is " << glass.toString());
+    CHECK_MSG (! asked->whole && asked->last == itsBars, "asked for " << asked->last.toString() << ", the bars are in " << itsBars.toString());
 
     // Until it has been drawn it is still owed; once drawn, nothing is asked for while nothing moves.
     bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f }, 0.033);
@@ -1648,13 +1680,14 @@ PROREF_TEST (gainBarsAskToBeDrawnWhenWhatIsSeenChanges)
     bars.setGains (Gains { 3.12f, 0.0f, 0.0f, 0.0f }, 0.033);
     CHECK (askedSince() == 0);
 
-    // The glass alone drawn again, as the view itself asks for it, is the bars drawn again.
+    // Their part of the glass alone drawn again, as the view itself asks for it, is the bars drawn
+    // again.
     bars.setGains (Gains { 4.0f, 0.0f, 0.0f, 0.0f }, 0.033);
     CHECK (askedSince() == 1);
     {
         juce::Image image (juce::Image::ARGB, bars.getWidth(), bars.getHeight(), true);
         juce::Graphics g (image);
-        g.reduceClipRegion (glass);
+        g.reduceClipRegion (itsBars);
         static_cast<juce::Component&> (bars).paint (g);
     }
     bars.setGains (Gains { 4.0f, 0.0f, 0.0f, 0.0f }, 0.033);
@@ -1755,10 +1788,10 @@ PROREF_TEST (stripTextsFitTheirRooms)
     }
 
     // How late the plug-in is, beside it: 58 px.
-    for (const auto* text : { "128 ms", "139 ms", "0 ms" })
+    for (const auto* text : { "256 ms", "279 ms", "0 ms" })
         CHECK_MSG (skin.getTextWidth (ui::TextRole::value, text) <= 58.0f, text << " is " << skin.getTextWidth (ui::TextRole::value, text) << " px wide");
 
-    CHECK (w.panel()->getLatencyReadout() == "128 ms");
+    CHECK (w.panel()->getLatencyReadout() == "256 ms");
 
     // The key hints, on one line under it: the side column is 256 px wide.
     const auto hints = Panel::getKeyHints();
@@ -1770,6 +1803,23 @@ PROREF_TEST (stripTextsFitTheirRooms)
     // The power keys: "ON" beside its lamp, in a key of 52 (the lamp takes 26 of it).
     CHECK_MSG (skin.getTextWidth (ui::TextRole::label, "ON") <= 52.0f - 26.0f - 6.0f,
                "ON is " << skin.getTextWidth (ui::TextRole::label, "ON") << " px wide");
+
+    // Smooth: the word over its key is no wider than the key, and each of the five on it leaves
+    // 6 px free at each end.
+    {
+        const auto word = Panel::getSmoothCaption();
+        const auto wordWidth = skin.getTextWidth (ui::TextRole::tick, word);
+        CHECK_MSG (word.isNotEmpty() && wordWidth <= 52.0f, word << " is " << wordWidth << " px wide");
+        std::printf ("    %-28s %6.1f px of 52\n", word.toRawUTF8(), static_cast<double> (wordWidth));
+
+        for (const auto& choice : params::smoothChoices())
+        {
+            const auto caption = choice.upToFirstOccurrenceOf (" ", false, false);
+            const auto width = skin.getTextWidth (ui::TextRole::label, caption);
+            CHECK_MSG (caption.isNotEmpty() && width <= 52.0f - 12.0f, caption << " is " << width << " px wide");
+            std::printf ("    %-28s %6.1f px of 40\n", caption.toRawUTF8(), static_cast<double> (width));
+        }
+    }
 
     // The name and the stereo line side by side, as they are painted. The pictures are of the
     // read-out's glass alone, and what is looked for is in which columns two of them differ.
@@ -2344,47 +2394,302 @@ PROREF_TEST (matchRowAndStereoCellAreWhereTheyBelong)
 
     CHECK (w.analyzer()->getY() - readout.getBottom() == 12);
 
-    // The Stereo cell stands where MATCH stood, and is laid out as the Dynamics cell is, 182 px
-    // further right.
-    CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (538, 514, 112, 134), knob->getBounds().toString());
-    CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (650, 532, 52, 32), key->getKeyBounds().toString());
-    CHECK_MSG (bars->getGlassBounds() == juce::Rectangle<int> (650, 574, 52, 54), bars->getGlassBounds().toString());
-    CHECK (knob->getBounds() == dynamicsKnob->getBounds().translated (182, 0));
-    CHECK (key->getKeyBounds() == dynamicsKey->getKeyBounds().translated (182, 0));
-    CHECK (bars->getGlassBounds() == gainBars->getGlassBounds().translated (182, 0));
+    // The Stereo cell is laid out as the Dynamics cell is, 158 px further right.
+    CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (344, 514, 108, 134), knob->getBounds().toString());
+    CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (452, 524, 52, 32), key->getKeyBounds().toString());
+    CHECK_MSG (bars->getGlassBounds() == juce::Rectangle<int> (452, 566, 52, 54), bars->getGlassBounds().toString());
+    CHECK (knob->getBounds() == dynamicsKnob->getBounds().translated (158, 0));
+    CHECK (key->getKeyBounds() == dynamicsKey->getKeyBounds().translated (158, 0));
+    CHECK (bars->getGlassBounds() == gainBars->getGlassBounds().translated (158, 0));
 
-    // Tone and Dynamics are where they were.
-    CHECK_MSG (toneKnob->getBounds() == juce::Rectangle<int> (28, 514, 112, 134), toneKnob->getBounds().toString());
-    CHECK_MSG (toneKey->getKeyBounds() == juce::Rectangle<int> (152, 532, 52, 32), toneKey->getKeyBounds().toString());
-    CHECK_MSG (w.get (Panel::toneSmoothId)->getBounds() == juce::Rectangle<int> (152, 596, 192, 32), w.get (Panel::toneSmoothId)->getBounds().toString());
-    CHECK_MSG (dynamicsKnob->getBounds() == juce::Rectangle<int> (356, 514, 112, 134), dynamicsKnob->getBounds().toString());
-    CHECK_MSG (dynamicsKey->getKeyBounds() == juce::Rectangle<int> (468, 532, 52, 32), dynamicsKey->getKeyBounds().toString());
+    // And the Dynamics cell as the Tone cell is, as far as the two hold the same things. (The
+    // lines between the cells and the free room after them: stripHasFiveCellsAndFinishIsEmptyRoom.)
+    CHECK (dynamicsKnob->getBounds() == toneKnob->getBounds().translated (158, 0));
+    CHECK (dynamicsKey->getKeyBounds() == toneKey->getKeyBounds().translated (158, 0));
+}
 
-    // A line after each cell, one pixel wide, as high as the keys and what is under them: the
-    // new one at 711 is drawn as the two before it are. (The panel paints nothing else there:
-    // its picture is clear round the lines.)
-    const auto image = picture (*w.panel());
-    const auto line = image.getPixelAt (353, 580);
-    CHECK (line.getAlpha() > 0);
+PROREF_TEST (stripHasFiveCellsAndFinishIsEmptyRoom)
+{
+    // The strip along the foot: a cell for each module, five at a pitch of 158 px from x 28, which
+    // is the whole of the main column (28 + 5 x 158 + 2 = 820). Three of them have their module;
+    // the fourth and the fifth are room, and nothing is painted there.
+    Window w;
 
-    for (const auto x : { 353, 529, 711 })
+    struct Cell { const char* knob; const char* key; const char* under; };
+    static constexpr std::array<Cell, 3> cells { { { Panel::toneId, Panel::toneOnId, Panel::toneSmoothId },
+                                                   { Panel::dynamicsId, Panel::dynamicsOnId, Panel::dynamicsGainId },
+                                                   { Panel::stereoId, Panel::stereoOnId, Panel::stereoGainId } } };
+
+    std::vector<juce::Rectangle<int>> column, valueBoxes;
+
+    for (size_t c = 0; c < cells.size(); ++c)
     {
-        for (const auto y : { 532, 580, 627 })
-            CHECK_MSG (image.getPixelAt (x, y) == line, "the line at " << x << ", " << y << " is " << image.getPixelAt (x, y).toString());
+        auto* knob = dynamic_cast<ui::KnobSlider*> (w.get (cells[c].knob));
+        auto* key = dynamic_cast<ui::KeyButton*> (w.get (cells[c].key));
+        auto* under = w.get (cells[c].under);
+        CHECK (knob != nullptr && key != nullptr && under != nullptr);
 
-        CHECK_MSG (image.getPixelAt (x, 531).getAlpha() == 0 && image.getPixelAt (x, 628).getAlpha() == 0, "the line at " << x << " is longer than its cell");
-        CHECK_MSG (image.getPixelAt (x - 1, 580).getAlpha() == 0 && image.getPixelAt (x + 1, 580).getAlpha() == 0, "the line at " << x << " is wider than a pixel");
+        if (knob == nullptr || key == nullptr || under == nullptr)
+            return;
+
+        // (A knob's component is 112 px wide by itself and 108 here: it ends where the key begins.)
+        const auto x = 28 + 158 * static_cast<int> (c);
+        const auto below = under->getBounds().reduced (ember::keyMargin);
+        CHECK_MSG (knob->getBounds() == juce::Rectangle<int> (x, 514, 108, 134), cells[c].knob << ": " << knob->getBounds().toString());
+        CHECK (knob->getRingCentre() + knob->getPosition().toFloat() == juce::Point<float> (static_cast<float> (x + 56), 570.0f));
+        CHECK_MSG (key->getKeyBounds() == juce::Rectangle<int> (x + 108, 524, 52, 32), cells[c].key << ": " << key->getKeyBounds().toString());
+
+        // Under the key: Smooth's key, or the bars' glass. All three columns end at one height.
+        CHECK_MSG (below == (c == 0 ? juce::Rectangle<int> (x + 108, 588, 52, 32) : juce::Rectangle<int> (x + 108, 566, 52, 54)),
+                   cells[c].under << ": " << below.toString());
+
+        column.push_back (key->getKeyBounds());
+        column.push_back (below);
+        valueBoxes.push_back (knob->getValueBoxBounds() + knob->getPosition());
+
+        CHECK (knob->getValueBoxBounds().getRight() == knob->getWidth());
+
+        // A click goes to what is seen there, up to the corners, although a knob's component ends
+        // at its key and begins under the glass before it. On the line after the cell it goes to
+        // nothing.
+        const auto at = [&w] (int px, int py) { return w.panel()->getComponentAt (px, py); };
+        CHECK (at (x + 56 - 34, 570) == knob && at (x + 56 + 34, 570) == knob);
+        CHECK (dynamic_cast<ui::ValueBox*> (at (x + 4, 626)) != nullptr && at (x + 4, 626)->getParentComponent() == knob);
+        CHECK (dynamic_cast<ui::ValueBox*> (at (x + 107, 645)) != nullptr && at (x + 107, 645)->getParentComponent() == knob);
+        CHECK (at (x + 108, 524) == key && at (x + 159, 555) == key);
+        CHECK_MSG (at (x + 108, below.getY()) == under && at (x + 159, 619) == under, "a click on " << cells[c].under << " goes elsewhere");
+        CHECK (at (x + 170, 572) == w.panel());
     }
 
-    // After it the strip is free, as far as the main column goes. (From 520 down: the keys of
-    // the row over the strip throw their shadow as far as that.)
-    auto painted = 0;
+    // Nothing of a knob is lost with its last 4 px: a whole one, its ring lit to the end, paints
+    // nothing there.
+    {
+        ui::KnobSlider whole (ui::KnobSize::small, "DYNAMICS");
+        whole.setLookAndFeel (&w.get (Panel::toneId)->getLookAndFeel());
+        whole.setValue (whole.getMaximum());
+        CHECK (whole.getWidth() == 112);
+        const auto drawn = picture (whole);
+        auto lost = 0, kept = 0;
 
-    for (int y = 520; y < 648; ++y)
-        for (int x = 714; x < 820; ++x)
-            painted += image.getPixelAt (x, y).getAlpha() > 0 ? 1 : 0;
+        for (int y = 0; y < drawn.getHeight(); ++y)
+            for (int x = 0; x < drawn.getWidth(); ++x)
+                (x >= 108 ? lost : kept) += drawn.getPixelAt (x, y).getAlpha() > 0 ? 1 : 0;
 
-    CHECK_MSG (painted == 0, painted << " pixels are painted in the strip after the Stereo cell");
+        CHECK_MSG (lost == 0 && kept > 1000, lost << " pixels of a knob are in its last 4 columns, " << kept << " in the others");
+        whole.setLookAndFeel (nullptr);
+    }
+
+    // No key and no glass within 4 px of a value.
+    for (const auto& box : valueBoxes)
+        for (const auto& part : column)
+            CHECK_MSG (! part.intersects (box.expanded (4)), part.toString() << " is at the value " << box.toString());
+
+    // The word over Smooth's key, dimmed with the key until there is a match. (Between Tone's two
+    // keys nothing else is painted.) What the panel is asked to draw again is kept from here on.
+    struct Asked final : public juce::CachedComponentImage
+    {
+        explicit Asked (juce::Component& c) : panel (c) {}
+
+        void paint (juce::Graphics&) override {}
+        bool invalidateAll() override                                 { areas.add (panel.getLocalBounds()); return false; }
+        bool invalidate (const juce::Rectangle<int>& area) override   { areas.add (area); return false; }
+        void releaseResources() override {}
+
+        juce::Component& panel;
+        juce::RectangleList<int> areas;
+    };
+
+    const auto word = [&w]
+    {
+        const auto image = picture (*w.panel());
+        std::pair<juce::Rectangle<int>, int> found;      // where it is, and all its light
+
+        for (int y = 562; y < 582; ++y)
+            for (int x = 136; x < 188; ++x)
+                if (const auto alpha = static_cast<int> (image.getPixelAt (x, y).getAlpha()); alpha > 0)
+                {
+                    const juce::Rectangle<int> pixel (x, y, 1, 1);
+                    found.first = found.second == 0 ? pixel : found.first.getUnion (pixel);
+                    found.second += alpha;
+                }
+
+        return found;
+    };
+
+    const auto dimmed = word();
+    auto* asked = new Asked (*w.panel());
+    w.panel()->setCachedComponentImage (asked);         // the panel owns it
+    asked->areas.clear();                               // (which asks for all of the panel)
+
+    // Every ring lit to its end, as bright and as wide as a knob ever draws.
+    const auto& m = dynamicMaterial();
+    w.load (0, "master.wav", m.reference);
+    w.play (part (m.mine, 0.0, 12.0));
+    w.match();
+    CHECK (w.processor.getTone().getView().matched && w.processor.getDynamics().getView().matched);
+
+    // SMOOTH in its place, 41 px wide and centred on x 162, y 577; bright now, and asked for.
+    {
+        const auto bright = word();
+        const auto box = bright.first.toFloat();
+        CHECK_MSG (std::abs (box.getCentreX() - 162.0f) <= 1.5f && std::abs (box.getCentreY() - 577.0f) <= 1.5f && box.getWidth() < 46.0f,
+                   "SMOOTH is in " << bright.first.toString());
+        CHECK_MSG (asked->areas.containsRectangle (bright.first), "SMOOTH is not drawn again when there is a match");
+        CHECK_NEAR (static_cast<double> (dimmed.second) / std::max (1, bright.second), 0.55, 0.05);
+        w.panel()->setCachedComponentImage (nullptr);
+    }
+
+    for (const auto* amount : { params::id::toneAmount, params::id::dynamicsAmount, params::id::stereoAmount })
+        w.set (amount, 100.0f);
+
+    // A line after each of the first four cells, one pixel wide, as high as the keys and what is
+    // under them.
+    const auto image = picture (*w.panel());
+    const auto line = image.getPixelAt (198, 572);
+    CHECK (line.getAlpha() > 0);
+
+    for (const auto x : { 198, 356, 514, 672 })
+    {
+        for (const auto y : { 524, 572, 619 })
+            CHECK_MSG (image.getPixelAt (x, y) == line, "the line at " << x << ", " << y << " is " << image.getPixelAt (x, y).toString());
+
+        CHECK_MSG (image.getPixelAt (x, 523).getAlpha() == 0 && image.getPixelAt (x, 620).getAlpha() == 0, "the line at " << x << " is longer than its cell");
+
+        // Clear of the key's shadow on its left and of the ring's light on its right.
+        auto beside = 0;
+
+        for (int y = 524; y < 620; ++y)
+            for (int off = 1; off <= 4; ++off)
+                beside += (image.getPixelAt (x - off, y).getAlpha() > 0 ? 1 : 0) + (image.getPixelAt (x + off, y).getAlpha() > 0 ? 1 : 0);
+
+        CHECK_MSG (beside == 0, beside << " pixels are painted within 4 px of the line at " << x);
+    }
+
+    // The free room. (From y 520 down: the keys of the row over the strip throw their shadow as
+    // far as that.)
+    const auto paintedIn = [&image] (int from, int to)
+    {
+        auto painted = 0;
+
+        for (int y = 520; y < 648; ++y)
+            for (int x = from; x < to; ++x)
+                painted += image.getPixelAt (x, y).getAlpha() > 0 ? 1 : 0;
+
+        return painted;
+    };
+
+    CHECK_MSG (paintedIn (515, 672) == 0, paintedIn (515, 672) << " pixels are painted in the fourth cell, which has no module");
+    CHECK_MSG (paintedIn (675, 820) == 0, paintedIn (675, 820) << " pixels are painted in the fifth cell, which has no module");
+    CHECK (paintedIn (28, 197) > 1000);
+}
+
+PROREF_TEST (smoothKeyStepsThroughTheFive)
+{
+    Window w;
+    auto* key = dynamic_cast<ui::KeyButton*> (w.get (Panel::toneSmoothId));
+    CHECK (key != nullptr);
+
+    if (key == nullptr)
+        return;
+
+    // What the host is told of the parameter.
+    struct Told final : public juce::AudioProcessorParameter::Listener
+    {
+        void parameterValueChanged (int, float) override            { ++values; }
+        void parameterGestureChanged (int, bool starting) override  { ++(starting ? begun : ended); }
+
+        int values = 0, begun = 0, ended = 0;
+    };
+
+    auto* parameter = w.processor.getState().getParameter (params::id::toneSmooth);
+    CHECK (parameter != nullptr);
+    Told told;
+    parameter->addListener (&told);
+
+    // The key as one with this caption on it draws. (It has no lamp and is no switch: it is
+    // never the pressed-in key that is on.)
+    ui::Skin skin;
+    skin.setTheme (w.editor->getTheme());
+
+    // The tooltip says what the choice does, which all five there are, and how to go back.
+    static constexpr std::array<const char*, 5> wide { "a twelfth of an octave wide: every detail.", "a sixth of an octave wide.",
+                                                       "a third of an octave wide: its tone, not its notes.", "half an octave wide.",
+                                                       "an octave wide: only its broad balance." };
+
+    const auto shows = [&w, &skin, key] (int choice)
+    {
+        const auto octaves = params::smoothChoices()[choice].upToFirstOccurrenceOf (" ", false, false);
+        ui::KeyButton other (skin, octaves);
+        other.setBounds (key->getBounds());
+
+        // (A key that was clicked is down for a tenth of a second, and until it has been drawn so.)
+        for (int tries = 0; tries < 300 && key->isDown(); ++tries)
+        {
+            picture (*key);
+            pump (10);
+        }
+
+        const auto drawn = pixelsThatDiffer (picture (*key), picture (other)) == 0;
+        const auto named = key->getTitle() == "Smoothing: " + octaves + " octave";
+        const auto helped = key->getHelpText() == key->getTooltip();
+        const auto said = key->getTooltip() == juce::String ("Follow the reference in bands ") + wide[static_cast<size_t> (choice)]
+                                               + " Click for the next of 1/12, 1/6, 1/3, 1/2 and 1 octave; Shift-click for the one before.";
+        CHECK_MSG (said, "at " << octaves << " the tooltip is: " << key->getTooltip());
+        CHECK_MSG (drawn, "at " << octaves << " the key draws something else");
+        CHECK_MSG (named, "at " << octaves << " the key is called " << key->getTitle());
+        return drawn && named && helped && said && juce::roundToInt (w.value (params::id::toneSmooth)) == choice;
+    };
+
+    // A third of an octave as a session opens. Each click is the next wider, and after the widest
+    // comes the narrowest: five clicks are once round.
+    CHECK (shows (2));
+
+    for (const auto next : { 3, 4, 0, 1, 2 })
+    {
+        const auto before = told.values;
+        told.begun = told.ended = 0;
+        w.click (Panel::toneSmoothId);
+        CHECK_MSG (shows (next), "after a click the parameter is at " << w.value (params::id::toneSmooth) << ", not at " << next);
+        CHECK_MSG (told.values == before + 1 && told.begun == 1 && told.ended == 1,
+                   "one click: " << told.values - before << " values, " << told.begun << " gestures begun, " << told.ended << " ended");
+        CHECK (! key->getToggleState());
+    }
+
+    // With Shift held: the one before, and before the narrowest the widest.
+    const auto held = juce::ModifierKeys::currentModifiers;
+
+    for (const auto before : { 1, 0, 4, 3 })
+    {
+        juce::ModifierKeys::currentModifiers = held.withFlags (juce::ModifierKeys::shiftModifier);
+        w.click (Panel::toneSmoothId);
+        juce::ModifierKeys::currentModifiers = held;
+        CHECK_MSG (shows (before), "after a Shift-click the parameter is at " << w.value (params::id::toneSmooth) << ", not at " << before);
+    }
+
+    // Set from outside, by the host's automation or a session: the key follows, and a click goes
+    // on from there.
+    w.set (params::id::toneSmooth, 0.0f);
+    CHECK (shows (0));
+    w.set (params::id::toneSmooth, 4.0f);
+    CHECK (shows (4));
+    w.click (Panel::toneSmoothId);
+    CHECK (shows (0));
+
+    // With the keyboard's focus on it, Return is a click. Space is left alone, as on every key of
+    // the window: hosts start and stop with it.
+    auto& component = static_cast<juce::Component&> (*key);
+    CHECK (component.keyPressed (juce::KeyPress (juce::KeyPress::returnKey)));
+    pump (30);
+    CHECK (shows (1));
+    CHECK (! component.keyPressed (juce::KeyPress (juce::KeyPress::spaceKey, juce::ModifierKeys(), ' ')));
+    pump (30);
+    CHECK (shows (1));
+
+    // A window opened on another setting shows it.
+    parameter->removeListener (&told);
+    w.close();
+    w.open();
+    CHECK (w.get (Panel::toneSmoothId) != nullptr && w.get (Panel::toneSmoothId)->getTitle() == "Smoothing: 1/6 octave");
 }
 
 PROREF_TEST (stereoControlsUseTheSharedSkin)
@@ -2418,6 +2723,9 @@ PROREF_TEST (stereoControlsUseTheSharedSkin)
     CHECK (! bars->hitTest (bars->getWidth() / 2, ember::keyMargin - 2));
     CHECK_MSG (! bars->getGlassBounds().intersects (knob->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the knob " << knob->getBounds().toString());
     CHECK_MSG (! bars->getGlassBounds().intersects (key->getBounds()), "the glass " << bars->getGlassBounds().toString() << ", the key " << key->getBounds().toString());
+
+    // The bars' part of it ends where the next cell begins, 158 px after this one.
+    CHECK_MSG (bars->getBarsBounds().getRight() <= knob->getX() + 158, "the bars " << bars->getBarsBounds().toString() << ", the knob " << knob->getBounds().toString());
 
     // How many pixels of the two keys differ, and of the two knobs above their captions.
     const auto rows = juce::roundToInt (knob->getCaptionCentreY()) - 12;
@@ -3811,6 +4119,12 @@ PROREF_TEST (sideGainBarsAreDrawnUpForWiderAndDownForNarrower)
                      static_cast<double> (over (middle - 11)), static_cast<double> (over (middle)));
     }
 
+    // The bars, the first and the last of them full, change nothing outside the part of the glass
+    // they ask to have drawn again.
+    bars.setGains (Gains { 12.0f, 0.0f, 0.0f, -12.0f });
+    CHECK_MSG (changedOutside (picture (bars), resting, bars.getBarsBounds() - bars.getPosition()) == 0,
+               changedOutside (picture (bars), resting, bars.getBarsBounds() - bars.getPosition()) << " pixels outside the bars' own part change with them");
+
     // What is not a number is no gain.
     bars.setGains (Gains { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 0.0f, 0.0f });
     CHECK (bars.getShownGains() == Gains {});
@@ -3844,7 +4158,8 @@ PROREF_TEST (sideGainBarsAskToBeDrawnWhenWhatIsSeenChanges)
     bars.setVisible (true);
     auto* asked = new AskedToDraw();
     bars.setCachedComponentImage (asked);       // the view owns it
-    const auto glass = bars.getLocalBounds().reduced (ember::keyMargin);
+    const auto itsBars = bars.getLocalBounds().reduced (ember::keyMargin).reduced (2, 0);
+    CHECK (bars.getBarsBounds() == itsBars + bars.getPosition());
 
     /** The screen draws the view, all of it. */
     const auto draw = [&bars]
@@ -3858,12 +4173,12 @@ PROREF_TEST (sideGainBarsAskToBeDrawnWhenWhatIsSeenChanges)
     CHECK (asked->since() >= 1);
     draw();
 
-    // A gain that can be seen: the glass is asked for, once, and no more than the glass. (The
-    // margin round it lies over the knob and the key beside it, which would be drawn again
+    // A gain that can be seen: the bars' part of the glass is asked for, once, and no more. (The
+    // rest of the view lies over the knobs and the key beside it, which would be drawn again
     // with it.)
     bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f });
     CHECK (asked->since() == 1);
-    CHECK_MSG (! asked->whole && asked->last == glass, "asked for " << asked->last.toString() << ", the glass is " << glass.toString());
+    CHECK_MSG (! asked->whole && asked->last == itsBars, "asked for " << asked->last.toString() << ", the bars are in " << itsBars.toString());
 
     // Until it has been drawn it is still owed; once drawn, nothing is asked for while nothing moves.
     bars.setGains (Gains { 3.0f, 0.0f, 0.0f, 0.0f });
@@ -3889,10 +4204,10 @@ PROREF_TEST (sideGainBarsAskToBeDrawnWhenWhatIsSeenChanges)
     CHECK (asked->since() == 1);
     draw();
 
-    // A cap that comes or goes: the glass, once.
+    // A cap that comes or goes: the bars' part of the glass, once.
     bars.setHeld (Caps { true, false, false, false });
     CHECK (asked->since() == 1);
-    CHECK (! asked->whole && asked->last == glass);
+    CHECK (! asked->whole && asked->last == itsBars);
     bars.setHeld (Caps { true, false, false, false });
     CHECK (asked->since() == 0);
     bars.setHeld (Caps {});

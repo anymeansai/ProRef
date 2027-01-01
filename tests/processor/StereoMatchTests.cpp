@@ -20,6 +20,7 @@
 #include "PluginProcessor.h"
 #include "engine/DynamicsMatch.h"
 #include "reference/ReferenceLoader.h"
+#include "ui/ReferencingPanel.h"
 
 #include <algorithm>
 #include <array>
@@ -49,7 +50,7 @@ namespace
     constexpr double rate = 48000.0;
     constexpr int numBands = dsp::BandLayout::numBands;
     constexpr size_t bandCount = static_cast<size_t> (numBands);
-    constexpr int late = 6142;              // Mastering at 48 kHz: the EQ's 4095 and the band split's 2047
+    constexpr int late = 12286;             // Mastering at 48 kHz: the phase repair's 6144, the EQ's 4095 and the band split's 2047
 
     using width::PerBand;
     using width::Split;
@@ -1012,7 +1013,7 @@ PROREF_TEST (sessionKeepsTheStereoMatch)
     CHECK (kept.valid && kept.stereo.atWork() && sameStereo (kept.stereo, made.data.stereo));
 
     const auto xml = xmlOf (state);
-    CHECK (xml != nullptr && xml->getIntAttribute ("stateVersion") == 3 && Processor::stateVersion == 3);
+    CHECK (xml != nullptr && xml->getIntAttribute ("stateVersion") == 4 && Processor::stateVersion == 4);
 
     // The stereo match lies beside the dynamics under a name of its own: 57 numbers of 16 bits.
     juce::MemoryBlock bytes;
@@ -1089,7 +1090,7 @@ PROREF_TEST (sessionOfM3OpensWithoutAStereoMatch)
 
         // And it saves as today's sessions do, still without a stereo match.
         const auto now = xmlOf (saved (*p));
-        CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 3);
+        CHECK (now != nullptr && now->getIntAttribute ("stateVersion") == 4);
 
         if (now != nullptr)
             CHECK (dynamicsIn (*now) != nullptr && ! dynamicsIn (*now)->hasAttribute ("stereo"));
@@ -1368,7 +1369,8 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
 {
     // What a host hears of the stereo match beside its parameters: MATCH twice (the press, and
     // the answer with both halves in it), CLEAR MATCH once. A reference's width being measured,
-    // the Stereo knob and key, and a session being restored are told nothing.
+    // the Stereo and Phase knobs and keys, the match coming to be out of step with the Phase
+    // setting and in step again, and a session being restored are told nothing.
     const auto& m = material();
     Session session (m.referenceCutBy[indexOf (Split::tree)]);
     auto& p = session.processor;
@@ -1381,6 +1383,11 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
     CHECK (deliverMessages());
     CHECK_MSG (notices.take() == 0, "the host was told that a reference had been measured");
 
+    setParameter (p, params::id::phaseAmount, 70.0f);
+    setParameter (p, params::id::phaseOn, 1.0f);
+    CHECK (deliverMessages());
+    CHECK (notices.take() == 0);
+
     session.play (m.mine);
     CHECK (p.matchNow() == Processor::MatchOutcome::matched);
     CHECK (notices.take() == 1);
@@ -1389,6 +1396,29 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
     CHECK (notices.take() == 1);
     CHECK (p.getDynamics().getView().stereo.matched);
     const auto state = saved (p);
+
+    const auto lineShows = [&p]
+    {
+        const auto valueOf = [&p] (const char* id) { return p.getState().getRawParameterValue (id)->load(); };
+        return ui::ReferencingPanel::phaseLineShows (p.getDynamics().getView(), false, valueOf (params::id::dynamicsOn) > 0.5f, valueOf (params::id::stereoOn) > 0.5f,
+                                                     valueOf (params::id::phaseOn) > 0.5f, valueOf (params::id::phaseAmount));
+    };
+
+    // The Phase knob and key, each away from what the match was made for and back again: the line
+    // that says so comes and goes, and is no part of the session.
+    CHECK (! lineShows());
+
+    struct Move { const char* id; float value; bool shows; };
+
+    for (const auto& move : { Move { params::id::phaseAmount, 40.0f, true }, Move { params::id::phaseAmount, 70.0f, false },
+                              Move { params::id::phaseOn, 0.0f, true }, Move { params::id::phaseOn, 1.0f, false } })
+    {
+        setParameter (p, move.id, move.value);
+        settle (p);
+        CHECK (deliverMessages());
+        CHECK (lineShows() == move.shows);
+        CHECK_MSG (notices.take() == 0, "the host was told of " << move.id << " at " << move.value);
+    }
 
     // The knob and the key are parameters: the host hears of those by itself.
     setParameter (p, params::id::stereoAmount, 30.0f);
@@ -1410,6 +1440,7 @@ PROREF_TEST (hostIsToldOnlyWhenTheSessionChanges)
     settle (p);
     CHECK (deliverMessages());
     CHECK (p.getDynamics().getView().stereo.matched);
+    CHECK_NEAR (p.getDynamics().getView().phasePercent, 70.0, 0.0);
     CHECK_MSG (notices.take() == 0, "a restore told the host that the session had changed");
     CHECK (notices.fromOtherThreads.load() == 0);
 }
@@ -1979,7 +2010,8 @@ PROREF_TEST (everyModuleOffIsMyMixBitForBit)
     // A session with both halves of its match at work, in Mastering. With the Dynamics and the
     // Stereo both off, each by its key or by an Amount of nothing, what leaves the plug-in is
     // my mix, late and bit for bit. With one of them on, that one is heard: the stereo match
-    // alone moves the side and leaves the mono sum where it was.
+    // alone moves the side and leaves the mono sum where it was. The same for the phase repair,
+    // which needs no match, with a mix whose right channel is upside down.
     const auto& made = matchedWithDynamics();
     const auto input = part (made.mine, 6 * 48000, 3 * 48000);
     const auto unchanged = delayedBy (input, late);
@@ -1998,7 +2030,36 @@ PROREF_TEST (everyModuleOffIsMyMixBitForBit)
         CHECK (p->getDynamics().getView().matched && p->getDynamics().getView().stereo.matched);
     }
 
-    // The three knobs at nothing with every key on, as the README says it. The press made an
+    // All four, over a mix that Phase would repair: off by their keys, and then by their knobs.
+    {
+        auto faulty = part (input, 0, 3 * 48000);
+
+        for (auto& sample : faulty.right)
+            sample = -sample;
+
+        for (const auto byKeys : { true, false })
+        {
+            const auto p = restored (made.state);
+
+            for (const auto* id : { params::id::toneOn, params::id::dynamicsOn, params::id::stereoOn, params::id::phaseOn })
+                setParameter (*p, id, byKeys ? 0.0f : 1.0f);
+
+            for (const auto* id : { params::id::toneAmount, params::id::dynamicsAmount, params::id::stereoAmount, params::id::phaseAmount })
+                setParameter (*p, id, byKeys ? 100.0f : 0.0f);
+
+            settle (*p);
+            CHECK (p->getTone().getView().matched && p->getDynamics().getView().stereo.matched);
+            CHECK_MSG (sameBits (throughPlugIn (*p, faulty), delayedBy (faulty, late)), (byKeys ? "all four keys off" : "all four knobs at nothing"));
+
+            // And Phase alone is heard.
+            setParameter (*p, params::id::phaseOn, 1.0f);
+            setParameter (*p, params::id::phaseAmount, 100.0f);
+            settle (*p);
+            CHECK (! sameBits (throughPlugIn (*p, faulty), delayedBy (faulty, late)));
+        }
+    }
+
+    // The three knobs of the match at nothing with every key of it on, as the README says it. The press made an
     // EQ match as well, and that one is heard as soon as the Tone knob alone is up.
     //
     // The session was saved with the Tone key off, and the EQ's filter for the key and the knob

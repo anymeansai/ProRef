@@ -34,6 +34,7 @@ struct DynamicsData
     juce::String referenceName, referenceHash;  // what it was matched to
     reference::Region region;                   // and which stretch of it
     dsp::StereoSolution stereo;                 // the stereo match of the same press
+    float phasePercent = 0.0f;                  // the Phase setting of the press (see startMatch), or phaseNotKnown
 };
 
 /** What the window shows of the stereo match: both splits' bands, since the latency mode says
@@ -65,6 +66,7 @@ struct DynamicsView
     int noteSerial = 0;         // goes up each time a note is set
     std::array<dsp::BandSolution, dsp::BandLayout::numBands> bands {};
     StereoView stereo;          // the stereo match of the same press: nothing in it unless `matched` above is true
+    float phasePercent = 0.0f;  // the Phase setting the match was made for, in percent (0: Phase off), or DynamicsMatch::phaseNotKnown
     juce::String referenceName;
     int revision = 0;           // goes up whenever anything above changes
 };
@@ -159,8 +161,15 @@ public:
 
     /** MATCH: my mix as it is captured now, against this reference's region. Returns at once;
         the view says `solving` until the answer is there.
+
+        `phasePercent` is the Phase setting of this moment: the Phase Amount in percent with the
+        Phase key on, 0 with it off. My mix is captured before the phase repair, and in Mastering
+        the bands come after it: so Mastering's half of the answer is solved from my mix as the
+        repair at that setting puts it out. Low latency has no repair, and what is its own in the
+        answer (its side gains, anchors and make-up) is solved from my mix as it is. The dynamics
+        curve of a band is one for both modes, and is Mastering's.
     */
-    void startMatch (const juce::String& referenceName, const juce::String& referenceHash, reference::Region);
+    void startMatch (const juce::String& referenceName, const juce::String& referenceHash, reference::Region, float phasePercent = 0.0f);
 
     /** MATCH was pressed and there can be no dynamics match, for this reason. Dynamics that
         were matched to this same reference and region stay; any others go, since the EQ now
@@ -193,9 +202,9 @@ public:
         still under way, and false at once if the press waits for its reference to be read
         from its file: nobody knows how long that takes. For a session being saved, which may
         keep the host's message thread only so long: a solve of a minute of my mix was
-        measured at 1.3 s at 48 kHz and 4.5 to 5 s at 192 kHz, and takes longer on a machine
-        that is busy. The module's own thread does the solving meanwhile, and needs nothing
-        from the thread that waits.
+        measured at 1.3 s at 48 kHz and 5 s at 192 kHz, with the Phase key on at 1.6 and
+        6.7 s, and takes longer on a machine that is busy. The module's own thread does the
+        solving meanwhile, and needs nothing from the thread that waits.
     */
     bool waitForAnswer (int milliseconds);
 
@@ -230,6 +239,23 @@ public:
     static juce::String packStereo (const dsp::StereoSolution&);
     static dsp::StereoSolution unpackStereo (const juce::String&);
 
+    /** The Phase setting as a match keeps it: in tenths of a percent, as the parameter has it.
+        As a session saves it, and back: phaseNotKnown for a text that is anything else than a
+        plain number from 0 to 100.
+    */
+    static float phaseAsKept (float percent) noexcept;
+    static juce::String phaseToText (float percent);
+    static float phaseFromText (const juce::String&);
+
+    /** A match of which it cannot be said what Phase setting it was made for. */
+    static constexpr float phaseNotKnown = -1.0f;
+
+    /** How much of my mix the solver's phase repair hears before the part it is measured on, in
+        seconds: a repair that has only just been started has not found what is wrong yet, and
+        the one that the bands stand behind has been running for as long as the song.
+    */
+    static constexpr double phaseLeadIn = 6.0;
+
     /** How much of my mix has to have sounded before a dynamics match can be made, in seconds. */
     static constexpr double minimumSeconds = 10.0;
 
@@ -248,6 +274,7 @@ private:
         reference::Region region;
         CaptureBuffer::Hold hold;               // my mix, held still until it has been read
         ToneState tone;                         // the EQ at the press
+        float phase = 0.0f;                     // the Phase setting at the press, in percent
     };
 
     /** The program as the band engine was last given it: what says whether it is another now. */

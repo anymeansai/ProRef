@@ -7,7 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <initializer_list>
+#include <iterator>
 #include <memory>
 
 namespace proref::ui
@@ -40,25 +40,23 @@ namespace
         constexpr int metersTop = 8, metersBottom = 444;
         constexpr int knobCentreY = 512;
 
-        // The modules, along the foot: the EQ match, the dynamics match and the stereo match.
-        constexpr int stripTop = 532;
-        constexpr int secondRowTop = 596;
-        constexpr int moduleKnobCentreY = 570;
-        constexpr int moduleKeyWidth = 52;          // a module's power key
+        // The modules, along the foot: a cell for each, five at one pitch over the whole width of
+        // the main column. The EQ match, the dynamics match and the stereo match have the first
+        // three; the two after them are free.
+        constexpr int numCells = 5;
+        constexpr int cellPitch = 158;
+        constexpr int toneCell = 0, dynamicsCell = 1, stereoCell = 2;
 
-        constexpr int toneKnobCentreX = 84;
-        constexpr int toneLeft = 152;               // the power key, and Smooth under it
-        constexpr int toneRight = 344;
-        constexpr int dividerX = 353;               // between the EQ and the dynamics
+        constexpr int cellLeft (int cell)           { return padX + cell * cellPitch; }
 
-        constexpr int dynamicsKnobCentreX = 412;
-        constexpr int dynamicsKeyLeft = 468;        // the power key, and the bands' gains under it
-        constexpr int gainViewTop = 574, gainViewHeight = 54;
-        constexpr int dividerBX = 529;              // between the dynamics and the stereo match
-
-        constexpr int stereoKnobCentreX = 594;
-        constexpr int stereoKeyLeft = 650;          // the power key, and the bands' side gains under it
-        constexpr int dividerCX = 711;              // after the stereo match: the rest of the strip is free
+        // In a cell: the Amount's knob, and to its right the power key over what the module has
+        // to show or to choose.
+        constexpr int stripTop = 524, stripBottom = 620;
+        constexpr int moduleKnobCentreX = 56, moduleKnobCentreY = 570;
+        constexpr int moduleKeyLeft = 108, moduleKeyWidth = 52;
+        constexpr int gainViewTop = 566, gainViewHeight = stripBottom - gainViewTop;
+        constexpr int smoothTop = stripBottom - keyHeight;
+        constexpr int dividerLeft = 170;            // the line between a cell and the next
 
         // Under the trim knob: the latency mode, and a line of key hints.
         constexpr int latencyTop = 598;
@@ -68,7 +66,7 @@ namespace
 
     // How a control with nothing to work on yet is dimmed: the skin's own figures.
     constexpr float dimmedKnobAlpha = 0.45f;
-    constexpr float dimmedSelectorAlpha = 0.55f;
+    constexpr float dimmedSmoothAlpha = 0.55f;
 
     // How long the read-out says why MATCH could not match.
     constexpr juce::uint32 noteMilliseconds = 3500;
@@ -127,22 +125,46 @@ namespace
         return text.retainCharacters (".,0123456789").replaceCharacter (',', '.').getDoubleValue();
     }
 
+    /** Puts a module's Amount in its cell. The knob's component is let go no further than its value
+        box, which is where the key and the glass beside it begin: there is nothing in the few
+        pixels it loses, and with them over the glass the whole knob would be drawn again each
+        time the bars move.
+    */
+    void placeModuleKnob (KnobSlider& knob, int cell)
+    {
+        knob.setRingCentre ({ layout::cellLeft (cell) + layout::moduleKnobCentreX, layout::moduleKnobCentreY });
+        knob.setSize (layout::moduleKeyLeft, knob.getHeight());
+    }
+
+    /** What stands in a cell's right-hand column between two heights. */
+    juce::Rectangle<int> moduleColumn (int cell, int top, int height)
+    {
+        return { layout::cellLeft (cell) + layout::moduleKeyLeft, top, layout::moduleKeyWidth, height };
+    }
+
+    /** Between Tone's two keys, where the word for the lower one is printed. */
+    juce::Rectangle<int> smoothCaptionArea()
+    {
+        constexpr auto top = layout::stripTop + layout::keyHeight;
+        return moduleColumn (layout::toneCell, top, layout::smoothTop - top);
+    }
+
     juce::Rectangle<int> slotReadoutArea()
     {
         const auto left = layout::padX + reference::ReferenceLibrary::numSlots * (layout::slotWidth + layout::slotGap) + 6;
         return { left, layout::slotsTop, layout::mainRight - left, layout::keyHeight };
     }
 
-    /** How late the plug-in is in a latency mode at a sample rate, in whole milliseconds: the
-        EQ's filter and the band split together, as the host is told.
+    /** How late the plug-in is in a latency mode at a sample rate, in whole milliseconds, as the
+        host is told.
     */
     int latencyMilliseconds (double rate, bool lowLatency)
     {
-        return juce::roundToInt (1000.0 * (engine::ToneMatch::latencyFor (rate, lowLatency) + engine::BandEngine::latencyFor (rate, lowLatency)) / rate);
+        return juce::roundToInt (1000.0 * Processor::latencyFor (rate, lowLatency) / rate);
     }
 
     /** What the Mastering segment of the latency mode says of itself. Its lateness depends on the
-        session's sample rate (128 ms in the 48 kHz family, 139 ms in the 44.1 kHz family), and
+        session's sample rate (256 ms in the 48 kHz family, 279 ms in the 44.1 kHz family), and
         the figure here is the one the read-out beside the switch shows.
     */
     juce::String masteringWords (int milliseconds)
@@ -150,6 +172,25 @@ namespace
         return "Linear phase: the EQ and the band split change what they are asked to and nothing else. The plug-in is "
              + juce::String (milliseconds) + " ms late, which the host makes up for.";
     }
+
+    // What Smooth can be set to, in the order of its parameter: how wide a band is, in octaves,
+    // as its key shows it, and what that does.
+    struct Smoothing
+    {
+        const char* octaves;
+        const char* words;
+    };
+
+    constexpr Smoothing smoothings[] =
+    {
+        { "1/12", "Follow the reference in bands a twelfth of an octave wide: every detail." },
+        { "1/6", "Follow the reference in bands a sixth of an octave wide." },
+        { "1/3", "Follow the reference in bands a third of an octave wide: its tone, not its notes." },
+        { "1/2", "Follow the reference in bands half an octave wide." },
+        { "1", "Follow the reference in bands an octave wide: only its broad balance." }
+    };
+
+    constexpr int numSmoothings = static_cast<int> (std::size (smoothings));
 
     // The stereo lines, in the order they are tried: the first that applies is shown.
     namespace stereoWords
@@ -196,12 +237,7 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
       trimKnob (KnobSize::small, "REF TRIM"),
       toneKnob (KnobSize::small, "TONE"),
       toneKey (skinToUse, "ON"),
-      smoothSelector (skinToUse, "Smoothing", { "1/12", "1/6", "1/3", "1/2", "1" },
-                      { "Follow the reference in bands a twelfth of an octave wide: every detail.",
-                        "Follow the reference in bands a sixth of an octave wide.",
-                        "Follow the reference in bands a third of an octave wide: its tone, not its notes.",
-                        "Follow the reference in bands half an octave wide.",
-                        "Follow the reference in bands an octave wide: only its broad balance." }),
+      smoothKey (skinToUse, ""),
       dynamicsKnob (KnobSize::small, "DYNAMICS"),
       dynamicsKey (skinToUse, "ON"),
       stereoKnob (KnobSize::small, "STEREO"),
@@ -371,10 +407,16 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
                                                                     [this] (float value) { toneKey.setToggleState (value > 0.5f, juce::dontSendNotification); });
     toneOnAttachment->sendInitialUpdate();
 
-    add (smoothSelector, toneSmoothId);
-    smoothSelector.onChoose = [this] (int index) { smoothAttachment->setValueAsCompleteGesture (static_cast<float> (index)); };
+    // Smooth is a key that steps: each press the next wider, after the widest the narrowest
+    // again, and with Shift held the one before.
+    add (smoothKey, toneSmoothId);
+    smoothKey.onClick = [this]
+    {
+        const auto step = juce::ModifierKeys::currentModifiers.isShiftDown() ? numSmoothings - 1 : 1;
+        smoothAttachment->setValueAsCompleteGesture (static_cast<float> ((smoothing + step) % numSmoothings));
+    };
     smoothAttachment = std::make_unique<juce::ParameterAttachment> (parameter (processor, params::id::toneSmooth),
-                                                                    [this] (float value) { smoothSelector.setSelected (juce::roundToInt (value)); });
+                                                                    [this] (float value) { showSmoothing (juce::roundToInt (value)); });
     smoothAttachment->sendInitialUpdate();
 
     //==============================================================================
@@ -523,17 +565,17 @@ void ReferencingPanel::resized()
     meters.setBounds (sideLeft, metersTop, sideRight - sideLeft, metersBottom - metersTop);
     trimKnob.setRingCentre ({ (sideLeft + sideRight) / 2, knobCentreY });
 
-    toneKnob.setRingCentre ({ toneKnobCentreX, moduleKnobCentreY });
-    toneKey.setKeyBounds ({ toneLeft, stripTop, moduleKeyWidth, keyHeight });
-    smoothSelector.setBounds (toneLeft, secondRowTop, toneRight - toneLeft, keyHeight);
+    placeModuleKnob (toneKnob, toneCell);
+    toneKey.setKeyBounds (moduleColumn (toneCell, stripTop, keyHeight));
+    smoothKey.setKeyBounds (moduleColumn (toneCell, smoothTop, keyHeight));
 
-    dynamicsKnob.setRingCentre ({ dynamicsKnobCentreX, moduleKnobCentreY });
-    dynamicsKey.setKeyBounds ({ dynamicsKeyLeft, stripTop, moduleKeyWidth, keyHeight });
-    gainView.setGlassBounds ({ dynamicsKeyLeft, gainViewTop, moduleKeyWidth, gainViewHeight });
+    placeModuleKnob (dynamicsKnob, dynamicsCell);
+    dynamicsKey.setKeyBounds (moduleColumn (dynamicsCell, stripTop, keyHeight));
+    gainView.setGlassBounds (moduleColumn (dynamicsCell, gainViewTop, gainViewHeight));
 
-    stereoKnob.setRingCentre ({ stereoKnobCentreX, moduleKnobCentreY });
-    stereoKey.setKeyBounds ({ stereoKeyLeft, stripTop, moduleKeyWidth, keyHeight });
-    sideView.setGlassBounds ({ stereoKeyLeft, gainViewTop, moduleKeyWidth, gainViewHeight });
+    placeModuleKnob (stereoKnob, stereoCell);
+    stereoKey.setKeyBounds (moduleColumn (stereoCell, stripTop, keyHeight));
+    sideView.setGlassBounds (moduleColumn (stereoCell, gainViewTop, gainViewHeight));
 
     // MATCH's row: the two keys, and the read-out out to where the main column ends.
     matchEqKey.setKeyBounds ({ matchLeft, matchRowTop, matchWidth, keyHeight });
@@ -647,15 +689,18 @@ void ReferencingPanel::paint (juce::Graphics& g)
         skin.drawText (g, TextRole::value, latencyText, area.getRight(), area.getCentreY(), juce::Justification::right, skin.getTheme().soft);
     }
 
-    // "Smooth", over its selector, and the lines between the modules.
-    skin.drawText (g, TextRole::tick, "SMOOTH, OCTAVES", static_cast<float> (layout::toneLeft + 2), static_cast<float> (layout::secondRowTop - 11),
-                   juce::Justification::left, skin.getTheme().soft.withAlpha (0.8f));
+    // "Smooth", over its key and dimmed with it, and the lines between the cells.
+    {
+        const auto area = smoothCaptionArea().toFloat();
+        skin.drawText (g, TextRole::tick, getSmoothCaption(), area.getCentreX(), area.getBottom() - 11.0f,
+                       juce::Justification::horizontallyCentred, skin.getTheme().soft.withAlpha (0.8f * smoothKey.getAlpha()));
+    }
 
     g.setColour (ember::col::tick.withAlpha (0.35f));
 
-    for (const auto x : { layout::dividerX, layout::dividerBX, layout::dividerCX })
-        g.fillRect (static_cast<float> (x), static_cast<float> (layout::stripTop), 1.0f,
-                    static_cast<float> (layout::secondRowTop + layout::keyHeight - layout::stripTop));
+    for (int cell = 0; cell + 1 < layout::numCells; ++cell)
+        g.fillRect (static_cast<float> (layout::cellLeft (cell) + layout::dividerLeft), static_cast<float> (layout::stripTop),
+                    1.0f, static_cast<float> (layout::stripBottom - layout::stripTop));
 
     skin.drawText (g, TextRole::tick, getKeyHints(), static_cast<float> (layout::sideLeft + layout::sideRight) * 0.5f,
                    static_cast<float> (layout::hintCentreY), juce::Justification::horizontallyCentred, skin.getTheme().soft.withAlpha (0.55f));
@@ -678,6 +723,11 @@ juce::String ReferencingPanel::getKeyHints()
     return "KEYS  A / B   M MATCH   1 TO 8 REFERENCE";
 }
 
+juce::String ReferencingPanel::getSmoothCaption()
+{
+    return "SMOOTH";
+}
+
 juce::String ReferencingPanel::noteText (engine::DynamicsView::Note note)
 {
     using Note = engine::DynamicsView::Note;
@@ -697,6 +747,18 @@ juce::StringArray ReferencingPanel::stereoLines()
 {
     return { stereoWords::needsTheFile, stereoWords::referenceIsMono, stereoWords::referenceOutOfPhase, stereoWords::mixIsMono,
              stereoWords::oneChannel, stereoWords::mixOutOfPhase, stereoWords::heldMonoSafe, stereoWords::atItsLimit };
+}
+
+bool ReferencingPanel::phaseLineShows (const engine::DynamicsView& view, bool lowLatency, bool dynamicsOn, bool stereoOn,
+                                       bool phaseOn, float phaseAmount) noexcept
+{
+    if (! view.matched || view.solving || lowLatency || ! (dynamicsOn || stereoOn))
+        return false;
+
+    // In tenths of a percent, as the match keeps it. (A match whose setting is not known holds
+    // less than nothing, which no setting is: the line then stands until MATCH is pressed.)
+    const auto now = engine::DynamicsMatch::phaseAsKept (phaseOn ? phaseAmount : 0.0f);
+    return std::lround (10.0f * now) != std::lround (10.0f * view.phasePercent);
 }
 
 juce::String ReferencingPanel::stereoLineText (const engine::StereoView& stereo, int split)
@@ -1016,6 +1078,21 @@ void ReferencingPanel::refreshDynamics()
     }
 }
 
+void ReferencingPanel::showSmoothing (int choice)
+{
+    smoothing = juce::jlimit (0, numSmoothings - 1, choice);
+    const auto& shown = smoothings[smoothing];
+
+    smoothKey.setCaption (shown.octaves);
+    smoothKey.setTitle (juce::String ("Smoothing: ") + shown.octaves + " octave");
+    smoothKey.setTooltip (juce::String (shown.words) + " Click for the next of 1/12, 1/6, 1/3, 1/2 and 1 octave; Shift-click for the one before.");
+    smoothKey.setHelpText (smoothKey.getTooltip());
+
+    // The key's name is its choice: a screen reader is told that it is another one.
+    if (auto* handler = smoothKey.getAccessibilityHandler())
+        handler->notifyAccessibilityEvent (juce::AccessibilityEvent::titleChanged);
+}
+
 void ReferencingPanel::refreshTone()
 {
     const auto view = processor.getTone().getView();
@@ -1032,7 +1109,8 @@ void ReferencingPanel::refreshTone()
         // Until there is something to scale, the module's controls are dimmed.
         toneKnob.setAlpha (matched ? 1.0f : dimmedKnobAlpha);
         toneKey.setDimmed (! matched);
-        smoothSelector.setAlpha (matched ? 1.0f : dimmedSelectorAlpha);
+        smoothKey.setAlpha (matched ? 1.0f : dimmedSmoothAlpha);
+        repaint (smoothCaptionArea());
 
         captureShown = -1.0;
     }
