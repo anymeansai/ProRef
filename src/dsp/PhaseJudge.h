@@ -189,7 +189,9 @@ private:
     void startTrial (Range&) noexcept;
     double lastLoudest (const Range&) const noexcept;
     void suspend (Range&) noexcept;
-    bool waits (Range&, double power) const noexcept;
+    bool waits (Range&, const PhaseReading&) const noexcept;
+    bool isBack (const Range&, const PhaseReading&) const noexcept;
+    bool lowIsBack (const PhaseReading&) const noexcept;
     void take (Range&) noexcept;
     void letGo (Range&, int waitAtLeast) noexcept;
     void letGoWhole() noexcept;
@@ -232,6 +234,9 @@ private:
     double lowStill = 0.0, lowTurning = 0.0;            // how that goes: cosines and sines
     double lowLoudest = 0.0;                // its loudest frame while it was turned, falling by a decibel a second
     bool following = false;
+    int lowLeft = 0;                        // frames left for a fault to come back to music as loud without it
+    bool lowAlone = false;                  // it was turned by itself since the whole was
+    float lowBefore = 0.0f;                 // what it usually said when the whole was taken, if it was turned by itself then
     bool cameQuietly = false;               // the music on trial played before it was heard
 
     double still = 0.0, turning = 0.0;      // how the ranges' angles went since the music began: cosines and sines

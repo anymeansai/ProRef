@@ -1695,9 +1695,12 @@ PROREF_TEST (theSolverHearsMyMixAsThePhaseRepairPutsItOut)
     // Mastering's half of the answer, to the last digit that is saved, is the one that MATCH gives
     // with the key off to my mix as a module of the test's own put it out: at the Amount of the
     // press, after six seconds that nobody listened to, and with the EQ of the press after it and
-    // not before. The bass is upside down in the right channel, which leaves the module something
-    // to decide from beat to beat. At another sample rate the module is another one.
-    const auto at48 = phaselab::mixDown (phaselab::mixParts (rate, 16.0), -1.0);
+    // not before. The bass and the kick of a song are upside down in the right channel: under
+    // 200 Hz they are turned at both Amounts, near 250 Hz at 100 % and not at 30 %. At another
+    // sample rate the module is another one.
+    phaselab::Faults lowEnd;
+    lowEnd.bass = lowEnd.kick = -1.0;
+    const auto at48 = phaselab::mixOf (phaselab::song (rate, 16.0, 2), lowEnd);
     const auto at96 = phaselab::mixDown (phaselab::mixParts (96000.0, 11.0), -1.0);
     std::vector<juce::String> gains;
 
@@ -1975,10 +1978,10 @@ PROREF_TEST (phaseLeavesToneAndLoudnessAlone)
 
         const auto louder = integratedLoudness (on, from) - integratedLoudness (off, from);
         std::printf ("    one part: the right channel %+.3f dB, its worst third of an octave %+.2f dB, that of both channels %+.2f dB, loudness %+.3f LU\n", rms, alone, worst, louder);
-        CHECK_MSG (std::abs (rms) <= 0.3, "the right channel is " << rms << " dB louder");
+        CHECK_MSG (std::abs (rms) <= 0.2, "the right channel is " << rms << " dB louder");
         CHECK_MSG (std::abs (alone) <= 1.2, "a third of an octave of the right channel is " << alone << " dB louder");
-        CHECK_MSG (std::abs (worst) <= 0.6, "a third of an octave of both channels is " << worst << " dB louder");
-        CHECK_MSG (std::abs (louder) <= 0.12, "the mix is " << louder << " LU louder");
+        CHECK_MSG (std::abs (worst) <= 0.53, "a third of an octave of both channels is " << worst << " dB louder");
+        CHECK_MSG (std::abs (louder) <= 0.08, "the mix is " << louder << " LU louder");
     }
 }
 

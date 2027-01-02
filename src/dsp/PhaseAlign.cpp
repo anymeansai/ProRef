@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <tuple>
 
 namespace proref::dsp
 {
@@ -612,6 +613,8 @@ float PhaseAlign::gainOfPlace (int step) const noexcept
 // One place a hop is tried against the one it is at.
 void PhaseAlign::layLowEnd() noexcept
 {
+    static_assert (std::tuple_size<decltype (placeReal)>::value == static_cast<size_t> (borderBins), "a value for each bin that a place can touch");
+
     const auto slot = static_cast<size_t> (hopIndex % slots) * static_cast<size_t> (bins);
     float power = 0.0f;
     std::array<float, borderBins> along {}, across {};

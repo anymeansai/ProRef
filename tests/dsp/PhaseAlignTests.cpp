@@ -6,7 +6,8 @@
 // module's test table; P28 to P30 came with the review of the module; P31 to P41 hold the
 // module's behaviour on families of cases, each by a few of its members; P42 to P48 hold what its
 // decisions do over time; P49 to P53 what it remembers through a break; P54 to P58 the low end, which
-// is one thing with an angle of its own; P59 what comes before a hit, P60 a voice half at fault.
+// is one thing with an angle of its own; P59 what comes before a hit, P60 a voice half at fault; P61
+// and P62 a low end's fault that comes back, or ends, under a sound kick.
 //
 // Every run made by through() also checks the left channel: it is the input bit for bit (P7).
 //
@@ -1912,7 +1913,7 @@ PROREF_TEST (phaseAlignKeepsARestingBassTurned)
 // is followed.
 PROREF_TEST (phaseAlignHoldsAWanderingAngle)
 {
-    constexpr double seconds = 30.0;
+    static constexpr double seconds = 30.0;
 
     const auto wandering = [] (double hz, double middle, bool goesOn)
     {
@@ -2143,15 +2144,17 @@ namespace
     int wholeHops (double seconds)      { return at (seconds) / 512 * 512; }
 }
 
-// P49. The song goes on after a break of any length, filled with nothing, with the room's tail or
-// with the recording's noise: it is repaired from its first sample.
+// P49. The song goes on after a break of any length, filled with nothing, with the room's tail,
+// with the recording's noise or with a hiss in the middle that swells: it is repaired from its first
+// sample.
 PROREF_TEST (phaseAlignGoesOnAfterABreak)
 {
-    enum class Fill { nothing, tail, noise };
+    enum class Fill { nothing, tail, noise, middle };
     struct Case { std::uint32_t seed; Fault fault; double gap; Fill fill; double noiseDb; float amount; };
-    const std::array<Case, 8> cases {{ { 2, Fault::whole, 1.0, Fill::nothing, 0.0, 0.7f }, { 4, Fault::whole, 8.0, Fill::noise, -30.0, 1.0f }, { 3, Fault::whole, 1.5, Fill::noise, -26.0, 0.7f },
+    const std::array<Case, 11> cases {{ { 2, Fault::whole, 1.0, Fill::nothing, 0.0, 0.7f }, { 4, Fault::whole, 8.0, Fill::noise, -30.0, 1.0f }, { 3, Fault::whole, 1.5, Fill::noise, -26.0, 0.7f },
                                        { 2, Fault::lowEnd, 30.0, Fill::nothing, 0.0, 0.7f }, { 5, Fault::lowEnd, 2.0, Fill::tail, 0.0, 1.0f }, { 4, Fault::lowEnd, 4.0, Fill::noise, -40.0, 0.7f },
-                                       { 2, Fault::band, 4.0, Fill::nothing, 0.0, 0.7f }, { 1, Fault::band, 0.3, Fill::noise, -60.0, 1.0f } }};
+                                       { 2, Fault::band, 4.0, Fill::nothing, 0.0, 0.7f }, { 1, Fault::band, 0.3, Fill::noise, -60.0, 1.0f },
+                                       { 2, Fault::whole, 0.5, Fill::middle, -38.0, 0.7f }, { 3, Fault::whole, 6.0, Fill::middle, -30.0, 1.0f }, { 4, Fault::band, 3.0, Fill::middle, -36.0, 0.7f } }};
 
     for (const auto& c : cases)
     {
@@ -2171,15 +2174,26 @@ PROREF_TEST (phaseAlignGoesOnAfterABreak)
             }
         }
 
-        if (c.fill == Fill::noise)
+        if (c.fill == Fill::noise || c.fill == Fill::middle)
         {
             auto noise = phaselab::noisePair (rate, 40.0, 66, true, 1.0);
+
+            if (c.fill == Fill::middle)
+                noise.right = noise.left;
+
             signals::scale (noise, std::pow (10.0, c.noiseDb / 20.0) * std::sqrt (phaselab::power (song.left, 0, song.size()) / phaselab::power (noise.left, 0, noise.size())));
 
             for (int i = 0; i < length; ++i)
             {
                 gap.left[static_cast<size_t> (i)] = noise.left[static_cast<size_t> (at (24.0) + i)];
                 gap.right[static_cast<size_t> (i)] = noise.right[static_cast<size_t> (at (24.0) + i)];
+
+                if (c.fill == Fill::middle)
+                {
+                    const auto swell = static_cast<float> (std::pow (10.0, 1.2 * (static_cast<double> (i) / length - 1.0)));
+                    gap.left[static_cast<size_t> (i)] *= swell;
+                    gap.right[static_cast<size_t> (i)] *= swell;
+                }
             }
 
             noise.left.resize (song.left.size());
@@ -2189,7 +2203,7 @@ PROREF_TEST (phaseAlignGoesOnAfterABreak)
 
         const auto worst = furthest (through (withBreak (song, gap), c.amount).out, breakAt + length, through (song, c.amount).out, phaselab::mixOf (songOf (c.seed)), breakAt, 7.0);
         std::printf ("    song %d, %s, %.1f s of %s, Amount %.0f %%: the mono sum at worst %+.2f dB from the song's without a break, under 120 Hz %+.2f dB\n",
-                     static_cast<int> (c.seed), nameOf (c.fault), c.gap, c.fill == Fill::nothing ? "nothing" : (c.fill == Fill::tail ? "a tail" : "noise"),
+                     static_cast<int> (c.seed), nameOf (c.fault), c.gap, c.fill == Fill::nothing ? "nothing" : (c.fill == Fill::tail ? "a tail" : (c.fill == Fill::noise ? "noise" : "a hiss that swells")),
                      100.0 * static_cast<double> (c.amount), worst.whole, worst.low);
         CHECK_LESS (std::abs (worst.whole), 0.5);
         CHECK_LESS (std::abs (worst.low), 0.5);
@@ -2201,8 +2215,8 @@ PROREF_TEST (phaseAlignGoesOnAfterABreak)
 PROREF_TEST (phaseAlignGoesOnAfterAThinPart)
 {
     struct Case { std::uint32_t seed; Fault fault; double gain; float amount; };       // a gain of 0: the voice alone; under it: the guitar
-    const std::array<Case, 7> cases {{ { 2, Fault::whole, 0.1, 1.0f }, { 4, Fault::lowEnd, 0.01, 0.7f }, { 4, Fault::band, 0.01, 0.7f }, { 14, Fault::band, 0.01, 0.7f },
-                                       { 5, Fault::lowEnd, 0.0, 0.7f }, { 13, Fault::lowEnd, -1.0, 0.7f }, { 1, Fault::whole, 0.0, 0.7f } }};
+    const std::array<Case, 8> cases {{ { 2, Fault::whole, 0.1, 1.0f }, { 1, Fault::whole, 0.0, 0.7f }, { 4, Fault::lowEnd, 0.01, 0.7f }, { 10, Fault::lowEnd, 0.01, 1.0f },
+                                       { 1, Fault::lowEnd, 0.0, 1.0f }, { 9, Fault::lowEnd, -1.0, 0.7f }, { 4, Fault::band, 0.01, 0.7f }, { 14, Fault::band, 0.01, 0.7f } }};
 
     for (const auto& c : cases)
     {
@@ -2233,6 +2247,7 @@ PROREF_TEST (phaseAlignGoesOnAfterAThinPart)
                      c.gain < 0.0 ? "its guitar" : (c.gain > 0.0 ? "the song" : "its voice"), c.gain > 0.0 ? c.gain : 1.0, 100.0 * static_cast<double> (c.amount), worst.whole, worst.low, inThePart);
         CHECK_LESS (std::abs (worst.whole), 0.5);
         CHECK_LESS (std::abs (worst.low), 0.5);
+        CHECK_LESS (inThePart, 0.7);
     }
 }
 
@@ -2240,6 +2255,26 @@ PROREF_TEST (phaseAlignGoesOnAfterAThinPart)
 // the first would.
 PROREF_TEST (phaseAlignRemembers)
 {
+    // Every number that is handed over comes back.
+    PhaseMemory given;
+    given.level = 0.25f;
+    given.low = 0.9f;
+    given.lowAngle = -2.0f;
+
+    for (size_t b = 2; b < given.ranges.size(); ++b)
+        given.ranges[b] = 0.5f + 0.03125f * static_cast<float> (b);
+
+    PhaseAlign fresh;
+    fresh.prepare (rate, 512);
+    fresh.setOn (true);
+    fresh.setAmount (0.7f);
+    fresh.recall (given);
+    const auto returned = fresh.memory();
+    CHECK (phaselab::exactly (returned.level, given.level) && phaselab::exactly (returned.low, given.low) && phaselab::exactly (returned.lowAngle, given.lowAngle));
+
+    for (size_t b = 2; b < given.ranges.size(); ++b)
+        CHECK_MSG (phaselab::exactly (returned.ranges[b], given.ranges[b]), "range " << b << ": " << returned.ranges[b] << " for " << given.ranges[b]);
+
     for (const auto fault : { Fault::whole, Fault::lowEnd, Fault::band })
     {
         const auto song = faultySong (4, fault);
@@ -2400,6 +2435,26 @@ PROREF_TEST (phaseAlignDropsWhatNoLongerFits)
         CHECK_LESS (last, c.rest > 0.0 && c.rest < 1.0 ? 0.3 : 0.1);
         CHECK_GREATER (level.first, -3.0);
         CHECK_LESS (level.second, 3.0);
+    }
+
+    // Nor does it come back later: one low note upside down, four seconds on, is as it came.
+    for (float amount : { 0.7f, 1.0f })
+    {
+        auto in = firstSeconds (faultySong (2, Fault::lowEnd), 12.0);
+        in.append (phaselab::silence (at (2.0)));
+        const auto start = in.size();
+        in.append (pieces[0]);
+
+        for (int i = 0; i < at (0.3); ++i)
+        {
+            const auto note = static_cast<float> (0.6 * std::sin (2.0 * signals::pi * 60.0 * i / rate) * std::sin (signals::pi * i / at (0.3)));
+            in.left[static_cast<size_t> (start + at (4.0) + i)] += note;
+            in.right[static_cast<size_t> (start + at (4.0) + i)] -= note;
+        }
+
+        const auto last = (phaselab::lastDifference (through (in, amount).out.right, in.right) - start) / rate;
+        std::printf ("    low end, and one low note upside down after 4 s, Amount %.0f %%: the last sample changed at %.3f s\n", 100.0 * static_cast<double> (amount), std::max (0.0, last));
+        CHECK_LESS (last, 0.1);
     }
 }
 
@@ -2581,7 +2636,7 @@ PROREF_TEST (phaseAlignFollowsALowEndsFault)
 // a chorus; two basses that share nothing.
 PROREF_TEST (phaseAlignLeavesASoundLowEndAlone)
 {
-    constexpr double seconds = 14.0;
+    static constexpr double seconds = 14.0;
     const auto count = at (seconds);
     const auto line = [] (double pitch, double length, int harmonics) { return phaselab::melody (rate, seconds, { 55.0 * pitch, 49.0 * pitch, 65.4 * pitch, 41.2 * pitch }, length, harmonics, 0.3, 1.1); };
 
@@ -2746,7 +2801,7 @@ PROREF_TEST (phaseAlignHidesWhatComesBeforeAHit)
             std::printf ("    %s, Amount %.0f %%: %d hits, at worst %.1f dB inside the pass\n", c.name, 100.0 * static_cast<double> (amount), hits, -worst);
             CHECK (run.corrected);
             CHECK_GREATER (hits, 15);
-            CHECK_LESS (worst, 0.0);
+            CHECK_LESS (worst, -1.2);
         }
 }
 
@@ -2761,4 +2816,100 @@ PROREF_TEST (phaseAlignDoesNotWaverUnderAVoice)
     std::printf ("    %.2f decisions a second\n", often);
     CHECK (run.corrected);
     CHECK_LESS (often, 1.6);
+}
+
+// P61. Two seconds of a song, played again and again, after a break with a hiss in the middle, and
+// given to a new module: each pass begins with a sound kick, and a bass at an angle is still turned
+// back in it, to 1.4 dB of the song that runs on.
+PROREF_TEST (phaseAlignRemembersABassUnderAKick)
+{
+    struct Case { std::uint32_t seed; double degrees, kick; float amount; };
+    const std::array<Case, 4> cases {{ { 2, 135.0, 0.4, 1.0f }, { 4, -130.0, 0.4, 0.7f }, { 5, 125.0, 0.4, 0.7f }, { 5, -150.0, 0.8, 1.0f } }};
+
+    for (const auto& c : cases)
+    {
+        const auto f = lowFault (c.seed, c.degrees, false, c.kick);
+        const auto steady = through (f.in, c.amount).out;
+        const auto from = at (*std::find_if (f.hits.begin(), f.hits.end(), [] (double t) { return t > 13.0; }));
+        Stereo loop;
+        loop.left.assign (f.in.left.begin() + from, f.in.left.begin() + from + at (2.0));
+        loop.right.assign (f.in.right.begin() + from, f.in.right.begin() + from + at (2.0));
+
+        PhaseAlign module, other;
+
+        for (auto* m : { &module, &other })
+        {
+            m->prepare (rate, 512);
+            m->setOn (true);
+            m->setAmount (c.amount);
+        }
+
+        auto first = f.in;
+        module.process (first.left.data(), first.right.data(), from);
+        double worst = 0.0;
+
+        for (int pass = 0; pass < 6; ++pass)
+        {
+            auto in = phaselab::silence (pass == 3 ? wholeHops (3.0) : 0);
+            const auto start = in.size();
+
+            if (pass == 3)
+            {
+                auto hiss = phaselab::noisePair (rate, 3.0, 66, true, 0.004);
+                hiss.left.resize (in.left.size());
+                phaselab::add (in, phaselab::fromMono (hiss.left));
+            }
+            else if (pass == 5)
+                other.recall (module.memory());
+            else
+                module.reset();
+
+            in.append (loop);
+            worst = std::min (worst, furthest (phaselab::play (pass == 5 ? other : module, in), start, steady, f.sound, from, 2.0).low);
+        }
+
+        std::printf ("    song %d, bass %+.0f degrees, kick x%.1f, Amount %.0f %%: the mono sum under 120 Hz in a tenth of a second at worst %+.2f dB from the song's that runs on\n",
+                     static_cast<int> (c.seed), c.degrees, c.kick, 100.0 * static_cast<double> (c.amount), worst);
+        CHECK_GREATER (worst, -1.4);
+    }
+}
+
+// P62. A bass late in one channel has another angle at each note. Where a turn is let go, the kick and
+// the next note are not turned on its way back: under 120 Hz no hit's mono sum is half a decibel under
+// the input's.
+PROREF_TEST (phaseAlignLetsGoUnderAKick)
+{
+    struct Case { std::uint32_t seed; double milliseconds, noteSeconds; float amount; };
+    const std::array<Case, 4> cases {{ { 2, 6.0, 2.5, 1.0f }, { 2, 7.0, 2.5, 0.7f }, { 2, 6.0, 2.0, 1.0f }, { 5, 6.0, 2.5, 1.0f } }};
+
+    for (const auto& c : cases)
+    {
+        auto song = songOf (c.seed);
+        const auto bass = phaselab::melody (rate, 20.0, { 41.2, 65.41, 49.0, 36.71, 61.74, 73.42, 46.25, 55.0 }, c.noteSeconds, 5, 0.3, 1.3);
+        std::fill (song.bass.begin(), song.bass.end(), 0.0f);
+        auto in = phaselab::mixOf (song);
+        const auto late = static_cast<size_t> (at (0.001 * c.milliseconds));
+
+        for (size_t i = 0; i < bass.size(); ++i)
+        {
+            in.left[i] += bass[i];
+            in.right[i] += i >= late ? bass[i - late] : 0.0f;
+        }
+
+        const auto run = through (in, c.amount);
+        const auto out = phaselab::lowPassed (phaselab::monoOf (run.out), rate, 120.0), came = phaselab::lowPassed (phaselab::monoOf (in), rate, 120.0);
+        double hit = 0.0, second = 0.0;
+
+        for (double t : song.kickTimes)
+            if (t < 18.9)
+            {
+                hit = std::min (hit, phaselab::levelChange (out, came, at (t), at (t + 0.05)));
+                second = std::min (second, phaselab::levelChange (out, came, at (t), at (t + 1.0)));
+            }
+
+        std::printf ("    song %d, a bass %.0f ms late, notes of %.1f s, Amount %.0f %%: a hit's first 50 ms at worst %+.2f dB, the second from it %+.2f dB\n",
+                     static_cast<int> (c.seed), c.milliseconds, c.noteSeconds, 100.0 * static_cast<double> (c.amount), hit, second);
+        CHECK_GREATER (hit, -0.5);
+        CHECK_GREATER (second, -0.2);
+    }
 }
