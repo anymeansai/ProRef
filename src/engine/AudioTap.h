@@ -86,6 +86,14 @@ public:
         }
     }
 
+    /** Audio thread: how many samples would fit now. There may be more room by the time they are
+        pushed, never less: only the reader takes any out.
+    */
+    int getFreeSpace() const noexcept { return fifo.getFreeSpace(); }
+
+    /** Analysis thread: how many samples are queued now. */
+    int getQueued() const noexcept { return fifo.getNumReady(); }
+
     /** Analysis thread: up to `maxSamples` of what is queued. Returns how many. */
     int pop (float* l, float* r, int maxSamples) noexcept
     {

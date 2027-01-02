@@ -41,6 +41,7 @@ namespace
     // CORRELATION: A's bar and B's under it, and each one's reading printed after it.
     constexpr int correlationBar = 164, correlationBarHeight = 4, correlationReach = 2;
     constexpr int correlationY[2] = { 26, 38 };
+    constexpr int notchY = 19, notchHeight = 4;             // of my mix as it arrives, clear of A's marker
 
     /** Where a marker's left edge is along a track or a bar of this width: whole pixels, a half
         going to the pixel on the right.
@@ -73,7 +74,7 @@ MetersView::MetersView (Skin& skinToUse)
     : skin (skinToUse), resetKey (skinToUse, "RESET A")
 {
     setTitle ("Meters");
-    setDescription ("Loudness, range, true peak, width and correlation of your mix and of the reference.");
+    setDescription ("Loudness, range, true peak, width and correlation of your mix and of the reference, and the correlation of your mix as it arrives.");
 
     for (auto& side : widths)
         side.fill (-1.0f);
@@ -165,27 +166,33 @@ void MetersView::refresh()
                         : kept ? correlationPosition (referenceStereo.correlation)
                                : -1.0f;
 
+    const auto arrives = meters.arriving.hasCorrelation;
+    const auto nextArrivingReading = "IN " + (arrives ? formatSigned (meters.arriving.correlation, 2) : juce::String ("--"));
+    const auto nextArriving = arrives ? correlationPosition (meters.arriving.correlation) : -1.0f;
+
     const auto barsMoved = std::abs (nextMomentary[0] - momentary[0]) > 0.002f || std::abs (nextMomentary[1] - momentary[1]) > 0.002f;
 
     // A marker has moved when it stands on other pixels, or has come or gone.
-    auto markersMoved = live != referenceCorrelationIsLive;
+    const auto moved = [] (float now, float before, int length)
+    {
+        return (now < 0.0f) != (before < 0.0f) || (now >= 0.0f && markerOffset (now, length) != markerOffset (before, length));
+    };
+
+    auto markersMoved = live != referenceCorrelationIsLive || moved (nextArriving, arrivingCorrelation, correlationBar);
 
     for (size_t side = 0; side < widths.size(); ++side)
     {
-        const auto moved = [] (float now, float before, int length)
-        {
-            return (now < 0.0f) != (before < 0.0f) || (now >= 0.0f && markerOffset (now, length) != markerOffset (before, length));
-        };
-
         markersMoved = markersMoved || moved (nextCorrelations[side], correlations[side], correlationBar);
 
         for (size_t b = 0; b < widths[side].size(); ++b)
             markersMoved = markersMoved || moved (nextWidths[side][b], widths[side][b], widthTrack);
     }
 
-    if (next != readings || barsMoved || markersMoved)
+    if (next != readings || nextArrivingReading != arrivingReading || barsMoved || markersMoved)
     {
         readings = next;
+        arrivingReading = nextArrivingReading;
+        arrivingCorrelation = nextArriving;
         momentary = nextMomentary;
         widths = nextWidths;
         correlations = nextCorrelations;
@@ -236,6 +243,15 @@ juce::Rectangle<int> MetersView::getCorrelationMarker (bool ofReference) const n
     const auto row = getRowBounds (correlation);
     return { row.getX() + padX + markerOffset (position, correlationBar), row.getY() + correlationY[ofReference ? 1 : 0] - correlationReach,
              markerWidth, correlationBarHeight + 2 * correlationReach };
+}
+
+juce::Rectangle<int> MetersView::getArrivingNotch() const noexcept
+{
+    if (arrivingCorrelation < 0.0f)
+        return {};
+
+    const auto row = getRowBounds (correlation);
+    return { row.getX() + padX + markerOffset (arrivingCorrelation, correlationBar), row.getY() + notchY, markerWidth, notchHeight };
 }
 
 juce::Rectangle<int> MetersView::getCeilingLine (int band) const noexcept
@@ -366,6 +382,17 @@ void MetersView::paintWidths (juce::Graphics& g)
 void MetersView::paintCorrelations (juce::Graphics& g)
 {
     const auto row = getRowBounds (correlation);
+    const auto arrives = arrivingCorrelation >= 0.0f;
+
+    // My mix as it arrives, on the caption's line and over A's bar.
+    skin.drawText (g, TextRole::tick, arrivingReading, static_cast<float> (row.getRight() - padX), static_cast<float> (row.getY()) + captionY,
+                   juce::Justification::right, arrives ? ember::col::screenSoft : ember::col::screenFaint);
+
+    if (arrives)
+    {
+        g.setColour (ember::col::screenSoft);
+        g.fillRect (getArrivingNotch());
+    }
 
     for (int side = 0; side < 2; ++side)
     {

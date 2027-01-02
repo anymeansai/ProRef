@@ -6,6 +6,7 @@
 
 #include "TestFramework.h"
 #include "dsp/Dynamic.h"
+#include "dsp/PhaseLab.h"
 #include "dsp/Width.h"
 #include "processor/PlugIn.h"
 #include "processor/SessionOfM3.h"
@@ -13,12 +14,16 @@
 
 #include "Parameters.h"
 #include "PluginProcessor.h"
+#include "dsp/PhaseAlign.h"
+#include "dsp/StereoMeter.h"
 #include "dsp/StereoSolve.h"
 #include "engine/DynamicsMatch.h"
+#include "ui/AnalyzerView.h"
 #include "ui/BandGainView.h"
 #include "ui/Editor.h"
 #include "ui/Knob.h"
 #include "ui/MetersView.h"
+#include "ui/PhaseView.h"
 #include "ui/ReferencingPanel.h"
 #include "ui/SideGainView.h"
 #include "ui/Skin.h"
@@ -127,6 +132,7 @@ namespace
         ui::AnalyzerView* analyzer() const                      { return dynamic_cast<ui::AnalyzerView*> (get (Panel::analyzerId)); }
         ui::BandGainView* bars() const                          { return dynamic_cast<ui::BandGainView*> (get (Panel::dynamicsGainId)); }
         ui::SideGainView* sideBars() const                      { return dynamic_cast<ui::SideGainView*> (get (Panel::stereoGainId)); }
+        ui::PhaseView* losses() const                           { return dynamic_cast<ui::PhaseView*> (get (Panel::phaseLossId)); }
         juce::Component* content() const                        { return editor->getChildComponent (0); }
 
         void click (const juce::String& id)
@@ -507,6 +513,7 @@ PROREF_TEST (windowHasEveryControlNamedAndInPlace)
                             Panel::loadId, Panel::clearId, Panel::trimId, Panel::toneId, Panel::toneOnId, Panel::toneSmoothId,
                             Panel::dynamicsId, Panel::dynamicsOnId, Panel::dynamicsGainId,
                             Panel::stereoId, Panel::stereoOnId, Panel::stereoGainId,
+                            Panel::phaseId, Panel::phaseOnId, Panel::phaseLossId,
                             Panel::matchId, Panel::matchClearId, Panel::latencyModeId };
 
     for (int i = 1; i <= reference::ReferenceLibrary::numSlots; ++i)
@@ -1753,6 +1760,42 @@ PROREF_TEST (stripTextsFitTheirRooms)
         std::printf ("    %-40s %6.1f px of %d\n", line.toRawUTF8(), static_cast<double> (width), Panel::stereoLineRoom);
     }
 
+    // In the same place: that MATCH has to be pressed again.
+    {
+        const auto line = Panel::getPhaseLineText();
+        const auto width = skin.getTextWidth (ui::TextRole::label, line);
+        CHECK (line == "PHASE CHANGED: MATCH AGAIN");
+        CHECK_MSG (width <= static_cast<float> (Panel::stereoLineRoom), line << " is " << width << " px wide, its room " << Panel::stereoLineRoom << " px");
+        std::printf ("    %-40s %6.1f px of %d\n", line.toRawUTF8(), static_cast<double> (width), Panel::stereoLineRoom);
+    }
+
+    // The Phase knob's caption in its cell, and what the meters print of my mix as it arrives:
+    // beside the word CORRELATION, with 60 px to itself.
+    CHECK_MSG (skin.getTextWidth (ui::TextRole::label, "PHASE") <= 104.0f, "PHASE is " << skin.getTextWidth (ui::TextRole::label, "PHASE") << " px wide");
+
+    for (const auto& text : { juce::String ("IN +0.42"), "IN " + minusSign() + "1.00", juce::String ("IN --") })
+    {
+        const auto width = skin.getTextWidth (ui::TextRole::tick, text);
+        CHECK_MSG (width <= 60.0f, text << " is " << width << " px wide");
+        CHECK (skin.getTextWidth (ui::TextRole::menuHeader, "CORRELATION") + width + 12.0f <= 216.0f);
+        std::printf ("    %-28s %6.1f px of 60\n", text.toRawUTF8(), static_cast<double> (width));
+    }
+
+    // The coherence lane's two numbers, in the margin of 38 px they share with the curves' scale;
+    // and what stands at the analyzer's head under the pointer, beside the names of the curves.
+    for (const auto& text : { juce::String ("+1"), minusSign() + "1" })
+        CHECK_MSG (skin.getTextWidth (ui::TextRole::tick, text) <= 26.0f, text << " is " << skin.getTextWidth (ui::TextRole::tick, text) << " px wide");
+
+    {
+        const auto text = "20.0 kHz   GAP " + minusSign() + "12.0 dB   EQ " + minusSign() + "12.0 dB   L/R " + minusSign() + "1.00";
+        const auto width = skin.getTextWidth (ui::TextRole::value, text);
+        const auto names = skin.getTextWidth (ui::TextRole::menuHeader, "MY MIX") + skin.getTextWidth (ui::TextRole::menuHeader, "REFERENCE")
+                         + skin.getTextWidth (ui::TextRole::menuHeader, "EQ") + skin.getTextWidth (ui::TextRole::menuHeader, "BEFORE EQ");
+        static constexpr float plotWidth = 732.0f, marks = 4.0f * 20.0f, gaps = 3.0f * 18.0f, tab = 14.0f, clear = 16.0f;
+        CHECK_MSG (width + names + marks + gaps + tab + clear <= plotWidth, "the figures under the pointer are " << width << " px wide, the names " << names);
+        std::printf ("    %-28s %6.1f px\n", "the figures at the pointer", static_cast<double> (width));
+    }
+
     // What the read-out says while nothing is matched can stand beside a stereo line too (a
     // session can hold dynamics and a stereo match with no EQ): it fits what a line leaves.
     for (const auto* text : { "PLAY YOUR MIX", "59 s OF YOUR MIX READY" })
@@ -2411,14 +2454,15 @@ PROREF_TEST (matchRowAndStereoCellAreWhereTheyBelong)
 PROREF_TEST (stripHasFiveCellsAndFinishIsEmptyRoom)
 {
     // The strip along the foot: a cell for each module, five at a pitch of 158 px from x 28, which
-    // is the whole of the main column (28 + 5 x 158 + 2 = 820). Three of them have their module;
-    // the fourth and the fifth are room, and nothing is painted there.
+    // is the whole of the main column (28 + 5 x 158 + 2 = 820). Four of them have their module; the
+    // fifth is room, and nothing is painted there.
     Window w;
 
     struct Cell { const char* knob; const char* key; const char* under; };
-    static constexpr std::array<Cell, 3> cells { { { Panel::toneId, Panel::toneOnId, Panel::toneSmoothId },
+    static constexpr std::array<Cell, 4> cells { { { Panel::toneId, Panel::toneOnId, Panel::toneSmoothId },
                                                    { Panel::dynamicsId, Panel::dynamicsOnId, Panel::dynamicsGainId },
-                                                   { Panel::stereoId, Panel::stereoOnId, Panel::stereoGainId } } };
+                                                   { Panel::stereoId, Panel::stereoOnId, Panel::stereoGainId },
+                                                   { Panel::phaseId, Panel::phaseOnId, Panel::phaseLossId } } };
 
     std::vector<juce::Rectangle<int>> column, valueBoxes;
 
@@ -2539,7 +2583,7 @@ PROREF_TEST (stripHasFiveCellsAndFinishIsEmptyRoom)
         w.panel()->setCachedComponentImage (nullptr);
     }
 
-    for (const auto* amount : { params::id::toneAmount, params::id::dynamicsAmount, params::id::stereoAmount })
+    for (const auto* amount : { params::id::toneAmount, params::id::dynamicsAmount, params::id::stereoAmount, params::id::phaseAmount })
         w.set (amount, 100.0f);
 
     // A line after each of the first four cells, one pixel wide, as high as the keys and what is
@@ -2578,9 +2622,8 @@ PROREF_TEST (stripHasFiveCellsAndFinishIsEmptyRoom)
         return painted;
     };
 
-    CHECK_MSG (paintedIn (515, 672) == 0, paintedIn (515, 672) << " pixels are painted in the fourth cell, which has no module");
     CHECK_MSG (paintedIn (675, 820) == 0, paintedIn (675, 820) << " pixels are painted in the fifth cell, which has no module");
-    CHECK (paintedIn (28, 197) > 1000);
+    CHECK (paintedIn (28, 197) > 1000 && paintedIn (515, 672) > 1000);
 }
 
 PROREF_TEST (smoothKeyStepsThroughTheFive)
@@ -3856,7 +3899,7 @@ PROREF_TEST (metersRowsKeepToTheirOwnHeight)
             side->peakToShortTerm = -level;
         }
 
-        for (auto* side : { &s.meters.mineStereo, &s.meters.referenceStereo })
+        for (auto* side : { &s.meters.mineStereo, &s.meters.referenceStereo, &s.meters.arriving })
         {
             side->hasCorrelation = true;
             side->correlation = 2.0f * along - 1.0f;
@@ -3919,6 +3962,7 @@ PROREF_TEST (metersRowsKeepToTheirOwnHeight)
             case Meters::correlation:
                 s.meters.mineStereo.correlation = other.meters.mineStereo.correlation;
                 s.meters.referenceStereo.correlation = other.meters.referenceStereo.correlation;
+                s.meters.arriving.correlation = other.meters.arriving.correlation;
                 break;
 
             case Meters::numRows:
@@ -4445,6 +4489,28 @@ PROREF_TEST (metersAskToBeDrawnWhenAMarkerMoves)
     CHECK (asked->since() == 1);
     view.update (snapshot);
     CHECK (asked->since() == 0);
+
+    // My mix as it arrives: the notch and its number come, stand while neither moves, move, and go.
+    snapshot.arriving.hasCorrelation = true;
+    snapshot.arriving.correlation = 0.5f;
+    view.update (snapshot);
+    CHECK (asked->since() == 1);
+    snapshot.arriving.correlation = 0.501f;
+    view.update (snapshot);
+    CHECK (asked->since() == 0);
+
+    // (A pixel to the left, and the number is +0.50 still: the notch alone is reason enough.)
+    const auto notch = view.getArrivingNotch();
+    snapshot.arriving.correlation = 0.496f;
+    view.update (snapshot);
+    CHECK (view.getArrivingReading() == "IN +0.50" && view.getArrivingNotch() == notch.translated (-1, 0));
+    CHECK (asked->since() == 1);
+    snapshot.arriving.correlation = 0.6f;
+    view.update (snapshot);
+    CHECK (asked->since() == 1);
+    snapshot.arriving.hasCorrelation = false;
+    view.update (snapshot);
+    CHECK (asked->since() == 1);
 }
 
 PROREF_TEST (widthsAreMeasuredOnlyWhileTheWindowIsOpen)
@@ -4495,4 +4561,1046 @@ PROREF_TEST (widthsAreMeasuredOnlyWhileTheWindowIsOpen)
 
     for (int b = 0; b < ui::MetersView::numBands; ++b)
         CHECK (! meters->getWidthMarker (b, false).isEmpty());
+}
+
+//==============================================================================
+// The Phase cell, the line that says to match again, and what the meters and the analyzer show of
+// left and right against each other.
+
+namespace
+{
+    using Reading = dsp::StereoMeter::Reading;
+
+    /** A made-up mix that is in order, and the same with its bass upside down in the right channel. */
+    const signals::Stereo& soundMix()
+    {
+        static const auto made = phaselab::mixDown (phaselab::mixParts (rate, 12.0));
+        return made;
+    }
+
+    const signals::Stereo& bassFault()
+    {
+        static const auto made = phaselab::mixDown (phaselab::mixParts (rate, 12.0), -1.0);
+        return made;
+    }
+
+    Reading widthsRead (const std::array<float, 4>& widthsDb)
+    {
+        Reading reading;
+        reading.hasWidth.fill (true);
+        reading.widthDb = widthsDb;
+        return reading;
+    }
+
+    /** What a meter of the test's own reads of all of a signal. */
+    Reading readingOf (const signals::Stereo& signal)
+    {
+        dsp::StereoMeter meter;
+        meter.prepare (rate, true);
+        meter.push (signal.left.data(), signal.right.data(), signal.size(), true);
+        return meter.read();
+    }
+
+    /** "-4.2": how the window prints what a band of this width loses in mono. */
+    juce::String lossText (float widthDb)
+    {
+        const auto loss = 10.0 * std::log10 (1.0 + std::pow (10.0, 0.1 * static_cast<double> (widthDb)));
+        return loss < 0.05 ? juce::String ("0.0") : minusSign() + juce::String (loss, 1);
+    }
+
+    const juce::String lowLatencyReason ("Phase works in Mastering only: it has to look ahead, and Low latency has no delay to look in.");
+}
+
+PROREF_TEST (phaseControlsMoveTheirParametersAndFollowThem)
+{
+    Window w;
+    auto* amount = dynamic_cast<ui::KnobSlider*> (w.get (Panel::phaseId));
+    auto* key = w.button (Panel::phaseOnId);
+    CHECK (amount != nullptr && key != nullptr);
+
+    if (amount == nullptr || key == nullptr)
+        return;
+
+    // As a session opens: 70 %, and off.
+    CHECK_NEAR (amount->getValue(), 70.0, 0.01);
+    CHECK_NEAR (w.value (params::id::phaseAmount), 70.0, 0.01);
+    CHECK (! key->getToggleState() && w.value (params::id::phaseOn) < 0.5f);
+    CHECK (amount->getTextFromValue (70.0) == "70 %");
+    CHECK_NEAR (amount->getMinimum(), 0.0, 0.001);
+    CHECK_NEAR (amount->getMaximum(), 100.0, 0.001);
+
+    // The control moves the parameter.
+    amount->setValue (80.0, juce::sendNotificationSync);
+    CHECK_NEAR (w.value (params::id::phaseAmount), 80.0, 0.01);
+    amount->setValue (amount->getValueFromText ("35"), juce::sendNotificationSync);
+    CHECK_NEAR (w.value (params::id::phaseAmount), 35.0, 0.01);
+    CHECK (amount->getTextFromValue (amount->getValue()) == "35 %");
+    amount->keyPressed (juce::KeyPress (juce::KeyPress::upKey));
+    CHECK_NEAR (w.value (params::id::phaseAmount), 36.0, 0.01);
+    CHECK_NEAR (amount->getDoubleClickReturnValue(), 70.0, 0.01);
+
+    w.click (Panel::phaseOnId);
+    CHECK (key->getToggleState() && w.value (params::id::phaseOn) > 0.5f);
+
+    // And follows it, set from outside.
+    w.set (params::id::phaseAmount, 12.0f);
+    CHECK_NEAR (amount->getValue(), 12.0, 0.01);
+    w.set (params::id::phaseOn, 0.0f);
+    CHECK (! key->getToggleState());
+
+    // No other module's key has moved.
+    CHECK (w.value (params::id::toneOn) > 0.5f && w.value (params::id::dynamicsOn) > 0.5f);
+
+    // What they say of themselves.
+    CHECK (amount->getTitle() == "Phase amount" && key->getTitle() == "Phase on" && w.losses()->getTitle() == "Mono loss per band");
+    CHECK (amount->getTooltip() == "How readily Phase acts. At 100 % a sound is turned over once left and right cancel 3 dB of it, at 70 % 4.6 dB; "
+                                   "lower settings leave more alone, 0 % leaves your mix as it is. What is turned is turned fully: this is not a blend.");
+    CHECK (key->getTooltip() == "Switch the phase correction in and out, without a click and without the timing changing.");
+    CHECK (amount->getHelpText() == amount->getTooltip() && key->getHelpText() == key->getTooltip());
+}
+
+PROREF_TEST (phaseCellIsDimmedInLowLatencyAndSaysWhy)
+{
+    Window w;
+    auto* amount = dynamic_cast<ui::KnobSlider*> (w.get (Panel::phaseId));
+    auto* key = dynamic_cast<ui::KeyButton*> (w.get (Panel::phaseOnId));
+    auto* otherKey = dynamic_cast<ui::KeyButton*> (w.get (Panel::stereoOnId));
+    auto* losses = w.losses();
+    auto* latency = dynamic_cast<ui::Segmented*> (w.get (Panel::latencyModeId));
+    CHECK (amount != nullptr && key != nullptr && otherKey != nullptr && losses != nullptr && latency != nullptr);
+
+    if (amount == nullptr || key == nullptr || otherKey == nullptr || losses == nullptr || latency == nullptr)
+        return;
+
+    const auto knobWords = amount->getTooltip(), keyWords = key->getTooltip(), lossWords = losses->getTooltip();
+    const auto lit = picture (*key);
+
+    // Nothing is matched: the other modules' controls are dimmed, and Phase's are not. It needs
+    // no reference.
+    CHECK_NEAR (w.get (Panel::stereoId)->getAlpha(), 0.45, 0.001);
+
+    const auto isLit = [&]
+    {
+        CHECK_NEAR (amount->getAlpha(), 1.0, 0.001);
+        CHECK_NEAR (losses->getAlpha(), 1.0, 0.001);
+        CHECK (pixelsThatDiffer (picture (*key), lit) == 0);
+        CHECK (amount->getTooltip() == knobWords && key->getTooltip() == keyWords && losses->getTooltip() == lossWords);
+    };
+
+    isLit();
+    CHECK (lossWords == "What each band loses when left and right are added to mono. Low band on the left. Play your mix to see it.");
+
+    // Low latency. The parameter is what counts: the EQ's own thread has not been given its turn.
+    w.processor.getState().getParameter (params::id::latencyMode)->setValueNotifyingHost (1.0f);
+    w.panel()->refreshNow();
+    CHECK_NEAR (amount->getAlpha(), 0.45, 0.001);
+    CHECK_NEAR (losses->getAlpha(), 0.45, 0.001);
+    CHECK (pixelsThatDiffer (picture (*key), lit) > 0);
+    CHECK_MSG (pixelsThatDiffer (picture (*key), picture (*otherKey)) == 0 || otherKey->getToggleState() != key->getToggleState(), "a dimmed key looks another way than its neighbour");
+    CHECK_MSG (amount->getTooltip() == lowLatencyReason, amount->getTooltip());
+    CHECK_MSG (key->getTooltip() == lowLatencyReason, key->getTooltip());
+    CHECK_MSG (losses->getTooltip() == lowLatencyReason, losses->getTooltip());
+    CHECK (amount->getHelpText() == lowLatencyReason && key->getHelpText() == lowLatencyReason && losses->getDescription() == lowLatencyReason);
+
+    // They move their parameters all the same.
+    w.click (Panel::phaseOnId);
+    CHECK (w.value (params::id::phaseOn) > 0.5f && key->getToggleState());
+    amount->setValue (55.0, juce::sendNotificationSync);
+    CHECK_NEAR (w.value (params::id::phaseAmount), 55.0, 0.01);
+    w.click (Panel::phaseOnId);
+    CHECK (w.value (params::id::phaseOn) < 0.5f);
+
+    // And back. (A key that was clicked is down for a tenth of a second, and until it has been
+    // drawn so.)
+    for (int tries = 0; tries < 300 && key->isDown(); ++tries)
+    {
+        picture (*key);
+        pump (10);
+    }
+
+    w.processor.getState().getParameter (params::id::latencyMode)->setValueNotifyingHost (0.0f);
+    w.panel()->refreshNow();
+    isLit();
+
+    // The latency mode's two captions tell of Phase as well.
+    CHECK_MSG (latency->getSegment (0)->getTooltip() == "Linear phase: the EQ and the band split change what they are asked to and nothing else, and Phase can work. "
+                                                        "The plug-in is 256 ms late, which the host makes up for.", latency->getSegment (0)->getTooltip());
+    CHECK_MSG (latency->getSegment (1)->getTooltip() == "Minimum phase: no delay at all, for tracking and mixing. The EQ and the band split shift phase as analogue filters would. "
+                                                        "Phase does not work here.", latency->getSegment (1)->getTooltip());
+}
+
+PROREF_TEST (phaseBarsAreTheMetersOwnSums)
+{
+    // A bar is what the mono sum of its band is short of its two channels, worked out of the
+    // band's side and mid as the meters measure them: read here by the same meter, of signals
+    // whose loss is known.
+    ui::PhaseView view;
+    view.setGlassBounds ({ 10, 10, 52, 54 });
+    CHECK (view.getGlassBounds() == juce::Rectangle<int> (10, 10, 52, 54));
+
+    // The formula, against a sum of its own: a side of `a` and a mid of `b` keep b^2 of a^2 + b^2.
+    for (const auto widthDb : { -90.0f, -30.0f, -12.0f, -3.0f, 0.0f, 2.12f, 9.0f, 30.0f })
+    {
+        const auto side = std::pow (10.0, 0.1 * static_cast<double> (widthDb));
+        CHECK_NEAR (ui::PhaseView::monoLossDb (widthDb), -10.0 * std::log10 (1.0 / (1.0 + side)), 1.0e-4);
+    }
+
+    const auto noiseOf = [] (std::uint32_t seed) { return signals::noise (4 * 48000, seed); };
+    auto same = noiseOf (1), one = noiseOf (2);
+    same.right = same.left;
+    std::fill (one.right.begin(), one.right.end(), 0.0f);
+
+    struct Case { const char* name; signals::Stereo signal; double loss, within; int bar; };
+
+    for (const auto& c : { Case { "both channels the same", same, 0.0, 0.001, 0 }, Case { "one channel", one, 3.01, 0.001, 9 },
+                           Case { "unrelated", noiseOf (3), 3.01, 0.1, 9 } })
+    {
+        view.update (readingOf (c.signal), {}, false, false);
+
+        for (int b = 0; b < ui::PhaseView::numBands; ++b)
+        {
+            CHECK_MSG (std::abs (static_cast<double> (view.getLoss (b)) - c.loss) <= c.within, c.name << ", band " << b + 1 << " loses " << view.getLoss (b) << " dB");
+            const auto bar = view.getBarInGlass (b);
+            CHECK_MSG (bar == (c.bar == 0 ? juce::Rectangle<int>() : juce::Rectangle<int> (6 + 11 * b, 8, 7, c.bar)), c.name << ", band " << b + 1 << ": " << bar.toString());
+            CHECK (view.getTickInGlass (b).isEmpty());
+        }
+    }
+
+    // A side 2.12 dB over its mid: 4.2 dB, 13 px. And a bar is full at 12 dB and over. (The words
+    // take new figures once the last ones have stood their time.)
+    view.update (widthsRead ({ 2.12f, 11.7f, 30.0f, -90.0f }), {}, false, false,
+                 juce::Time::getMillisecondCounter() + ui::PhaseView::wordsStandMs);
+    CHECK_NEAR (view.getLoss (0), 4.2, 0.02);
+    CHECK_MSG (view.getBarInGlass (0) == juce::Rectangle<int> (6, 8, 7, 13), view.getBarInGlass (0).toString());
+    CHECK (view.getBarInGlass (1) == juce::Rectangle<int> (17, 8, 7, 36) && view.getBarInGlass (2) == juce::Rectangle<int> (28, 8, 7, 36));
+    CHECK (view.getBarInGlass (3).isEmpty());
+    CHECK_MSG (view.getTooltip() == "Lost in mono, low to high: " + minusSign() + "4.2, " + minusSign() + "12.0, " + minusSign() + "30.0, 0.0 dB. Phase is off.", view.getTooltip());
+
+    // With a repair: the bars are what is left behind it, and the ticks where the mix arrived. A
+    // band with nothing to read has neither, and is two dashes.
+    auto arriving = widthsRead ({ 2.12f, -7.0f, -11.5f, -16.0f }), after = widthsRead ({ -8.3f, -9.0f, -11.5f, -16.0f });
+    arriving.hasWidth[3] = after.hasWidth[3] = false;
+    view.update (arriving, after, false, true);
+    CHECK_NEAR (view.getLoss (0), 0.6, 0.02);
+    CHECK_NEAR (view.getTickLoss (0), 4.2, 0.02);
+    CHECK (view.getBarInGlass (0) == juce::Rectangle<int> (6, 8, 7, 2));
+    CHECK_MSG (view.getTickInGlass (0) == juce::Rectangle<int> (5, 8 + 13 - 2, 9, 2), view.getTickInGlass (0).toString());
+    CHECK (view.getBarInGlass (3).isEmpty() && view.getTickInGlass (3).isEmpty());
+    CHECK_MSG (view.getTooltip() == "Lost in mono, low to high: " + lossText (2.12f) + ", " + lossText (-7.0f) + ", " + lossText (-11.5f) + ", -- dB arriving; "
+                                    + lossText (-8.3f) + ", " + lossText (-9.0f) + ", " + lossText (-11.5f) + ", -- dB after Phase.", view.getTooltip());
+
+    // In Low latency there is no repair to show, whatever the key says.
+    view.update (arriving, after, true, true);
+    CHECK_NEAR (view.getLoss (0), 4.2, 0.02);
+    CHECK (view.getTickInGlass (0).isEmpty());
+    CHECK_MSG (view.getTooltip() == "Lost in mono, low to high: " + lossText (2.12f) + ", " + lossText (-7.0f) + ", " + lossText (-11.5f) + ", -- dB. " + lowLatencyReason, view.getTooltip());
+}
+
+PROREF_TEST (phaseFiguresStandLongEnoughToBeRead)
+{
+    // Over music some figure moves at nearly every look. A tooltip comes up only once its words have
+    // stood for 600 ms, and the window that shows it looks about every 123 ms: words renewed at
+    // every change would never be seen. The bars follow at every look all the same.
+    using View = ui::PhaseView;
+    CHECK (View::wordsStandMs >= 600 + 2 * 123);
+
+    View view;
+    constexpr int lookEveryMs = 33;
+    auto now = juce::Time::getMillisecondCounter() + View::wordsStandMs;
+
+    const auto readingAt = [] (int look)
+    {
+        return widthsRead ({ 2.0f + 0.1f * static_cast<float> (look % 40), -6.0f, -9.0f, -12.0f });
+    };
+
+    view.update (readingAt (0), readingAt (0), false, true, now);
+    auto words = view.getTooltip();
+    auto since = now;
+    auto renewals = 0;
+
+    for (int look = 1; look <= 900; ++look)     // half a minute
+    {
+        now += lookEveryMs;
+        const auto reading = readingAt (look);
+        view.update (reading, reading, false, true, now);
+        CHECK_NEAR (view.getLoss (0), static_cast<double> (View::monoLossDb (reading.widthDb[0])), 1.0e-6);
+
+        if (view.getTooltip() == words)
+            continue;
+
+        CHECK_MSG (now - since >= View::wordsStandMs, "the words stood for " << now - since << " ms");
+        CHECK_MSG (now - since <= View::wordsStandMs + 2 * lookEveryMs, "new figures waited for " << now - since << " ms");
+        words = view.getTooltip();
+        since = now;
+        ++renewals;
+        CHECK_MSG (words == View::tooltipFor (reading, reading, false, true), words);
+        CHECK (view.getDescription() == words);
+    }
+
+    CHECK_MSG (renewals >= 18 && renewals <= 20, renewals << " times new figures");
+
+    // Another sentence does not wait: the key, the mode, and nothing to read any more.
+    const auto last = readingAt (17);
+
+    for (const auto& state : { std::array<bool, 3> { false, false, true }, std::array<bool, 3> { true, false, true },
+                               std::array<bool, 3> { true, true, true }, std::array<bool, 3> { false, true, true },
+                               std::array<bool, 3> { false, true, false }, std::array<bool, 3> { false, false, true } })
+    {
+        now += lookEveryMs;
+        const auto reading = state[2] ? last : View::Reading {};
+        view.update (reading, reading, state[0], state[1], now);
+        CHECK_MSG (view.getTooltip() == View::tooltipFor (reading, reading, state[0], state[1]), view.getTooltip());
+    }
+}
+
+PROREF_TEST (phaseBarsAreDrawnWhereTheySay)
+{
+    // Pictures of the glass: a lit bar is far brighter than its track, hangs from the top of it and
+    // ends where it says; the tick is there, on the glass's own pixels, and nothing is painted past
+    // the glass but its rim.
+    ui::PhaseView view;
+    view.setGlassBounds ({ 10, 10, 52, 54 });
+    const auto resting = picture (view);
+    view.update (widthsRead ({ 2.12f, 30.0f, -90.0f, -3.0f }), {}, false, false);
+    const auto lit = picture (view);
+    const juce::Rectangle<int> glass (ember::keyMargin, ember::keyMargin, 52, 54);
+    const auto at = [&glass] (const juce::Image& image, int x, int y) { return brightnessOf (image.getPixelAt (glass.getX() + x, glass.getY() + y)); };
+
+    for (int b = 0; b < ui::PhaseView::numBands; ++b)
+    {
+        const auto bar = view.getBarInGlass (b);
+        const auto x = 6 + 11 * b + 3;
+
+        if (bar.isEmpty())
+        {
+            CHECK_MSG (at (lit, x, 14) <= at (resting, x, 14) + 0.05f, "band " << b + 1 << " loses nothing and is lit");
+            continue;
+        }
+
+        CHECK_MSG (at (lit, x, bar.getY() + 1) > at (resting, x, bar.getY() + 1) + 0.5f, "band " << b + 1 << " is not lit at its top");
+        CHECK_MSG (at (lit, x, bar.getBottom() - 1) > at (resting, x, bar.getBottom() - 1) + 0.4f, "band " << b + 1 << " is not lit at its end");
+
+        if (bar.getHeight() < 36)
+            CHECK_MSG (at (lit, x, bar.getBottom() + 5) < at (resting, x, bar.getBottom() + 5) + 0.15f, "band " << b + 1 << " is lit past its end");
+    }
+
+    CHECK_MSG (changedOutside (resting, lit, glass.reduced (2, 0)) == 0, changedOutside (resting, lit, glass.reduced (2, 0)) << " pixels changed outside the bars' part of the glass");
+
+    // The faint line at 3 dB, across an empty track.
+    CHECK (at (resting, 9, 17) > at (resting, 9, 16) && at (resting, 9, 17) > at (resting, 9, 18));
+
+    // The tick, over an otherwise dark track.
+    view.update (widthsRead ({ 2.12f, -90.0f, -90.0f, -90.0f }), widthsRead ({ -90.0f, -90.0f, -90.0f, -90.0f }), false, true);
+    const auto ticked = picture (view);
+
+    for (const auto x : { 5, 9, 13 })
+        for (const auto y : { 19, 20 })
+            CHECK_MSG (ticked.getPixelAt (glass.getX() + x, glass.getY() + y) == ember::col::screenSoft, "the tick at " << x << ", " << y);
+
+    CHECK (at (ticked, 9, 18) < 0.5f && at (ticked, 9, 21) < 0.5f && at (ticked, 4, 19) < 0.5f);
+    CHECK (changedOutside (resting, ticked, glass.reduced (2, 0)) == 0);
+}
+
+PROREF_TEST (phaseTicksStandWhereTheMixArrived)
+{
+    // A mix whose bass is upside down, in Mastering with the Phase key on at 100 %, from the first
+    // sample on. Beside it a module and a meter of the test's own are given the same audio.
+    Window w;
+    w.set (params::id::phaseAmount, 100.0f);
+    w.set (params::id::phaseOn, 1.0f);
+    auto* losses = w.losses();
+    CHECK (losses != nullptr);
+
+    if (losses == nullptr)
+        return;
+
+    constexpr int fed = 5 * 48000 / 512 * 512;
+    const auto input = part (bassFault(), 0.0, static_cast<double> (fed) / rate);
+    w.playAndLook (input);
+
+    signals::Stereo repaired;
+    {
+        const juce::ScopedNoDenormals noDenormals;
+        dsp::PhaseAlign module;
+        module.prepare (rate, 512);
+        module.setOn (true);
+        module.setAmount (1.0f);
+        repaired = phaselab::play (module, input);
+    }
+
+    // (Both as late as the plug-in plays them: a meter reads the last three seconds it was given.)
+    const auto asLate = [] (const signals::Stereo& s)
+    {
+        signals::Stereo late;
+        late.left.assign (6144, 0.0f);
+        late.right.assign (6144, 0.0f);
+        late.left.insert (late.left.end(), s.left.begin(), s.left.end() - 6144);
+        late.right.insert (late.right.end(), s.right.begin(), s.right.end() - 6144);
+        return late;
+    };
+
+    const auto after = readingOf (asLate (repaired)), arriving = readingOf (asLate (input));
+
+    for (int b = 0; b < ui::PhaseView::numBands; ++b)
+    {
+        const auto n = static_cast<size_t> (b);
+        CHECK (after.hasWidth[n] && arriving.hasWidth[n]);
+        CHECK_MSG (std::abs (losses->getLoss (b) - ui::PhaseView::monoLossDb (after.widthDb[n])) <= 0.02f,
+                   "band " << b + 1 << " loses " << losses->getLoss (b) << " dB after Phase, and by itself " << ui::PhaseView::monoLossDb (after.widthDb[n]));
+        CHECK_MSG (std::abs (losses->getTickLoss (b) - ui::PhaseView::monoLossDb (arriving.widthDb[n])) <= 0.02f,
+                   "band " << b + 1 << " loses " << losses->getTickLoss (b) << " dB arriving, and by itself " << ui::PhaseView::monoLossDb (arriving.widthDb[n]));
+        CHECK (! losses->getTickInGlass (b).isEmpty());
+    }
+
+    const auto shorter = losses->getTickLoss (0) - losses->getLoss (0);
+    CHECK_MSG (shorter >= 3.0f, "the low band loses " << losses->getLoss (0) << " dB where " << losses->getTickLoss (0) << " arrive");
+    std::printf ("    the bass upside down: %.1f dB lost arriving, %.1f dB after Phase\n", static_cast<double> (losses->getTickLoss (0)), static_cast<double> (losses->getLoss (0)));
+
+    const auto meters = [&w] { return w.processor.getAnalysis().getMeters(); };
+    const auto isTheMixAsItArrives = [&] (const char* when)
+    {
+        for (int b = 0; b < ui::PhaseView::numBands; ++b)
+        {
+            const auto n = static_cast<size_t> (b);
+            CHECK_MSG (std::abs (losses->getLoss (b) - ui::PhaseView::monoLossDb (meters().arriving.widthDb[n])) < 1.0e-4f, when << ", band " << b + 1);
+            CHECK_MSG (losses->getTickInGlass (b).isEmpty(), when << ", band " << b + 1 << " has a tick");
+        }
+
+        CHECK_MSG (losses->getLoss (0) > 3.0f, when << ": the low band loses " << losses->getLoss (0) << " dB");
+    };
+
+    // Bypassed, nothing is repaired: once the meters have heard no more of the repair, every bar
+    // ends on its tick.
+    w.set (params::id::bypass, 1.0f);
+    w.playAndLook (part (bassFault(), 5.0, 4.0));
+
+    for (int b = 0; b < ui::PhaseView::numBands; ++b)
+        CHECK_MSG (losses->getBarInGlass (b).getHeight() == losses->getTickInGlass (b).getBottom() - 8,
+                   "bypassed, band " << b + 1 << ": the bar " << losses->getBarInGlass (b).toString() << ", the tick " << losses->getTickInGlass (b).toString());
+
+    CHECK (losses->getLoss (0) > 3.0f);
+    w.set (params::id::bypass, 0.0f);
+
+    // The key off: no tick, and the bars are my mix as it arrives.
+    w.set (params::id::phaseOn, 0.0f);
+    w.playAndLook (part (bassFault(), 4.0, 4.0));
+    isTheMixAsItArrives ("the key off");
+
+    // Low latency, the key on again: the same.
+    w.set (params::id::phaseOn, 1.0f);
+    w.set (params::id::latencyMode, 1.0f);
+    w.processor.getTone().update();
+    w.playAndLook (part (bassFault(), 4.0, 4.0));
+    isTheMixAsItArrives ("Low latency");
+}
+
+PROREF_TEST (phaseBarsGoDarkWhenTheHostStopsCalling)
+{
+    Window w;
+    auto* losses = w.losses();
+    CHECK (losses != nullptr);
+
+    if (losses == nullptr)
+        return;
+
+    const auto lit = [&losses]
+    {
+        for (int b = 0; b < ui::PhaseView::numBands; ++b)
+            if (losses->getLoss (b) >= 0.0f)
+                return true;
+
+        return false;
+    };
+
+    // A quarter of a second after the last block the window saw: a look that ends before that
+    // finds the bars lit, one that begins after it finds them dark, whatever this machine is
+    // kept busy with on the way.
+    static constexpr juce::uint32 quarterSecond = 250;
+    CHECK (! lit());
+    w.feed (part (bassFault(), 0.0, 1.0));
+    const auto before = juce::Time::getMillisecondCounter();
+    w.panel()->refreshNow();
+    const auto seen = juce::Time::getMillisecondCounter();
+    CHECK (lit() && losses->getLoss (0) > 3.0f);
+
+    for (int tries = 0; tries < 1500 && lit(); ++tries)
+    {
+        pump (4);
+        const auto begun = juce::Time::getMillisecondCounter();
+        w.panel()->refreshNow();
+        CHECK_MSG (! lit() || begun - seen <= quarterSecond, "the host has stopped, and the bars are lit after " << begun - seen << " ms");
+    }
+
+    const auto darkAfter = juce::Time::getMillisecondCounter() - before;
+    CHECK_MSG (! lit() && darkAfter >= quarterSecond, "the bars were dark " << darkAfter << " ms after the last block");
+    CHECK (losses->getTooltip().endsWith ("Play your mix to see it."));
+    std::printf ("    the host stops: the bars are dark after %d ms\n", static_cast<int> (darkAfter));
+
+    // What the meters read is what it was: it is the window that let go of it. With the first
+    // block the host plays the bars are back.
+    CHECK (w.processor.getAnalysis().getMeters().arriving.hasWidth[0]);
+    w.playAndLook (part (bassFault(), 1.0, 0.02));
+    CHECK (lit());
+}
+
+PROREF_TEST (phaseBarsAskToBeDrawnWhenWhatIsSeenChanges)
+{
+    ui::PhaseView view;
+    view.setGlassBounds ({ 10, 10, 52, 54 });
+    view.setVisible (true);
+    auto* asked = new AskedToDraw();
+    view.setCachedComponentImage (asked);       // the view owns it
+    asked->since();
+
+    /** The view as a window paints it: all of it, so that the bars count as drawn. */
+    const auto draw = [&view]
+    {
+        juce::Image image (juce::Image::ARGB, view.getWidth(), view.getHeight(), true);
+        juce::Graphics g (image);
+        view.paint (g);
+    };
+
+    const auto bars = view.getBarsBounds() - view.getPosition();
+    CHECK (bars == juce::Rectangle<int> (ember::keyMargin + 2, ember::keyMargin, 48, 54));
+    draw();
+
+    // Nothing to read, and still nothing.
+    view.update ({}, {}, false, false);
+    CHECK (asked->since() == 0);
+
+    // A reading comes, even one of nothing lost (the number comes with it), and stands.
+    auto reading = widthsRead ({ -90.0f, -90.0f, -90.0f, -90.0f });
+    view.update (reading, {}, false, false);
+    CHECK (asked->since() == 1 && ! asked->whole && asked->last == bars);
+    draw();
+    view.update (reading, {}, false, false);
+    CHECK (asked->since() == 0);
+
+    // By less than a tenth of a dB, over and over: only when it has come to a tenth in all.
+    reading.widthDb[1] = 0.0f;                  // 3.01 dB lost
+    view.update (reading, {}, false, false);
+    CHECK (asked->since() == 1);
+    draw();
+    reading.widthDb[1] = 0.12f;                 // 3.07
+    view.update (reading, {}, false, false);
+    CHECK (asked->since() == 0);
+    reading.widthDb[1] = 0.24f;                 // 3.13
+    view.update (reading, {}, false, false);
+    CHECK (asked->since() == 1 && asked->last == bars);
+    draw();
+
+    // The repair in: the ticks come. A tick that moves, and the bar not. The repair out: they go.
+    view.update (reading, reading, false, true);
+    CHECK (asked->since() == 1);
+    draw();
+    auto arriving = reading;
+    arriving.widthDb[2] = -3.0f;
+    view.update (arriving, reading, false, true);
+    CHECK (asked->since() == 1);
+    draw();
+    view.update (reading, reading, false, false);
+    CHECK (asked->since() == 1);
+    draw();
+
+    // And dark.
+    view.update ({}, {}, false, false);
+    CHECK (asked->since() == 1);
+}
+
+PROREF_TEST (metersShowTheCorrelationAsTheMixArrives)
+{
+    using Meters = ui::MetersView;
+    const auto minus = minusSign();
+
+    // The view by itself: the number at the right end of the caption's line, and a notch 3 px wide
+    // and 4 high over A's bar, where A's marker would stand.
+    {
+        ui::Skin skin;
+        Meters view (skin);
+        view.setBounds (0, 0, 256, 436);
+        CHECK (view.getDescription() == "Loudness, range, true peak, width and correlation of your mix and of the reference, and the correlation of your mix as it arrives.");
+        CHECK (view.getArrivingReading() == "IN --" && view.getArrivingNotch().isEmpty());
+        const auto nothing = picture (view);
+
+        view.setVisible (true);
+        auto* asked = new AskedToDraw();
+        view.setCachedComponentImage (asked);
+        engine::MeterSnapshot snapshot;
+        snapshot.arriving.hasCorrelation = true;
+
+        struct Case { float correlation; juce::String text; int offset; };
+
+        for (const auto& c : { Case { 1.0f, "IN +1.00", 161 }, Case { -1.0f, "IN " + minus + "1.00", 0 }, Case { 0.0f, "IN 0.00", 81 }, Case { 0.42f, "IN +0.42", 114 } })
+        {
+            snapshot.arriving.correlation = c.correlation;
+            asked->since();
+            view.update (snapshot);
+            CHECK (asked->since() == 1);
+            CHECK_MSG (view.getArrivingReading() == c.text, view.getArrivingReading());
+            CHECK_MSG (view.getArrivingNotch() == juce::Rectangle<int> (20 + c.offset, 363, 3, 4), c.text << ": " << view.getArrivingNotch().toString());
+            CHECK (view.getCorrelationMarker (false).isEmpty());
+            view.update (snapshot);
+            CHECK (asked->since() == 0);
+        }
+
+        view.setCachedComponentImage (nullptr);
+        const auto read = picture (view);
+        const auto notch = view.getArrivingNotch();
+        const auto row = view.getRowBounds (Meters::correlation);
+        CHECK (brightnessOf (read.getPixelAt (notch.getCentreX(), notch.getCentreY())) > brightnessOf (nothing.getPixelAt (notch.getCentreX(), notch.getCentreY())) + 0.3f);
+
+        // Nothing but the notch and the number: the last 60 px before the row's free end.
+        auto elsewhere = 0;
+
+        for (int y = 0; y < read.getHeight(); ++y)
+            for (int x = 0; x < read.getWidth(); ++x)
+                if (read.getPixelAt (x, y) != nothing.getPixelAt (x, y) && ! notch.contains (x, y)
+                    && ! juce::Rectangle<int> (row.getRight() - 16 - 60, row.getY() + 2, 61, 20).contains (x, y))
+                    ++elsewhere;
+
+        CHECK_MSG (elsewhere == 0, elsewhere << " pixels outside the notch and the number differ");
+    }
+
+    // And measured, through the plug-in. With nothing at work in it, what arrives is what leaves.
+    const auto steady = [] (double right)
+    {
+        auto s = signals::noise (3 * 48000, 4);
+
+        for (size_t n = 0; n < s.left.size(); ++n)
+            s.right[n] = static_cast<float> (right) * s.left[n];
+
+        return s;
+    };
+
+    struct Case { const char* name; signals::Stereo signal; float wanted, within; };
+
+    for (const auto& c : { Case { "the same", steady (1.0), 1.0f, 0.001f }, Case { "upside down", steady (-1.0), -1.0f, 0.001f },
+                           Case { "unrelated", signals::noise (3 * 48000, 5), 0.0f, 0.02f } })
+    {
+        Window w;
+        w.playAndLook (c.signal);
+        const auto meters = w.processor.getAnalysis().getMeters();
+        CHECK_MSG (meters.arriving.hasCorrelation && std::abs (meters.arriving.correlation - c.wanted) <= c.within, c.name << " reads " << meters.arriving.correlation);
+        CHECK_MSG (std::abs (meters.arriving.correlation - meters.mineStereo.correlation) <= 0.02f,
+                   c.name << ": " << meters.arriving.correlation << " arrives, " << meters.mineStereo.correlation << " leaves");
+        CHECK (w.meters()->getArrivingReading() == "IN " + ui::formatSigned (meters.arriving.correlation, 2));
+
+        // Silence has no reading.
+        signals::Stereo silence;
+        silence.left.assign (48000, 0.0f);
+        silence.right.assign (48000, 0.0f);
+        w.playAndLook (silence);
+        CHECK (w.meters()->getArrivingReading() == "IN --" && w.meters()->getArrivingNotch().isEmpty());
+    }
+
+    // A bass upside down with Phase at work: my mix leaves better than it arrives, and A's marker
+    // stands to the right of the notch.
+    Window w;
+    w.set (params::id::phaseAmount, 100.0f);
+    w.set (params::id::phaseOn, 1.0f);
+    w.playAndLook (part (bassFault(), 0.0, 6.0));
+    const auto meters = w.processor.getAnalysis().getMeters();
+    CHECK_MSG (meters.mineStereo.correlation > meters.arriving.correlation + 0.4f,
+               meters.arriving.correlation << " arrives, " << meters.mineStereo.correlation << " leaves");
+    CHECK_MSG (w.meters()->getCorrelationMarker (false).getX() > w.meters()->getArrivingNotch().getRight(),
+               "the notch " << w.meters()->getArrivingNotch().toString() << ", A's marker " << w.meters()->getCorrelationMarker (false).toString());
+    std::printf ("    the bass upside down, Phase on: %+.2f arrives, %+.2f leaves\n", static_cast<double> (meters.arriving.correlation), static_cast<double> (meters.mineStereo.correlation));
+}
+
+PROREF_TEST (windowSaysWhenPhaseChangedSinceTheMatch)
+{
+    Window w;
+    const juce::String again ("PHASE CHANGED: MATCH AGAIN"), held ("STEREO: HELD MONO-SAFE");
+    const auto shows = [&w] (const juce::String& phaseLine, const juce::String& stereoLine, const char* when)
+    {
+        w.panel()->refreshNow();
+        CHECK_MSG (w.panel()->getPhaseLine() == phaseLine, when << ": the phase line is '" << w.panel()->getPhaseLine() << "'");
+        CHECK_MSG (w.panel()->getStereoLine() == stereoLine, when << ": the stereo line is '" << w.panel()->getStereoLine() << "'");
+    };
+
+    shows ({}, {}, "nothing matched");
+    w.set (params::id::phaseOn, 1.0f);
+    shows ({}, {}, "nothing matched, Phase on");
+    w.set (params::id::phaseOn, 0.0f);
+
+    // MATCH with the Phase key off, and a stereo line that has something to say.
+    matchStereo (w);
+    const auto asked = stereoBand (Reason::matched, 1.0f, 1.0f);
+    const auto answer = stereoAnswer ({ stereoBand (Reason::matched, -1.0f, -1.0f), asked, asked, stereoBand (Reason::ceiling, 2.9f, 5.8f, -6.0f) });
+    giveStereo (w, answer);
+    shows ({}, held, "matched");
+    const auto roomBeside = w.panel()->getMatchReadoutRoom();
+
+    // The key on: another setting than the match was made for. The Amount at nothing is none.
+    w.set (params::id::phaseOn, 1.0f);
+    shows (again, {}, "the key on");
+    CHECK_NEAR (w.panel()->getMatchReadoutRoom(), roomBeside, 0.01);
+
+    // Painted at the glass's right end: another picture than the stereo line's there, and the same
+    // one in the rest of the glass.
+    {
+        const auto glass = [&w] { return picture (*w.panel()).getClippedImage (Panel::getMatchReadoutBounds()); };
+        w.panel()->refreshNow();
+        const auto withPhase = glass();
+        w.set (params::id::phaseOn, 0.0f);
+        w.panel()->refreshNow();
+        const auto withStereo = glass();
+        w.set (params::id::phaseOn, 1.0f);
+        const auto room = withPhase.getBounds().withTrimmedRight (12).removeFromRight (Panel::stereoLineRoom);
+        CHECK (pixelsThatDiffer (withPhase, withStereo) > 300);
+        CHECK_MSG (changedOutside (withPhase, withStereo, room) == 0, changedOutside (withPhase, withStereo, room) << " pixels beside the line's room differ");
+    }
+
+    w.set (params::id::phaseAmount, 0.0f);
+    shows ({}, held, "the key on, the Amount at 0 %");
+    w.set (params::id::phaseAmount, 55.0f);
+    shows (again, {}, "the Amount moved");
+    w.set (params::id::phaseOn, 0.0f);
+    shows ({}, held, "the key off again");
+
+    // Low latency has no Phase, and the line belongs to the modules the match is played by.
+    w.set (params::id::phaseOn, 1.0f);
+    shows (again, {}, "the key on once more");
+    w.set (params::id::latencyMode, 1.0f);
+    shows ({}, held, "Low latency");
+    w.set (params::id::latencyMode, 0.0f);
+    shows (again, {}, "Mastering again");
+    w.set (params::id::dynamicsOn, 0.0f);
+    shows (again, {}, "Dynamics off");
+    w.set (params::id::stereoOn, 0.0f);
+    shows ({}, held, "Dynamics and Stereo off");
+    w.set (params::id::stereoOn, 1.0f);
+    shows (again, {}, "Stereo on");
+
+    // A press of MATCH: no line while it is being solved (that thread is stopped here, so that the
+    // moment lasts until this test ends it), and none after.
+    w.set (params::id::dynamicsOn, 1.0f);
+    w.processor.getDynamics().shutdown();
+    w.click (Panel::matchId);
+    w.panel()->refreshNow();
+    CHECK (w.processor.getDynamics().getView().solving && w.panel()->getPhaseLine().isEmpty());
+    w.processor.getDynamics().update();
+    w.panel()->refreshNow();
+    CHECK (w.processor.getDynamics().getView().matched && ! w.processor.getDynamics().getView().solving);
+    CHECK_MSG (w.panel()->getPhaseLine().isEmpty(), "matched with Phase on, and the line says '" << w.panel()->getPhaseLine() << "'");
+
+    // The setting moved again; and a note has the glass to itself.
+    w.set (params::id::phaseAmount, 90.0f);
+    w.panel()->refreshNow();
+    CHECK (w.panel()->getPhaseLine() == again);
+    w.click (Panel::clearId);
+    w.click (Panel::matchId);
+    w.panel()->refreshNow();
+    CHECK_MSG (w.panel()->isMatchReadoutANote(), "the read-out says '" << w.panel()->getMatchReadout() << "'");
+    CHECK (w.panel()->getPhaseLine().isEmpty() && w.panel()->getStereoLine().isEmpty());
+
+    // CLEAR MATCH: nothing to match again.
+    w.click (Panel::matchClearId);
+    CHECK (w.panel()->getPhaseLine().isEmpty());
+}
+
+//==============================================================================
+// The coherence lane.
+
+namespace
+{
+    /** How left and right agree, the same at every frequency. */
+    dsp::CoherenceReading agreementOf (float agreement, float weight = 1.0f)
+    {
+        dsp::CoherenceReading reading;
+        reading.valid = true;
+        reading.agreement.fill (agreement);
+        reading.weight.fill (weight);
+        return reading;
+    }
+}
+
+PROREF_TEST (coherenceLaneShowsHowTheChannelsAgree)
+{
+    ui::Skin skin;
+    ui::AnalyzerView view (skin);
+    view.setBounds (28, 110, 792, 220);
+
+    // 28 px along the foot of the glass, as wide as the plot over it and on its frequency axis,
+    // 6 px under it, with the axis's numbers under both.
+    auto& lane = view.getCoherenceLane();
+    CHECK_MSG (lane.getBounds() == juce::Rectangle<int> (42, 166, 732, 28), lane.getBounds().toString());
+    CHECK (juce::roundToInt (view.xOfFrequency (20.0)) == lane.getX() && juce::roundToInt (view.xOfFrequency (20000.0)) == lane.getRight());
+    CHECK (view.getRegionHandle (true).getBottom() == lane.getY() - 6);
+    CHECK (lane.isVisible() && lane.getTitle() == "Coherence" && lane.getDescription().isNotEmpty());
+
+    auto* tooltip = dynamic_cast<juce::TooltipClient*> (&lane);
+    CHECK (tooltip != nullptr);
+
+    if (tooltip != nullptr)
+        for (const auto* word : { "the same", "nothing in common", "upside down", "lost in mono", "White is your mix, after Phase", "the reference", "Quiet sounds fade" })
+            CHECK_MSG (tooltip->getTooltip().contains (word), "the tooltip does not say '" << word << "'");
+
+    CHECK (view.yOfCoherence (1.0f) < view.yOfCoherence (0.0f) && view.yOfCoherence (0.0f) < view.yOfCoherence (-1.0f));
+    CHECK (lane.getBounds().toFloat().contains (100.0f, view.yOfCoherence (1.0f)) && lane.getBounds().toFloat().contains (100.0f, view.yOfCoherence (-1.0f)));
+
+    const auto empty = picture (view);
+    engine::SpectrumSnapshot snapshot;
+    snapshot.mineLive.fill (dsp::LiveTrace::floorDb);
+    snapshot.referenceLive.fill (dsp::LiveTrace::floorDb);
+
+    // (Between the lines of the frequency axis, and clear of the lane's name at its right end.)
+    static constexpr int column = 300;
+
+    const auto shownWith = [&] (const dsp::CoherenceReading& mine, const dsp::CoherenceReading& theirs = {})
+    {
+        snapshot.mineCoherence = mine;
+        snapshot.referenceCoherence = theirs;
+        view.update (snapshot);
+        return picture (view);
+    };
+
+    const auto litAt = [&] (const juce::Image& image, float agreement)
+    {
+        const auto y = static_cast<int> (std::floor (view.yOfCoherence (agreement)));
+        return brightnessOf (image.getPixelAt (column, y)) - brightnessOf (empty.getPixelAt (column, y));
+    };
+
+    // +1 along the top, 0 on the middle line, -1 along the bottom: a line there and nowhere else.
+    for (const auto agreement : { 1.0f, 0.5f, -0.6f, -1.0f })
+    {
+        const auto image = shownWith (agreementOf (agreement));
+        CHECK_MSG (litAt (image, agreement) > 0.4f, agreement << " is not drawn in its place");
+        CHECK_MSG (litAt (image, agreement > 0.0f ? -0.8f : 0.8f) < 0.05f, agreement << " is drawn on the other side");
+        CHECK_MSG (changedOutside (empty, image, lane.getBounds()) == 0, changedOutside (empty, image, lane.getBounds()) << " pixels changed outside the lane");
+
+        // What lies under the middle line is filled, in the warm colour that warns; over it nothing is.
+        const auto half = image.getPixelAt (column, static_cast<int> (std::floor (view.yOfCoherence (0.5f * agreement))));
+        const auto filled = half.getRed() > half.getBlue() + 40;
+        CHECK_MSG (filled == (agreement < 0.0f), agreement << ": between the line and the middle it is " << half.toString());
+    }
+
+    // A quiet sound's line is faint, and one too quiet to read is not there.
+    const auto full = litAt (shownWith (agreementOf (0.5f, 1.0f)), 0.5f), faint = litAt (shownWith (agreementOf (0.5f, 0.25f)), 0.5f);
+    CHECK_MSG (faint > 0.05f && faint < 0.5f * full, "the line is lit by " << full << ", and a quarter of it by " << faint);
+    CHECK (pixelsThatDiffer (shownWith (agreementOf (0.5f, 0.0f)), empty) == 0);
+    CHECK (pixelsThatDiffer (shownWith ({}), empty) == 0);
+
+    float agreement = 0.0f, weight = 0.0f;
+    CHECK (! view.getCoherenceAt (100.0, false, agreement, weight));
+
+    // By frequency: the bass upside down, the rest not.
+    auto split = agreementOf (0.9f);
+
+    for (int i = 0; i < dsp::gridPoints && dsp::gridFrequency (i) < 150.0; ++i)
+        split.agreement[static_cast<size_t> (i)] = -0.9f;
+
+    shownWith (split);
+    CHECK (view.getCoherenceAt (60.0, false, agreement, weight) && std::abs (agreement + 0.9f) < 0.001f);
+    CHECK (view.getCoherenceAt (1000.0, false, agreement, weight) && std::abs (agreement - 0.9f) < 0.001f);
+
+    // The reference's: only while there is a reference, in its own colour, and dim while it is
+    // stopped. My mix's line lies over it.
+    CHECK (pixelsThatDiffer (shownWith ({}, agreementOf (0.5f)), empty) == 0);
+    CHECK (! view.getCoherenceAt (100.0, true, agreement, weight));
+
+    reference::Profile profile;
+    profile.valid = true;
+    profile.mean.fill (1.0e-9f);
+    profile.low = profile.high = profile.mean;
+    view.setReference (profile);
+    const auto referenceAlone = shownWith ({});
+    const auto y = static_cast<int> (std::floor (view.yOfCoherence (0.5f)));
+    const auto stopped = shownWith ({}, agreementOf (0.5f)).getPixelAt (column, y);
+    snapshot.referencePlaying = true;
+    const auto playing = shownWith ({}, agreementOf (0.5f)).getPixelAt (column, y);
+    CHECK (view.getCoherenceAt (100.0, true, agreement, weight) && std::abs (agreement - 0.5f) < 0.001f);
+    CHECK_MSG (playing.getRed() > playing.getBlue() + 60 && playing.getRed() > 120, "the reference's line is " << playing.toString());
+    CHECK_MSG (brightnessOf (stopped) < 0.75f * brightnessOf (playing) && brightnessOf (stopped) > brightnessOf (referenceAlone.getPixelAt (column, y)) + 0.1f,
+               "the reference's line is " << stopped.toString() << " stopped and " << playing.toString() << " playing");
+    const auto both = shownWith (agreementOf (0.5f), agreementOf (0.5f)).getPixelAt (column, y);
+    CHECK_MSG (both.getBlue() > playing.getBlue() + 60, "over the reference's line mine is " << both.toString());
+}
+
+PROREF_TEST (coherenceLaneAsksToBeDrawnWhenItChanges)
+{
+    ui::Skin skin;
+    ui::AnalyzerView view (skin);
+    view.setBounds (28, 110, 792, 220);
+    view.setVisible (true);
+    auto* asked = new AskedToDraw();
+    view.setCachedComponentImage (asked);
+
+    engine::SpectrumSnapshot snapshot;
+    view.update (snapshot);
+    asked->since();
+    view.update (snapshot);
+    CHECK (asked->since() == 0);
+
+    for (auto* reading : { &snapshot.mineCoherence, &snapshot.referenceCoherence })
+    {
+        *reading = agreementOf (0.5f);
+        view.update (snapshot);
+        CHECK (asked->since() >= 1);
+        view.update (snapshot);
+        CHECK (asked->since() == 0);
+        reading->agreement[100] = 0.4f;
+        view.update (snapshot);
+        CHECK (asked->since() >= 1);
+    }
+}
+
+PROREF_TEST (coherenceLaneKeepsItsNameReadable)
+{
+    // A mix with one channel upside down fills the strip that warns from end to end, where the
+    // lane's name is. Its letters are still far brighter than what is round them, wherever my line
+    // runs. (Drawn under the fill they were 1.3 to 1.6 times as bright, which cannot be read.)
+    ui::Skin skin;
+    ui::AnalyzerView view (skin);
+    view.setBounds (28, 110, 792, 220);
+    const auto empty = picture (view);
+    const auto lane = view.getCoherenceLane().getBounds();
+    const auto width = juce::roundToInt (skin.getTextWidth (ui::TextRole::tick, "COHERENCE"));
+    const juce::Rectangle<int> name (lane.getRight() - 5 - width, lane.getBottom() - 11, width, 8);
+
+    // Which pixels are the letters': the brightest in an empty lane. Against those that are not.
+    auto darkest = 1.0f, brightest = 0.0f;
+
+    for (int y = name.getY(); y < name.getBottom(); ++y)
+        for (int x = name.getX(); x < name.getRight(); ++x)
+        {
+            darkest = std::min (darkest, brightnessOf (empty.getPixelAt (x, y)));
+            brightest = std::max (brightest, brightnessOf (empty.getPixelAt (x, y)));
+        }
+
+    const auto standsOut = [&] (const juce::Image& image)
+    {
+        auto letters = 0.0f, rest = 0.0f;
+        auto numLetters = 0, numRest = 0;
+
+        for (int y = name.getY(); y < name.getBottom(); ++y)
+            for (int x = name.getX(); x < name.getRight(); ++x)
+            {
+                const auto was = (brightnessOf (empty.getPixelAt (x, y)) - darkest) / (brightest - darkest);
+
+                if (was > 0.7f)
+                {
+                    letters += brightnessOf (image.getPixelAt (x, y));
+                    ++numLetters;
+                }
+                else if (was < 0.15f)
+                {
+                    rest += brightnessOf (image.getPixelAt (x, y));
+                    ++numRest;
+                }
+            }
+
+        CHECK (numLetters > 20 && numRest > 20 && rest > 0.0f);
+        return letters * static_cast<float> (numRest) / (std::max (0.001f, rest) * static_cast<float> (std::max (1, numLetters)));
+    };
+
+    engine::SpectrumSnapshot snapshot;
+    snapshot.mineLive.fill (dsp::LiveTrace::floorDb);
+    snapshot.referenceLive.fill (dsp::LiveTrace::floorDb);
+
+    for (const auto agreement : { -0.2f, -0.4f, -0.6f, -0.8f, -1.0f })
+    {
+        snapshot.mineCoherence = agreementOf (agreement);
+        view.update (snapshot);
+        const auto ratio = standsOut (picture (view));
+        std::printf ("    my mix at %+.1f: the name is %.2f times as bright as what is round it\n", static_cast<double> (agreement), static_cast<double> (ratio));
+        CHECK_MSG (ratio > 1.6f, "with my mix at " << agreement << " the name is " << ratio << " times as bright as what is round it");
+    }
+}
+
+PROREF_TEST (coherenceLaneShowsTheRepair)
+{
+    // A bass that is upside down lies under the middle of the lane; once Phase has turned it, its
+    // line has come up over it, because my mix is read behind the repair. The reference beside it is in
+    // order, and keeps its line while it is stopped.
+    Window w;
+    w.load (0, "song.wav", soundMix());
+    w.set (params::id::listenB, 1.0f);
+    w.playAndLook (part (bassFault(), 0.0, 4.0));
+    auto* view = w.analyzer();
+
+    const auto at = [view] (double hertz, bool ofReference)
+    {
+        float agreement = 0.0f, weight = 0.0f;
+        return view->getCoherenceAt (hertz, ofReference, agreement, weight) ? agreement : -2.0f;
+    };
+
+    const auto broken = at (60.0, false), theirs = at (60.0, true);
+    CHECK_MSG (broken > -1.5f && broken < -0.35f, "the bass reads " << broken);     // (the kick drum, which is in order, is in it)
+    CHECK_MSG (theirs > 0.9f, "the reference's bass reads " << theirs);
+    CHECK (std::abs (at (8000.0, false) - at (8000.0, true)) < 0.2f);
+
+    // My mix heard, the reference stopped: its line stays.
+    w.set (params::id::listenB, 0.0f);
+    w.set (params::id::phaseAmount, 100.0f);
+    w.set (params::id::phaseOn, 1.0f);
+    w.playAndLook (part (bassFault(), 4.0, 8.0));
+    const auto mended = at (60.0, false);
+    CHECK_MSG (mended > 0.6f, "with Phase on the bass reads " << mended);
+    CHECK (at (60.0, true) > 0.9f);
+    std::printf ("    60 Hz: %+.2f as it arrives, %+.2f behind Phase, the reference %+.2f\n", static_cast<double> (broken), static_cast<double> (mended), static_cast<double> (theirs));
+
+    // Low latency has no repair, and the lane shows the mix as it is.
+    w.set (params::id::latencyMode, 1.0f);
+    w.processor.getTone().update();
+    w.playAndLook (part (bassFault(), 0.0, 4.0));
+    CHECK_MSG (std::abs (at (60.0, false) - broken) < 0.05f, "in Low latency the bass reads " << at (60.0, false));
+
+    // Another region, or another reference, has not been heard yet: its line is not the one of
+    // what played before.
+    w.processor.getReferences().setRegion (0, { 2.0, 9.0 });
+
+    for (int tries = 0; tries < 500 && at (60.0, true) > -1.5f; ++tries)
+    {
+        pump (10);
+        w.panel()->refreshNow();
+    }
+
+    CHECK_MSG (at (60.0, true) < -1.5f, "a region that has not played reads " << at (60.0, true));
+
+    // A window that opens starts from nothing: once the measuring has seen that the old one went
+    // and that there is a new one.
+    w.close();
+    w.feed (part (bassFault(), 4.0, 1.0));
+    w.processor.getAnalysis().drain();
+    w.open();
+    w.processor.getAnalysis().drain();
+    w.panel()->refreshNow();
+    view = w.analyzer();
+    CHECK (at (60.0, false) < -1.5f);
+}
+
+PROREF_TEST (coherenceIsUnderThePointerToo)
+{
+    // The lane takes the pointer for its tooltip, and hands its place on: the hairline and the
+    // figures at the head of the analyzer are those of the frequency under it.
+    Window w;
+    w.playAndLook (part (bassFault(), 0.0, 4.0));
+    auto* view = w.analyzer();
+    auto& lane = view->getCoherenceLane();
+    const auto before = picture (*view);
+    lane.mouseMove (mouseAt (lane, 200.0f, 200.0f, false));
+    const auto hovered = picture (*view);
+    const auto x = lane.getX() + 200;
+    CHECK (before.getPixelAt (x, lane.getY() + 3) != hovered.getPixelAt (x, lane.getY() + 3) && before.getPixelAt (x, 100) != hovered.getPixelAt (x, 100));
+    CHECK (pixelsThatDiffer (before, hovered, 30) > 100);
+    lane.mouseExit (mouseAt (lane, 200.0f, 200.0f, false));
+    CHECK (pixelsThatDiffer (before, picture (*view)) == 0);
+
+    // It runs through the lane too while there is no line of mine in it.
+    w.close();
+    w.processor.getAnalysis().drain();          // the measuring sees that the window has gone
+    w.open();
+    w.processor.getAnalysis().drain();          // and that there is a new one
+    w.panel()->refreshNow();
+    view = w.analyzer();
+    float agreement = 0.0f, weight = 0.0f;
+    CHECK (! view->getCoherenceAt (60.0, false, agreement, weight));
+    const auto empty = picture (*view);
+    auto& newLane = view->getCoherenceLane();
+    newLane.mouseMove (mouseAt (newLane, 200.0f, 200.0f, false));
+    const auto crossed = picture (*view);
+
+    for (int y = newLane.getY(); y < newLane.getBottom(); ++y)
+        CHECK_MSG (empty.getPixelAt (x, y) != crossed.getPixelAt (x, y), "no hairline in row " << y - newLane.getY() << " of an empty lane");
 }

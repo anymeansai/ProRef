@@ -490,6 +490,12 @@ void Processor::render (juce::AudioBuffer<float>& buffer, bool forceBypass) noex
     tone.beginBlock();
     const auto lowLatency = tone.runsLowLatency();
     phase.process (left, right, numSamples, lowLatency, bypassed, readPhaseControls());
+
+    // What the repair did, for the window: what went in beside what came out. (A block longer
+    // than the host announced has no such pair.)
+    if (phase.dryLeft() != nullptr)
+        analysis.pushPhase (phase.dryLeft(), phase.dryRight(), left, right, numSamples);
+
     tone.process (left, right, numSamples, bypassed);
     bands.process (left, right, numSamples, lowLatency, bypassed, readBandControls());
     silenceWhatIsNoNumber (left, numSamples);

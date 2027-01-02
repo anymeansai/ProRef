@@ -97,9 +97,12 @@ void Analysis::prepare (double newSampleRate)
         inputTap.prepare (capacity, true);
         mineTap.prepare (capacity);
         referenceTap.prepare (capacity);
-        inputTap.reset();
-        mineTap.reset();
-        referenceTap.reset();
+        phaseInTap.prepare (capacity);
+        phaseOutTap.prepare (capacity);
+
+        for (auto* tap : { &inputTap, &mineTap, &referenceTap, &phaseInTap, &phaseOutTap })
+            tap->reset();
+
         scratchLeft.assign (8192, 0.0f);
         scratchRight.assign (8192, 0.0f);
 
@@ -109,6 +112,10 @@ void Analysis::prepare (double newSampleRate)
         // The widths are of my signal only: a reference's are in its saved profile.
         mineStereo.prepare (newSampleRate, true);
         referenceStereo.prepare (newSampleRate, false);
+        arriving.prepare (newSampleRate, true);
+        afterPhase.prepare (newSampleRate, true);
+        mineCoherence.prepare (newSampleRate);
+        referenceCoherence.prepare (newSampleRate);
         mineTrace.prepare (newSampleRate);
         referenceTrace.prepare (newSampleRate);
         inputFramer.prepare (newSampleRate);
@@ -145,6 +152,33 @@ void Analysis::run()
     }
 }
 
+void Analysis::drainPhase (bool analyzer)
+{
+    // What is queued by now and no more: a bounce can bring more while this is measured, faster
+    // than it is measured, and there would be no end to it.
+    const auto chunk = static_cast<int> (scratchLeft.size());
+
+    for (auto left = phaseOutTap.getQueued(); left > 0;)
+    {
+        // First what came out, then exactly as much of what went in: the audio thread queues them
+        // the other way round, so that much is there.
+        const auto count = phaseOutTap.pop (scratchLeft.data(), scratchRight.data(), std::min (chunk, left));
+        left -= count;
+
+        if (analyzer)
+        {
+            afterPhase.push (scratchLeft.data(), scratchRight.data(), count, true);
+            mineCoherence.push (scratchLeft.data(), scratchRight.data(), count);
+        }
+
+        const auto arrived = phaseInTap.pop (scratchLeft.data(), scratchRight.data(), count);
+        jassert (arrived == count);
+
+        if (analyzer)
+            arriving.push (scratchLeft.data(), scratchRight.data(), arrived, true);
+    }
+}
+
 void Analysis::drain()
 {
     // Numbers too small to be normal are nothing, here as on the audio thread. The taps hand
@@ -161,18 +195,25 @@ void Analysis::drain()
 
     const auto analyzer = analyzerActive.load (std::memory_order_acquire);
 
-    if (analyzer && ! analyzerWasActive)
+    if (analyzer != analyzerWasActive)
     {
-        // The window has just opened: the traces start from nothing rather than from wherever
-        // they were left.
+        // The window has just opened, or closed: what is only measured for it starts from
+        // nothing rather than from wherever it was left.
         mineTrace.reset();
         referenceTrace.reset();
+        arriving.reset();
+        afterPhase.reset();
+        mineCoherence.reset();
+        referenceCoherence.reset();
     }
 
     analyzerWasActive = analyzer;
 
     if (resetRequested.exchange (false, std::memory_order_acq_rel))
         mineMeter.resetIntegrated();
+
+    if (referenceForgotten.exchange (false, std::memory_order_acq_rel))
+        referenceCoherence.reset();
 
     const auto chunk = static_cast<int> (scratchLeft.size());
     const auto now = juce::Time::getMillisecondCounter();
@@ -229,6 +270,8 @@ void Analysis::drain()
         });
     }
 
+    drainPhase (analyzer);
+
     // With no audio arriving (the host has stopped calling) the trace falls away by itself.
     if (analyzer && ! mineArrived)
         mineTrace.decay (elapsed);
@@ -246,6 +289,7 @@ void Analysis::drain()
             referenceMeter.reset();
             referenceStereo.reset();
             referenceTrace.reset();
+            referenceCoherence.reset();
             referencePlaying = true;
         }
 
@@ -254,7 +298,10 @@ void Analysis::drain()
         referenceStereo.push (scratchLeft.data(), scratchRight.data(), count, false);
 
         if (analyzer)
+        {
             referenceTrace.process (scratchLeft.data(), scratchRight.data(), count);
+            referenceCoherence.push (scratchLeft.data(), scratchRight.data(), count);
+        }
     }
 
     if (referencePlaying && now - lastReferenceAudio > 250)
@@ -270,6 +317,8 @@ void Analysis::drain()
         const juce::ScopedLock snapshot (snapshotLock);
         meters.mine = mine;
         meters.mineStereo = mineStereo.read();
+        meters.arriving = arriving.read();
+        meters.afterPhase = afterPhase.read();
         meters.referencePlaying = referencePlaying;
 
         if (referencePlaying)
@@ -283,6 +332,13 @@ void Analysis::drain()
             spectra.mineLive = mineTrace.trace();
             spectra.referenceLive = referenceTrace.trace();
             spectra.referencePlaying = referencePlaying;
+            spectra.mineCoherence = mineCoherence.read();
+
+            // (Forgotten while this was being measured: what was measured is not of what plays now.)
+            if (referenceForgotten.load (std::memory_order_acquire))
+                spectra.referenceCoherence = {};
+            else
+                spectra.referenceCoherence = referenceCoherence.read();
 
             const auto secondsOf = [this] (int frames) { return sampleRate > 0.0 ? frames * mineFramer.hopLength() / sampleRate : 0.0; };
             spectra.mineSeconds = secondsOf (mineHistory.mean (spectra.mineLongTerm, longTermSeconds));
@@ -292,6 +348,16 @@ void Analysis::drain()
             spectra.captureSeconds = secondsOf (inputHistory.mean (whole, captureSeconds));
         }
     }
+}
+
+void Analysis::forgetReferenceCoherence()
+{
+    // The meter itself is left to whoever measures next. To wait for it here would hold the window
+    // up for as long as a fast bounce keeps the queues filled.
+    referenceForgotten.store (true, std::memory_order_release);
+
+    const juce::ScopedLock sl (snapshotLock);
+    spectra.referenceCoherence = {};
 }
 
 Capture Analysis::getCapture() const

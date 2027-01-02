@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +39,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace proref;
@@ -1287,15 +1289,19 @@ PROREF_TEST (aBounceUsesThePhaseControlsAsTheyAre)
 
 PROREF_TEST (audioThreadDoesNotAllocateWithPhase)
 {
+    // With a window open: what goes into the repair and what comes out of it is then queued for
+    // the meters, too, and taken out between the blocks.
     for (const auto blockSize : { 32, 512 })
     {
         Processor p;
         setPhase (p, 100.0f);
         prepare (p, rate, blockSize);
+        p.getAnalysis().setAnalyzerActive (true);
+        p.getAnalysis().drain();
         auto buffer = toBuffer (wholeFault());
         juce::MidiBuffer midi;
         int counted = 0, freed = 0, start = 0, blocks = 0;
-        auto corrected = false;
+        auto corrected = false, measured = false;
 
         for (; start + blockSize <= 5 * 48000; start += blockSize, ++blocks)
         {
@@ -1321,11 +1327,13 @@ PROREF_TEST (audioThreadDoesNotAllocateWithPhase)
 
             counted += allocations.count();
             freed += allocations.frees();
+            p.getAnalysis().drain();
             corrected = corrected || p.getPhase().activity().correcting;
+            measured = measured || p.getAnalysis().getMeters().afterPhase.hasCorrelation;
         }
 
         CHECK_MSG (counted == 0 && freed == 0, "blocks of " << blockSize << ": " << counted << " allocations and " << freed << " frees in " << blocks << " blocks");
-        CHECK (corrected);
+        CHECK (corrected && measured);
     }
 }
 
@@ -1778,6 +1786,46 @@ PROREF_TEST (phaseKeyChangesNoMatchOfASoundMix)
         CHECK (sameAnswer (data[0], data[1]));
         CHECK_NEAR (data[0].phasePercent, 0.0, 0.0);
         CHECK_NEAR (data[1].phasePercent, 100.0, 0.0);
+    }
+}
+
+PROREF_TEST (stereoLineGoesByTheModeThatPlays)
+{
+    // A mix that is all but mono and has its right channel upside down. With Phase on, Mastering
+    // matches it repaired, and there is no width in it to match; Low latency plays it as it
+    // comes, out of phase, and the line says so there, as it does with the key off. The session
+    // keeps one note for the two, and says the same when it is opened again.
+    static const auto narrow = width::music (20.0, 7, { -60.0, -60.0, -60.0, -60.0 }, rate);
+    static const auto mono = juce::String ("STEREO: MIX IS NEAR MONO"), outOfPhase = juce::String ("STEREO: MIX OUT OF PHASE");
+
+    struct Case { const signals::Stereo sound; bool keyOn; juce::String mastering, lowLatency; };
+
+    const auto upsideDown = phaselab::rightInverted (narrow);
+
+    for (const auto& c : { Case { upsideDown, true, mono, outOfPhase }, Case { upsideDown, false, outOfPhase, outOfPhase },
+                           Case { narrow, true, mono, mono }, Case { narrow, false, mono, mono } })
+    {
+        MatchSession session;
+        setPhase (session.processor, 100.0f, c.keyOn);
+        session.hear (c.sound);
+        session.match();
+
+        const auto check = [&c] (Processor& p, const char* when)
+        {
+            const auto view = p.getDynamics().getView();
+            CHECK (view.matched && ! view.stereo.matched);
+
+            for (int split = 0; split < 2; ++split)
+            {
+                const auto line = ui::ReferencingPanel::stereoLineText (view.stereo, split);
+                const auto& wanted = split == 0 ? c.mastering : c.lowLatency;
+                CHECK_MSG (line == wanted, when << ", Phase " << (c.keyOn ? "on" : "off") << ", " << (split == 0 ? "Mastering" : "Low latency")
+                                                << ": \"" << line.toStdString() << "\", and should say \"" << wanted.toStdString() << "\"");
+            }
+        };
+
+        check (session.processor, "after the match");
+        check (*restored (*xmlOf (saved (session.processor))), "opened again");
     }
 }
 
@@ -2257,4 +2305,250 @@ PROREF_TEST (phaseStageKeepsWhatCameInStepWithWhatLeaves)
     CHECK (stage.dryLeft() != nullptr && stage.dryRight() != nullptr);
     stage.processLocked (output.left.data(), output.right.data(), 512, false);
     CHECK (stage.dryLeft() == nullptr && stage.dryRight() == nullptr);
+}
+
+//==============================================================================
+// What the window measures on either side of the repair.
+
+namespace
+{
+    bool nothingRead (const dsp::StereoMeter::Reading& reading)
+    {
+        return ! reading.hasCorrelation && std::none_of (reading.hasWidth.begin(), reading.hasWidth.end(), [] (bool has) { return has; });
+    }
+
+    bool everythingRead (const dsp::StereoMeter::Reading& reading)
+    {
+        return reading.hasCorrelation && std::all_of (reading.hasWidth.begin(), reading.hasWidth.end(), [] (bool has) { return has; });
+    }
+
+    bool sameReading (const dsp::StereoMeter::Reading& a, const dsp::StereoMeter::Reading& b)
+    {
+        return a.hasCorrelation == b.hasCorrelation && a.hasWidth == b.hasWidth
+            && std::memcmp (&a.correlation, &b.correlation, sizeof (float)) == 0
+            && std::memcmp (a.widthDb.data(), b.widthDb.data(), sizeof (a.widthDb)) == 0;
+    }
+}
+
+PROREF_TEST (pairIsMeasuredOnlyWhileAWindowIsOpen)
+{
+    const auto music = width::music (3.0, 3, { -6.0, -6.0, -6.0, -6.0 }, rate);
+    engine::Analysis analysis;
+    analysis.prepare (rate);
+
+    const auto give = [&analysis, &music] (int from, int count)
+    {
+        const auto* l = music.left.data() + from;
+        const auto* r = music.right.data() + from;
+        analysis.pushPhase (l, r, l, r, count);
+    };
+
+    const auto nothing = [&analysis]
+    {
+        const auto meters = analysis.getMeters();
+        return nothingRead (meters.arriving) && nothingRead (meters.afterPhase) && ! analysis.getSpectra().mineCoherence.valid;
+    };
+
+    // No window: nothing is queued. (If it were, it would be there to read the moment the window
+    // opens.)
+    give (0, 48000);
+    analysis.setAnalyzerActive (true);
+    analysis.drain();
+    CHECK (nothing());
+
+    // Open: a correlation with the first thirtieth of a second, the bands with the first quarter.
+    give (0, 1599);
+    analysis.drain();
+    CHECK (nothing());
+    give (1599, 1);
+    analysis.drain();
+    CHECK (analysis.getMeters().arriving.hasCorrelation && analysis.getMeters().afterPhase.hasCorrelation);
+    give (1600, 10399);
+    analysis.drain();
+    CHECK (! everythingRead (analysis.getMeters().arriving) && ! everythingRead (analysis.getMeters().afterPhase));
+    give (11999, 1);
+    analysis.drain();
+    CHECK (everythingRead (analysis.getMeters().arriving) && everythingRead (analysis.getMeters().afterPhase));
+    CHECK (analysis.getSpectra().mineCoherence.valid);
+
+    // Closed: what was read is forgotten, and there is nothing when the window opens again.
+    analysis.setAnalyzerActive (false);
+    analysis.drain();
+    CHECK (nothingRead (analysis.getMeters().arriving) && nothingRead (analysis.getMeters().afterPhase));
+    give (12000, 48000);
+    analysis.setAnalyzerActive (true);
+    analysis.drain();
+    CHECK (nothing());
+
+    // And through the plug-in, in either latency mode: the pair is there for a window and for
+    // nothing else.
+    for (const auto lowLatency : { false, true })
+    {
+        Processor p;
+        setLowLatency (p, lowLatency);
+        prepare (p);
+        const auto play = [&p, &music]
+        {
+            auto buffer = toBuffer (music);
+            juce::MidiBuffer midi;
+
+            for (int start = 0; start + 512 <= buffer.getNumSamples(); start += 512)
+            {
+                juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), 2, start, 512);
+                p.processBlock (block, midi);
+                p.getAnalysis().drain();
+            }
+        };
+
+        play();
+        CHECK (nothingRead (p.getAnalysis().getMeters().arriving) && nothingRead (p.getAnalysis().getMeters().afterPhase));
+        p.getAnalysis().setAnalyzerActive (true);
+        p.getAnalysis().drain();
+        play();
+        CHECK (everythingRead (p.getAnalysis().getMeters().arriving) && everythingRead (p.getAnalysis().getMeters().afterPhase));
+    }
+}
+
+PROREF_TEST (pairCoversTheSameSamples)
+{
+    // With the key off the repair puts out what came in, as late as Mastering is. So the two
+    // readings are of the same numbers, and are the same to the bit: in blocks of any size, and
+    // with the measuring thread kept away until the queues are full.
+    static const std::vector<int> sizes { 37, 512, 3036, 64, 1000, 2047, 129, 1600, 480 };
+
+    for (const auto lowLatency : { false, true })
+    {
+        Processor p;
+        setLowLatency (p, lowLatency);
+        prepare (p, rate, 4096);
+        p.getAnalysis().setAnalyzerActive (true);
+        p.getAnalysis().drain();
+        auto buffer = toBuffer (wholeFault());
+        juce::MidiBuffer midi;
+        size_t turn = 0;
+
+        for (int start = 0; start < 6 * 48000;)
+        {
+            const auto count = sizes[turn++ % sizes.size()];
+            juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), 2, start, count);
+            p.processBlock (block, midi);
+            start += count;
+
+            if (turn % 3 == 0)
+            {
+                p.getAnalysis().drain();
+                const auto meters = p.getAnalysis().getMeters();
+                CHECK_MSG (sameReading (meters.arriving, meters.afterPhase), (lowLatency ? "Low latency" : "Mastering") << ", after " << start << " samples");
+            }
+        }
+
+        p.getAnalysis().drain();
+        const auto meters = p.getAnalysis().getMeters();
+        CHECK (everythingRead (meters.arriving) && meters.arriving.correlation < -0.2f);
+        CHECK (sameReading (meters.arriving, meters.afterPhase));
+    }
+
+    // Queues that are full all the while they are read, as in a bounce that runs faster than the
+    // measuring: both of a block are taken or neither is, and the two are as much in step
+    // afterwards as before.
+    engine::Analysis analysis;
+    analysis.prepare (rate);
+    analysis.setAnalyzerActive (true);
+    analysis.drain();
+    const auto& sound = wholeFault();
+    std::atomic<bool> enough { false };
+    std::atomic<int> offered { 0 };
+
+    std::thread audio ([&]
+    {
+        size_t turn = 0;
+
+        for (int start = 0; ! enough.load();)
+        {
+            const auto count = sizes[turn++ % sizes.size()];
+            const auto* l = sound.left.data() + start;
+            const auto* r = sound.right.data() + start;
+            analysis.pushPhase (l, r, l, r, count);
+            start = start + count <= 4 * 48000 ? start + count : 0;
+            offered.store (std::min (offered.load() + count, 1 << 30));
+        }
+    });
+
+    // (Four seconds have been offered: the queues, which hold one and a half, have been full.)
+    while (offered.load() < 4 * 48000)
+        std::this_thread::yield();
+
+    for (int round = 0; round < 20; ++round)
+        analysis.drain();
+
+    enough.store (true);
+    audio.join();
+    analysis.drain();
+    CHECK (sameReading (analysis.getMeters().arriving, analysis.getMeters().afterPhase));
+
+    for (int start = 0; start + 1000 <= 4 * 48000; start += 1000)
+    {
+        const auto* l = sound.left.data() + start;
+        const auto* r = sound.right.data() + start;
+        analysis.pushPhase (l, r, l, r, 1000);
+        analysis.drain();
+    }
+
+    CHECK (everythingRead (analysis.getMeters().arriving));
+    CHECK (sameReading (analysis.getMeters().arriving, analysis.getMeters().afterPhase));
+}
+
+// A reference that is changed for another is forgotten at once, and the window does not wait for
+// the measuring to do it: in a bounce that can be busy for as long as the bounce goes on.
+PROREF_TEST (anotherReferenceIsNotWaitedFor)
+{
+    engine::Analysis analysis;
+    analysis.prepare (rate);
+    analysis.setAnalyzerActive (true);
+    analysis.drain();
+    const auto& sound = wholeFault();
+    const auto known = [&analysis] { return analysis.getSpectra().referenceCoherence.valid; };
+
+    for (int start = 0; start < 2 * 48000; start += 1000)
+    {
+        analysis.pushReference (sound.left.data() + start, sound.right.data() + start, 1000);
+        analysis.drain();
+    }
+
+    CHECK (known());
+    analysis.forgetReferenceCoherence();
+    CHECK (! known());
+    analysis.drain();
+    CHECK (! known());
+
+    // Audio faster than it can be measured, for three seconds at most.
+    const auto begin = juce::Time::getMillisecondCounterHiRes();
+    const auto elapsed = [begin] { return juce::Time::getMillisecondCounterHiRes() - begin; };
+    std::atomic<bool> enough { false };
+    std::atomic<int> offered { 0 };
+
+    std::thread audio ([&]
+    {
+        for (int start = 0; ! enough.load() && elapsed() < 3000.0; start = (start + 512) % (4 * 48000))
+        {
+            analysis.pushReference (sound.left.data() + start, sound.right.data() + start, 512);
+            offered.store (std::min (offered.load() + 512, 1 << 30));
+        }
+    });
+
+    while (offered.load() < 4 * 48000)
+        std::this_thread::yield();
+
+    const auto before = elapsed();
+
+    for (int time = 0; time < 20; ++time)
+    {
+        analysis.forgetReferenceCoherence();
+        juce::Thread::sleep (2);
+    }
+
+    const auto took = elapsed() - before;
+    enough.store (true);
+    audio.join();
+    CHECK_MSG (took < 1000.0, "forgotten twenty times in " << took << " ms");
 }

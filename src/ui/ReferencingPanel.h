@@ -4,6 +4,7 @@
 #include "BandGainView.h"
 #include "Knob.h"
 #include "MetersView.h"
+#include "PhaseView.h"
 #include "SideGainView.h"
 #include "WaveformView.h"
 #include "Widgets.h"
@@ -60,7 +61,7 @@ private:
 /** Everything under the header: the A/B switch and the level match, the MATCH key that makes
     every match with what it has to say, the analyzer, the reference slots with the waveform and
     region of the active one, the meters, and along the foot the modules that change the sound:
-    so far the EQ match, the dynamics match and the stereo match.
+    the EQ match, the dynamics match, the stereo match and the phase repair.
 
     It reads the processor's measurements thirty times a second and never makes the audio thread
     wait. Audio files dropped anywhere on it go into the reference slots.
@@ -99,12 +100,20 @@ public:
     juce::String getLatencyReadout() const      { return latencyText; }
 
     /** What the right end of the read-out says of the stereo match as it stands, in the latency
-        mode as it is: why there is none, or what held it. Nothing where nothing held it, and
-        nothing while a note is shown (a note has the whole glass).
+        mode as it is: why there is none, or what held it. Nothing where nothing held it, nothing
+        while the phase line has its place, and nothing while a note is shown (a note has the
+        whole glass).
     */
-    juce::String getStereoLine() const          { return matchTextIsNote ? juce::String() : stereoLine; }
+    juce::String getStereoLine() const          { return matchTextIsNote || phaseLine ? juce::String() : stereoLine; }
 
-    /** The room kept for that line at the read-out's right end, in pixels. */
+    /** What stands there instead while the bands play a match made for another Phase setting
+        (phaseLineShows): that MATCH has to be pressed again. Nothing at other times, and nothing
+        while a note is shown.
+    */
+    juce::String getPhaseLine() const           { return phaseLine && ! matchTextIsNote ? getPhaseLineText() : juce::String(); }
+    static juce::String getPhaseLineText();
+
+    /** The room kept for either line at the read-out's right end, in pixels. */
     static constexpr int stereoLineRoom = 204;
 
     /** The read-out's glass, in the panel's own coordinates. */
@@ -161,6 +170,7 @@ public:
     static constexpr const char* levelMatchId = "level-match";
     static constexpr const char* monitorId = "monitor";
     static constexpr const char* analyzerId = "analyzer";
+    static constexpr const char* coherenceId = "coherence";
     static constexpr const char* waveformId = "waveform";
     static constexpr const char* metersId = "meters";
     static constexpr const char* slotIdPrefix = "slot-";        // slot-1 to slot-8
@@ -179,6 +189,9 @@ public:
     static constexpr const char* stereoId = "stereo";
     static constexpr const char* stereoOnId = "stereo-on";
     static constexpr const char* stereoGainId = "stereo-gain";
+    static constexpr const char* phaseId = "phase";
+    static constexpr const char* phaseOnId = "phase-on";
+    static constexpr const char* phaseLossId = "phase-loss";
     static constexpr const char* matchId = "match";
     static constexpr const char* matchClearId = "match-clear";
     static constexpr const char* latencyModeId = "latency-mode";
@@ -194,6 +207,8 @@ private:
     void refreshTone();
     void showSmoothing (int choice);
     void refreshDynamics();
+    void refreshPhase();
+    void refreshMatch();
     void pressMatch();
     void chooseFile();
     void setListening (bool toB);
@@ -236,14 +251,19 @@ private:
     KeyButton stereoKey;
     SideGainView sideView;
 
-    // What makes all three, and what they share.
+    // The phase repair.
+    KnobSlider phaseKnob;
+    KeyButton phaseKey;
+    PhaseView phaseView;
+
+    // What makes every match, and what the modules share.
     KeyButton matchEqKey, matchClearKey;
     Segmented latencySelector;
 
     std::unique_ptr<juce::ParameterAttachment> listenAttachment, matchAttachment, monitorAttachment, modeAttachment;
     std::unique_ptr<juce::ParameterAttachment> toneOnAttachment, smoothAttachment, latencyAttachment, regionLowAttachment, regionHighAttachment;
-    std::unique_ptr<juce::ParameterAttachment> dynamicsOnAttachment, stereoOnAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment, dynamicsAttachment, stereoAttachment;
+    std::unique_ptr<juce::ParameterAttachment> dynamicsOnAttachment, stereoOnAttachment, phaseOnAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> trimAttachment, toneAttachment, dynamicsAttachment, stereoAttachment, phaseAttachment;
     std::unique_ptr<juce::FileChooser> chooser;
 
     reference::ReferenceLibrary::Slot activeSlot;
@@ -263,6 +283,9 @@ private:
     int stereoSplit = -1;
     std::array<bool, SideGainView::numBands> stereoHeld {};
     juce::String stereoLine;
+
+    bool phaseLine = false;                 // the match is for another Phase setting
+    int phaseMode = -1;                     // which latency mode the Phase cell is drawn for: 1 is Low latency
     int dynamicsNoteSerial = 0;             // of the last note of the dynamics that was shown, or was there when the window opened
     std::uint32_t blocksSeen = 0;           // the engine's count of blocks when it was last seen to have moved
     juce::uint32 blocksSeenAt = 0;          // and when that was

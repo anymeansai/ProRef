@@ -23,7 +23,8 @@ namespace proref::ui
     A's are of the last three seconds; B's are of its region as a match measured it, whether it
     plays or not. CORRELATION: left and right against each other, from -1 to +1, A's bar over
     B's. B's is of the reference as it plays; stopped, its marker is dim and stands where its
-    region as a whole reads.
+    region as a whole reads. Over A's bar stands, as a notch, and printed after "IN", where my mix
+    reads as it arrives: what the phase repair did is from there to A's marker.
 */
 class MetersView final : public juce::Component
 {
@@ -68,6 +69,12 @@ public:
     juce::Rectangle<int> getWidthMarker (int band, bool ofReference) const noexcept;
     juce::Rectangle<int> getCorrelationMarker (bool ofReference) const noexcept;
 
+    /** The correlation of my mix as it arrives: as it is printed ("IN +0.42"), and the pixels of
+        its notch over A's bar, empty where there is none.
+    */
+    juce::String getArrivingReading() const                     { return arrivingReading; }
+    juce::Rectangle<int> getArrivingNotch() const noexcept;
+
     /** The pixels of the line where a band stops being mono-safe: the middle pixel of a marker
         that reads the band's ceiling, through the track and 2 px past it either way.
     */
@@ -103,6 +110,9 @@ private:
     std::array<std::array<float, numBands>, 2> widths;
     std::array<float, 2> correlations { -1.0f, -1.0f };
     bool referenceCorrelationIsLive = false;
+
+    juce::String arrivingReading;
+    float arrivingCorrelation = -1.0f;      // 0..1 along A's bar, -1 for none
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MetersView)
 };

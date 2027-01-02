@@ -30,6 +30,11 @@ namespace proref::ui
     Amount of 100 %. My mix is then drawn twice, as it arrives and as it leaves. Two handles mark
     the action region, outside which the EQ does nothing; they are dragged, or moved with the
     arrow keys.
+
+    Along its foot, on the same frequency axis, lies the coherence lane: how left and right agree
+    at each frequency (dsp/Coherence.h), of my mix behind the phase repair and of the reference as
+    it plays; stopped, the reference's line is dim and stays as it last was. What of my mix lies
+    under the middle line, which the mono sum loses, is filled in the colour that warns.
 */
 class AnalyzerView final : public juce::Component
 {
@@ -71,6 +76,20 @@ public:
 
     juce::Component& getRegionHandle (bool lowEnd);
 
+    //==============================================================================
+    /** The coherence lane: the component that says what it is (it has the tooltip), over the whole
+        of the lane.
+    */
+    juce::Component& getCoherenceLane();
+
+    /** How far left and right agree at a frequency, -1 to +1, and how far that counts (0 to 1, as
+        its line is faded); false where there is no line.
+    */
+    bool getCoherenceAt (double frequency, bool ofReference, float& agreement, float& weight) const noexcept;
+
+    /** Where an agreement is drawn in the lane, in this component's coordinates. */
+    float yOfCoherence (float agreement) const noexcept;
+
     /** Where a frequency is drawn, in this component's coordinates, and the other way round. */
     float xOfFrequency (double frequency) const noexcept    { return xOf (frequency); }
     double frequencyOfX (float x) const noexcept;
@@ -89,10 +108,13 @@ public:
 
 private:
     class Handle;
+    class Lane;
 
     void layOutHandles();
     void moveHandle (bool lowEnd, double hertz, bool dragging);
     juce::Rectangle<float> plotArea() const noexcept;
+    juce::Rectangle<int> laneArea() const noexcept;
+    void paintCoherence (juce::Graphics&);
     float xOf (double frequency) const noexcept;
     float yOf (float decibels, double frequency) const noexcept;
     void refreshGap();
@@ -114,6 +136,9 @@ private:
     engine::ToneView tone;
     float regionLow = 20.0f, regionHigh = 20000.0f;
     std::unique_ptr<Handle> lowHandle, highHandle;
+
+    dsp::CoherenceReading mineCoherence, referenceCoherence;
+    std::unique_ptr<Lane> lane;
 
     dsp::GridSpectrum mineDb {}, referenceDb {}, referenceLowDb {}, referenceHighDb {}, gapDb {};
     double minePower = 0.0, referencePower = 0.0;       // loudness-weighted, for the equal-loudness shift

@@ -4,6 +4,7 @@
 #include "PluginProcessor.h"
 #include "reference/ReferenceLoader.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -41,11 +42,11 @@ namespace
         constexpr int knobCentreY = 512;
 
         // The modules, along the foot: a cell for each, five at one pitch over the whole width of
-        // the main column. The EQ match, the dynamics match and the stereo match have the first
-        // three; the two after them are free.
+        // the main column. The EQ match, the dynamics match, the stereo match and the phase repair
+        // have the first four; the last is free.
         constexpr int numCells = 5;
         constexpr int cellPitch = 158;
-        constexpr int toneCell = 0, dynamicsCell = 1, stereoCell = 2;
+        constexpr int toneCell = 0, dynamicsCell = 1, stereoCell = 2, phaseCell = 3;
 
         constexpr int cellLeft (int cell)           { return padX + cell * cellPitch; }
 
@@ -169,7 +170,7 @@ namespace
     */
     juce::String masteringWords (int milliseconds)
     {
-        return "Linear phase: the EQ and the band split change what they are asked to and nothing else. The plug-in is "
+        return "Linear phase: the EQ and the band split change what they are asked to and nothing else, and Phase can work. The plug-in is "
              + juce::String (milliseconds) + " ms late, which the host makes up for.";
     }
 
@@ -205,12 +206,24 @@ namespace
         constexpr const char* atItsLimit = "STEREO: AT ITS LIMIT";
     }
 
+    // What stands in the place of those while the match is for another Phase setting.
+    constexpr const char* phaseChanged = "PHASE CHANGED: MATCH AGAIN";
+
+    constexpr const char* phaseKnobWords = "How readily Phase acts. At 100 % a sound is turned over once left and right cancel 3 dB of it, at 70 % 4.6 dB; "
+                                           "lower settings leave more alone, 0 % leaves your mix as it is. What is turned is turned fully: this is not a blend.";
+    constexpr const char* phaseKeyWords = "Switch the phase correction in and out, without a click and without the timing changing.";
+
     constexpr const char* bandNames[SideGainView::numBands] = { "Low", "Low-mid", "High-mid", "High" };
+
+    float valueOf (Processor& processor, const char* id)
+    {
+        return processor.getState().getRawParameterValue (id)->load();
+    }
 
     /** Which of the two splits' answers the latency mode plays: 0 the linear-phase one, 1 the tree's. */
     int splitInUse (Processor& processor)
     {
-        return juce::roundToInt (processor.getState().getRawParameterValue (params::id::latencyMode)->load()) == 1 ? 1 : 0;
+        return juce::roundToInt (valueOf (processor, params::id::latencyMode)) == 1 ? 1 : 0;
     }
 }
 
@@ -242,11 +255,13 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
       dynamicsKey (skinToUse, "ON"),
       stereoKnob (KnobSize::small, "STEREO"),
       stereoKey (skinToUse, "ON"),
+      phaseKnob (KnobSize::small, "PHASE"),
+      phaseKey (skinToUse, "ON"),
       matchEqKey (skinToUse, "MATCH"),
       matchClearKey (skinToUse, "CLEAR MATCH"),
       latencySelector (skinToUse, "Latency mode", upperCase (params::latencyChoices()),
                        { masteringWords (latencyMilliseconds (48000.0, false)),      // until the session's rate is read, in refreshTone()
-                         "Minimum phase: no delay at all, for tracking and mixing. The EQ and the band split shift phase as analogue filters would." })
+                         "Minimum phase: no delay at all, for tracking and mixing. The EQ and the band split shift phase as analogue filters would. Phase does not work here." })
 {
     setTitle ("ProRef");
     setWantsKeyboardFocus (true);
@@ -308,11 +323,11 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
     matchClearKey.onClick = [this]
     {
         processor.clearMatch();
-        refreshDynamics();
-        refreshTone();
+        refreshMatch();
     };
 
     add (analyzer, analyzerId);
+    analyzer.getCoherenceLane().setComponentID (coherenceId);
 
     //==============================================================================
     // The references.
@@ -469,6 +484,27 @@ ReferencingPanel::ReferencingPanel (Skin& skinToUse, Processor& processorToUse)
 
     add (sideView, stereoGainId);
 
+    //==============================================================================
+    // The phase repair: how readily it acts, its power, and what each band loses in mono.
+    add (phaseKnob, phaseId);
+    phaseKnob.setTitle ("Phase amount");
+    phaseAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.getState(), params::id::phaseAmount, phaseKnob);
+    phaseKnob.textFromValueFunction = [] (double value) { return percentText (value); };
+    phaseKnob.valueFromTextFunction = [] (const juce::String& text) { return percentValue (text); };
+    phaseKnob.setGestureTarget (&parameter (processor, params::id::phaseAmount), nullptr);
+    phaseKnob.setKeyboardStep (1.0);
+    phaseKnob.updateText();
+
+    add (phaseKey, phaseOnId);
+    phaseKey.setHasLamp (true);
+    phaseKey.setTitle ("Phase on");
+    phaseKey.onClick = [this] { phaseOnAttachment->setValueAsCompleteGesture (phaseKey.getToggleState() ? 0.0f : 1.0f); };
+    phaseOnAttachment = std::make_unique<juce::ParameterAttachment> (parameter (processor, params::id::phaseOn),
+                                                                     [this] (float value) { phaseKey.setToggleState (value > 0.5f, juce::dontSendNotification); });
+    phaseOnAttachment->sendInitialUpdate();
+
+    add (phaseView, phaseLossId);
+
     // A note of the dynamics from before the window was opened is not news any more. Nor is
     // what the engine last gave its bands: whether the host is calling shows with its next block.
     dynamicsNoteSerial = processor.getDynamics().getView().noteSerial;
@@ -577,6 +613,10 @@ void ReferencingPanel::resized()
     stereoKey.setKeyBounds (moduleColumn (stereoCell, stripTop, keyHeight));
     sideView.setGlassBounds (moduleColumn (stereoCell, gainViewTop, gainViewHeight));
 
+    placeModuleKnob (phaseKnob, phaseCell);
+    phaseKey.setKeyBounds (moduleColumn (phaseCell, stripTop, keyHeight));
+    phaseView.setGlassBounds (moduleColumn (phaseCell, gainViewTop, gainViewHeight));
+
     // MATCH's row: the two keys, and the read-out out to where the main column ends.
     matchEqKey.setKeyBounds ({ matchLeft, matchRowTop, matchWidth, keyHeight });
     matchClearKey.setKeyBounds ({ clearLeft, matchRowTop, clearWidth, keyHeight });
@@ -678,8 +718,9 @@ void ReferencingPanel::paint (juce::Graphics& g)
                        area.getCentreY(), juce::Justification::left,
                        matchTextIsNote ? ember::col::alert : (faint ? ember::col::screenSoft : ember::col::screenInk));
 
-        // What there is to say of the stereo match, in the colour of the caps on its bars.
-        if (const auto line = getStereoLine(); line.isNotEmpty())
+        // That MATCH has to be pressed again; else what there is to say of the stereo match, in
+        // the colour of the caps on its bars.
+        if (const auto line = getPhaseLine() + getStereoLine(); line.isNotEmpty())
             skin.drawText (g, TextRole::label, line, area.getRight() - readoutPadX, area.getCentreY(), juce::Justification::right, ember::col::alert);
     }
 
@@ -713,9 +754,9 @@ juce::Rectangle<int> ReferencingPanel::getMatchReadoutBounds()
 
 float ReferencingPanel::getMatchReadoutRoom() const
 {
-    // The whole glass after the label; less the stereo line's room while there is one.
+    // The whole glass after the label; less the room of the line at its right end while there is one.
     const auto whole = static_cast<float> (matchReadoutArea().getWidth()) - 2.0f * readoutPadX - skin.getTextWidth (TextRole::menuHeader, matchLabel) - readoutGap;
-    return getStereoLine().isEmpty() ? whole : whole - static_cast<float> (stereoLineRoom) - readoutGap;
+    return getPhaseLine().isEmpty() && getStereoLine().isEmpty() ? whole : whole - static_cast<float> (stereoLineRoom) - readoutGap;
 }
 
 juce::String ReferencingPanel::getKeyHints()
@@ -743,6 +784,11 @@ juce::String ReferencingPanel::noteText (engine::DynamicsView::Note note)
     return {};
 }
 
+juce::String ReferencingPanel::getPhaseLineText()
+{
+    return phaseChanged;
+}
+
 juce::StringArray ReferencingPanel::stereoLines()
 {
     return { stereoWords::needsTheFile, stereoWords::referenceIsMono, stereoWords::referenceOutOfPhase, stereoWords::mixIsMono,
@@ -766,18 +812,22 @@ juce::String ReferencingPanel::stereoLineText (const engine::StereoView& stereo,
     using Note = dsp::StereoNote;
     using Reason = dsp::StereoReason;
 
-    // Why there is no stereo match at all.
+    const auto& bands = stereo.bands[split == 1 ? 1 : 0];
+    const auto outOfPhase = std::any_of (bands.begin(), bands.end(), [] (const dsp::StereoBand& band) { return dsp::readsOutOfPhase (band); });
+
+    // Why there is no stereo match at all. One note is kept for both splits, and a mix is near
+    // mono by either one's word. With Phase on the two hear different mixes: what is mono once
+    // it is repaired can be upside down as it comes, which is what Low latency plays.
     switch (stereo.note)
     {
         case Note::needsTheFile:            return stereoWords::needsTheFile;
         case Note::referenceIsMono:         return stereoWords::referenceIsMono;
         case Note::referenceOutOfPhase:     return stereoWords::referenceOutOfPhase;
-        case Note::mixIsMono:               return stereoWords::mixIsMono;
+        case Note::mixIsMono:               return outOfPhase ? stereoWords::mixOutOfPhase : stereoWords::mixIsMono;
         case Note::none:                    break;
     }
 
     // What held a band: the gravest first.
-    const auto& bands = stereo.bands[split == 1 ? 1 : 0];
     const auto any = [&bands] (Reason reason)
     {
         for (const auto& band : bands)
@@ -790,9 +840,8 @@ juce::String ReferencingPanel::stereoLineText (const engine::StereoView& stereo,
     if (any (Reason::oneChannel))
         return stereoWords::oneChannel;
 
-    for (const auto& band : bands)
-        if (dsp::readsOutOfPhase (band))
-            return stereoWords::mixOutOfPhase;
+    if (outOfPhase)
+        return stereoWords::mixOutOfPhase;
 
     if (any (Reason::ceiling))
         return stereoWords::heldMonoSafe;
@@ -873,6 +922,8 @@ void ReferencingPanel::changeListenerCallback (juce::ChangeBroadcaster*)
 void ReferencingPanel::refreshSlots()
 {
     auto& references = processor.getReferences();
+    const auto before = activeSlot;
+    const auto indexBefore = activeIndex;
 
     activeIndex = references.getActive();
 
@@ -891,6 +942,10 @@ void ReferencingPanel::refreshSlots()
         if (i == activeIndex)
             activeSlot = slot;
     }
+
+    // What the coherence lane keeps of a reference that is stopped is of the region that played.
+    if (activeIndex != indexBefore || activeSlot.file != before.file || ! reference::sameRegion (activeSlot.region, before.region))
+        processor.getAnalysis().forgetReferenceCoherence();
 
     const auto ready = activeSlot.status == Status::ready;
     const auto hasProfile = activeSlot.status != Status::empty && activeSlot.profile.valid;
@@ -973,7 +1028,13 @@ void ReferencingPanel::pressMatch()
     }
 
     // The EQ is made by now. The dynamics follow in a moment, or have already said why not.
+    refreshMatch();
+}
+
+void ReferencingPanel::refreshMatch()
+{
     refreshDynamics();
+    refreshPhase();
     refreshTone();
 }
 
@@ -1076,6 +1137,40 @@ void ReferencingPanel::refreshDynamics()
         sideView.setGains (sideGains);
         sideView.setHeld (atWork ? stereoHeld : std::array<bool, SideGainView::numBands> {});
     }
+}
+
+void ReferencingPanel::refreshPhase()
+{
+    const auto lowLatency = splitInUse (processor) == 1;
+    const auto on = valueOf (processor, params::id::phaseOn) > 0.5f;
+
+    // Whether the match is for the setting as it is, which goes by parameters as well: looked up
+    // at every look.
+    const auto stale = phaseLineShows (processor.getDynamics().getView(), lowLatency, valueOf (processor, params::id::dynamicsOn) > 0.5f,
+                                       valueOf (processor, params::id::stereoOn) > 0.5f, on, valueOf (processor, params::id::phaseAmount));
+
+    if (stale != phaseLine)
+    {
+        phaseLine = stale;
+        repaint (matchReadoutArea());
+    }
+
+    // Low latency has no repair: the cell is dimmed and says why. It works all the same, for the
+    // day the mode is Mastering again.
+    if (const auto mode = lowLatency ? 1 : 0; mode != phaseMode)
+    {
+        phaseMode = mode;
+        phaseKnob.setAlpha (lowLatency ? dimmedKnobAlpha : 1.0f);
+        phaseKey.setDimmed (lowLatency);
+        phaseKnob.setTooltip (lowLatency ? PhaseView::lowLatencyReason() : juce::String (phaseKnobWords));
+        phaseKnob.setHelpText (phaseKnob.getTooltip());
+        phaseKey.setTooltip (lowLatency ? PhaseView::lowLatencyReason() : juce::String (phaseKeyWords));
+        phaseKey.setHelpText (phaseKey.getTooltip());
+    }
+
+    // What each band loses, for as long as the host is calling: dark with the gain bars beside it.
+    const auto heard = hostCalling ? processor.getAnalysis().getMeters() : engine::MeterSnapshot {};
+    phaseView.update (heard.arriving, heard.afterPhase, lowLatency, on);
 }
 
 void ReferencingPanel::showSmoothing (int choice)
@@ -1202,8 +1297,7 @@ void ReferencingPanel::refreshNow()
     playKey.setTooltip (playing ? "Pause the reference." : "Let the reference play.");
 
     refreshLevelReadout();
-    refreshDynamics();
-    refreshTone();
+    refreshMatch();
 }
 
 //==============================================================================

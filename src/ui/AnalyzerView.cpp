@@ -1,6 +1,9 @@
 #include "AnalyzerView.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 
 namespace proref::ui
 {
@@ -10,8 +13,15 @@ namespace
     constexpr float gridStepDb = 12.0f;
     constexpr float rangeStepDb = 6.0f;
 
+    // The coherence lane, between the plot and the numbers of the frequency axis they share.
+    constexpr int laneHeight = 28, laneGap = 6;
+
     // The plot inside the glass.
-    constexpr float marginLeft = 38.0f, marginTop = 28.0f, marginRight = 14.0f, marginBottom = 22.0f;
+    constexpr float axisHeight = 22.0f;
+    constexpr float marginLeft = 38.0f, marginTop = 28.0f, marginRight = 14.0f, marginBottom = axisHeight + static_cast<float> (laneHeight + laneGap);
+
+    // A line of the lane fades in this many steps.
+    constexpr int laneShades = 8;
 
     struct FrequencyMark
     {
@@ -170,11 +180,35 @@ private:
     bool focusFromKeyboard = false;
 };
 
+//==============================================================================
+/** What the coherence lane says of itself. It draws nothing: the lane is part of the screen. */
+class AnalyzerView::Lane final : public juce::Component,
+                                 public juce::SettableTooltipClient
+{
+public:
+    explicit Lane (AnalyzerView& ownerToUse)
+        : owner (ownerToUse)
+    {
+        setTitle ("Coherence");
+        setTooltip ("How left and right agree, frequency by frequency. At the top they are the same, on the middle line they have nothing in common, "
+                    "at the bottom one is the other upside down. The further a sound lies under the line, the more of it is lost in mono. "
+                    "White is your mix, after Phase; orange is the reference. Quiet sounds fade.");
+        setDescription (getTooltip());
+    }
+
+    // The hairline of the plot runs through the lane as well.
+    void mouseMove (const juce::MouseEvent& event) override     { owner.mouseMove (event.getEventRelativeTo (&owner)); }
+    void mouseExit (const juce::MouseEvent& event) override     { owner.mouseExit (event.getEventRelativeTo (&owner)); }
+
+private:
+    AnalyzerView& owner;
+};
+
 AnalyzerView::AnalyzerView (Skin& skinToUse)
     : skin (skinToUse)
 {
     setTitle ("Analyzer");
-    setDescription ("The spectrum of your mix and of the reference, and the gap between them.");
+    setDescription ("The spectrum of your mix and of the reference, the gap between them, and how left and right agree.");
     setOpaque (false);
 
     mineLive.fill (dsp::LiveTrace::floorDb);
@@ -184,6 +218,9 @@ AnalyzerView::AnalyzerView (Skin& skinToUse)
     highHandle = std::make_unique<Handle> (*this, false);
     addChildComponent (*lowHandle);
     addChildComponent (*highHandle);
+
+    lane = std::make_unique<Lane> (*this);
+    addAndMakeVisible (*lane);
 }
 
 AnalyzerView::~AnalyzerView() = default;
@@ -193,8 +230,14 @@ juce::Component& AnalyzerView::getRegionHandle (bool lowEnd)
     return lowEnd ? *lowHandle : *highHandle;
 }
 
+juce::Component& AnalyzerView::getCoherenceLane()
+{
+    return *lane;
+}
+
 void AnalyzerView::resized()
 {
+    lane->setBounds (laneArea());
     layOutHandles();
 }
 
@@ -295,8 +338,12 @@ void AnalyzerView::update (const engine::SpectrumSnapshot& snapshot)
     // Nothing new (nothing is playing): nothing to work out or to draw again.
     if (snapshot.mineLive == mineLive && snapshot.referenceLive == referenceLive && snapshot.referencePlaying == referencePlaying
         && snapshot.mineLongTerm == mineLongTerm && std::abs (snapshot.mineSeconds - mineSeconds) < 1.0e-9
-        && snapshot.inputLongTerm == inputLongTerm)
+        && snapshot.inputLongTerm == inputLongTerm
+        && snapshot.mineCoherence == mineCoherence && snapshot.referenceCoherence == referenceCoherence)
         return;
+
+    mineCoherence = snapshot.mineCoherence;
+    referenceCoherence = snapshot.referenceCoherence;
 
     inputLongTerm = snapshot.inputLongTerm;
     inputKnown = snapshot.inputSeconds >= secondsBeforeCurve && dsp::weightedPower (snapshot.inputLongTerm) > 0.0;
@@ -382,6 +429,33 @@ juce::Rectangle<float> AnalyzerView::plotArea() const noexcept
                .withTrimmedLeft (marginLeft).withTrimmedTop (marginTop).withTrimmedRight (marginRight).withTrimmedBottom (marginBottom);
 }
 
+juce::Rectangle<int> AnalyzerView::laneArea() const noexcept
+{
+    const auto plot = plotArea().getSmallestIntegerContainer();
+    return { plot.getX(), plot.getBottom() + laneGap, plot.getWidth(), laneHeight };
+}
+
+float AnalyzerView::yOfCoherence (float agreement) const noexcept
+{
+    // The middle line is the lane's one whole row of pixels under its middle; a line at either end
+    // stays inside.
+    const auto area = laneArea();
+    return static_cast<float> (area.getCentreY()) + 0.5f - agreement * (0.5f * static_cast<float> (laneHeight) - 2.0f);
+}
+
+bool AnalyzerView::getCoherenceAt (double frequency, bool ofReference, float& agreement, float& weight) const noexcept
+{
+    const auto& reading = ofReference ? referenceCoherence : mineCoherence;
+
+    if (! reading.valid || (ofReference && ! referenceKnown))
+        return false;
+
+    const auto index = static_cast<size_t> (juce::jlimit (0, dsp::gridPoints - 1, juce::roundToInt (dsp::gridPosition (frequency))));
+    agreement = reading.agreement[index];
+    weight = reading.weight[index];
+    return weight > 0.0f;
+}
+
 float AnalyzerView::xOf (double frequency) const noexcept
 {
     const auto plot = plotArea();
@@ -415,9 +489,10 @@ void AnalyzerView::paint (juce::Graphics& g)
 
             g.setColour (juce::Colours::white.withAlpha (mark.label != nullptr ? 0.075f : 0.03f));
             g.fillRect (x, plot.getY(), 1.0f, plot.getHeight());
+            g.fillRect (x, static_cast<float> (laneArea().getY()), 1.0f, static_cast<float> (laneHeight));
 
             if (mark.label != nullptr)
-                skin.drawText (g, TextRole::tick, mark.label, x, plot.getBottom() + 11.0f,
+                skin.drawText (g, TextRole::tick, mark.label, x, static_cast<float> (laneArea().getBottom()) + 11.0f,
                                juce::Justification::horizontallyCentred, ember::col::screenFaint);
         }
 
@@ -661,8 +736,11 @@ void AnalyzerView::paint (juce::Graphics& g)
             }
         }
 
+        paintCoherence (g);
+
         //==============================================================================
-        // Under the pointer: the frequency, the gap there and what the EQ does there.
+        // Under the pointer: the frequency, the gap there, what the EQ does there and how left and
+        // right of my mix agree there.
         const auto headY = glass.getY() + 15.0f;
         auto headRight = plot.getRight();
 
@@ -670,13 +748,16 @@ void AnalyzerView::paint (juce::Graphics& g)
         {
             const auto frequency = frequencyOfX (hoverX);
             auto text = formatFrequency (frequency);
-            float gap = 0.0f, eq = 0.0f;
+            float gap = 0.0f, eq = 0.0f, agreement = 0.0f, weight = 0.0f;
 
             if (getGapAt (frequency, gap))
                 text << "   GAP " << formatSigned (gap) << " dB";
 
             if (getEqAt (frequency, eq))
                 text << "   EQ " << formatSigned (eq) << " dB";
+
+            if (getCoherenceAt (frequency, false, agreement, weight))
+                text << "   L/R " << formatSigned (agreement, 2);
 
             skin.drawText (g, TextRole::value, text, plot.getRight(), headY, juce::Justification::right, ember::col::screenInk);
             headRight -= skin.getTextWidth (TextRole::value, text) + 16.0f;
@@ -732,6 +813,108 @@ void AnalyzerView::paint (juce::Graphics& g)
     }
 
     frame.paintOver (g, getLocalBounds());
+}
+
+void AnalyzerView::paintCoherence (juce::Graphics& g)
+{
+    const auto area = laneArea();
+    const auto whole = area.toFloat();
+    const auto zeroRow = area.getCentreY();
+    const auto zero = yOfCoherence (0.0f);
+
+    // Under nought the two channels work against each other: that half is tinted, as the
+    // CORRELATION bars' is.
+    g.setColour (juce::Colours::white.withAlpha (0.025f));
+    g.fillRect (whole);
+    g.setColour (ember::col::alert.withAlpha (0.07f));
+    g.fillRect (area.withTop (zeroRow + 1));
+    g.setColour (ember::col::screenFaint.withAlpha (0.6f));
+    g.fillRect (area.getX(), zeroRow, area.getWidth(), 1);
+
+    skin.drawText (g, TextRole::tick, "+1", whole.getX() - 8.0f, whole.getY() + 6.0f, juce::Justification::right, ember::col::screenFaint);
+    skin.drawText (g, TextRole::tick, ember::withMinus ("-1"), whole.getX() - 8.0f, whole.getBottom() - 5.0f, juce::Justification::right, ember::col::screenFaint);
+
+    juce::Graphics::ScopedSaveState state (g);
+    g.reduceClipRegion (area);
+
+    const auto xOfPoint = [&whole] (size_t i) { return whole.getX() + whole.getWidth() * static_cast<float> (i) / static_cast<float> (dsp::gridPoints - 1); };
+
+    // A piece of line between two points is as strong as the weaker of the two: the pieces are
+    // sorted into a few strengths, and each strength is drawn at one go.
+    using Shades = std::array<juce::Path, static_cast<size_t> (laneShades)>;
+    const auto shadeOf = [] (const dsp::CoherenceReading& reading, size_t i)
+    {
+        return static_cast<int> (std::ceil (std::min (reading.weight[i], reading.weight[i + 1]) * static_cast<float> (laneShades))) - 1;
+    };
+
+    const auto drawLine = [&] (const dsp::CoherenceReading& reading, juce::Colour colour, float thickness)
+    {
+        Shades shades;
+
+        for (size_t i = 0; i + 1 < reading.agreement.size(); ++i)
+        {
+            if (const auto shade = shadeOf (reading, i); shade >= 0)
+            {
+                auto& path = shades[static_cast<size_t> (shade)];
+                path.startNewSubPath (xOfPoint (i), yOfCoherence (reading.agreement[i]));
+                path.lineTo (xOfPoint (i + 1), yOfCoherence (reading.agreement[i + 1]));
+            }
+        }
+
+        for (size_t n = 0; n < shades.size(); ++n)
+        {
+            g.setColour (colour.withMultipliedAlpha (static_cast<float> (n + 1) / static_cast<float> (laneShades)));
+            g.strokePath (shades[n], juce::PathStrokeType (thickness, juce::PathStrokeType::mitered, juce::PathStrokeType::butt));
+        }
+    };
+
+    if (referenceKnown && referenceCoherence.valid)
+        drawLine (referenceCoherence, referenceColour.withAlpha (referencePlaying ? 1.0f : 0.45f), 1.3f);
+
+    // (Without a reading every point weighs nothing, and nothing of mine is drawn.)
+    Shades under;
+
+    for (size_t i = 0; i + 1 < mineCoherence.agreement.size(); ++i)
+    {
+        const auto a = std::min (0.0f, mineCoherence.agreement[i]), b = std::min (0.0f, mineCoherence.agreement[i + 1]);
+        const auto shade = shadeOf (mineCoherence, i);
+
+        if (shade < 0 || (a >= 0.0f && b >= 0.0f))
+            continue;
+
+        auto& path = under[static_cast<size_t> (shade)];
+        path.startNewSubPath (xOfPoint (i), zero);
+        path.lineTo (xOfPoint (i), yOfCoherence (a));
+        path.lineTo (xOfPoint (i + 1), yOfCoherence (b));
+        path.lineTo (xOfPoint (i + 1), zero);
+        path.closeSubPath();
+    }
+
+    for (size_t n = 0; n < under.size(); ++n)
+    {
+        g.setColour (ember::col::alert.withAlpha (0.55f * static_cast<float> (n + 1) / static_cast<float> (laneShades)));
+        g.fillPath (under[n]);
+    }
+
+    drawLine (mineCoherence, mineColour, 1.5f);
+
+    // Its name, over the highs, which are seldom out of phase, and on a patch of the glass so that
+    // it reads when they are: a mix with one channel upside down fills the strip from end to end.
+    {
+        const juce::String name ("COHERENCE");
+        const auto width = skin.getTextWidth (TextRole::tick, name);
+        const auto y = whole.getBottom() - 7.0f;
+
+        g.setColour (juce::Colours::black.withAlpha (0.7f));
+        g.fillRoundedRectangle (whole.getRight() - 9.0f - width, y - 6.0f, width + 8.0f, 12.0f, 3.0f);
+        skin.drawText (g, TextRole::tick, name, whole.getRight() - 5.0f, y, juce::Justification::right, ember::col::screenFaint);
+    }
+
+    if (hoverX >= whole.getX() && hoverX <= whole.getRight())
+    {
+        g.setColour (ember::col::screenInk.withAlpha (0.28f));
+        g.fillRect (std::round (hoverX), whole.getY(), 1.0f, whole.getHeight());
+    }
 }
 
 void AnalyzerView::mouseMove (const juce::MouseEvent& event)
