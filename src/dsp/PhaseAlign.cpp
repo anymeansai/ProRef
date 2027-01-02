@@ -38,6 +38,23 @@ namespace
     constexpr double firstOctaveHz = 31.25;
     constexpr double highestHz = 20000.0;
 
+    // The low end is turned as one up to here. Its turn passes into that of the next range in one of
+    // nine places, a bin apart, in the octave above: where the mono sum gains most, by the channels'
+    // shared sound of the last two seconds. It moves for this part of all that is there.
+    constexpr double lowEndHz = 120.0;
+    constexpr int numPlaces = 9;
+    constexpr float betterPlace = 0.005f;
+
+    // It passes over this many bins to either side. Measured: at half a bin a bass's harmonic that
+    // lies there loses 0.6 to 2.2 dB, with this 0.2 to 1.2 dB. The next border, near 250 Hz, is
+    // wider: as a step it took up to 2.2 dB from a third of an octave there, so 0.7 dB. Between the
+    // ranges over it it is a step: wider, it takes from the tones that lie on it.
+    constexpr float lowEndHalf = 2.0f, nextHalf = 4.0f, rangeHalf = 0.5f;
+    constexpr int borderBins = numPlaces + 2;   // that a place can touch
+    constexpr float borderStep = 0.25f;         // bins a hop
+
+    inline float easing (float x) noexcept      { return x <= 0.0f ? 0.0f : (x >= 1.0f ? 1.0f : x * x * (3.0f - 2.0f * x)); }
+
     // How far a border between two ranges may be laid from its octave: a tenth of its bin, one to
     // four bins. Four is a Hann main lobe and its first side lobes. Measured: at a quarter the drum
     // hits over an inverted bass lose 1.3 dB of their peak, at a tenth 0.7 dB.
@@ -61,6 +78,9 @@ namespace
     // this, 0.45 dB.
     constexpr float slew = 5.0f * pi / 180.0f;
 
+    // Further than this beyond its turn, the low end's angle is on the way round, not back.
+    constexpr float farBeyond = 20.0f * pi / 180.0f;
+
     // A gate opens again by this much a hop: over the frames that wait. Reasoned.
     constexpr float gateStep = 1.0f / static_cast<float> (slots);
 
@@ -70,6 +90,8 @@ namespace
 
     // Not "== 0.0f": the compilers' warning about comparing floats is right nearly always.
     inline bool isZero (float x) noexcept       { return ! (x < 0.0f || x > 0.0f); }
+
+    inline float wrapped (float x) noexcept     { return x > pi ? x - 2.0f * pi : (x < -pi ? x + 2.0f * pi : x); }
 
     int nextPowerOfTwo (int n) noexcept
     {
@@ -125,7 +147,7 @@ void PhaseAlign::prepare (double sampleRate, int /*maxBlock*/)
     for (auto& r : imaginary)
         r.assign (static_cast<size_t> (slots) * n, 0.0f);
 
-    for (auto* v : { &turnRight, &appliedRight, &correctionReal, &correctionImaginary, &usual, &lean })
+    for (auto* v : { &appliedRight, &correctionReal, &correctionImaginary, &usual, &lean })
         v->assign (n, 0.0f);
 
     const auto binHz = rate / size;
@@ -138,11 +160,16 @@ void PhaseAlign::prepare (double sampleRate, int /*maxBlock*/)
         octave[static_cast<size_t> (b)] = std::min (high + 1, static_cast<int> (std::ceil (firstOctaveHz * std::pow (2.0, b) / binHz)));
 
     octave[static_cast<size_t> (numRanges)] = high + 1;
+    lowEnd = static_cast<int> (lowEndHz / binHz);
 
     const auto blend = [this] (double seconds) { return static_cast<float> (1.0 - std::exp (-static_cast<double> (hop) / (seconds * rate))); };
     usualBlend = blend (usualSeconds);
     leanBlend = blend (leanSeconds);
     judge.prepare (rate / hop);
+
+    // A sine of level 1 in both channels is 1 to the judge, whatever the frame's length: Hann's
+    // squares add up to three eighths of it.
+    powerScale = 2.0 / (0.375 * static_cast<double> (size) * static_cast<double> (size));
 
     for (int s = 0; s < numStages; ++s)
         stageAt[static_cast<size_t> (s)] = s * hop / 16;
@@ -153,15 +180,27 @@ void PhaseAlign::prepare (double sampleRate, int /*maxBlock*/)
 // Everything that has been learned, and every turn: as after prepare(), but for the delay line.
 void PhaseAlign::forget() noexcept
 {
-    for (auto* v : { &turnRight, &appliedRight, &usual, &lean })
+    for (auto* v : { &appliedRight, &usual, &lean })
         std::fill (v->begin(), v->end(), 0.0f);
 
     for (auto& g : gates)
         g.fill (1.0f);
 
     held.fill (1.0f);
+    turned.fill (0.0f);
     readings.fill (PhaseReading());
+    lowReading = {};
     firstBin = octave;
+    lowWasOn = false;
+    place = 0;
+    tried = 0;
+    placeAll = 0.0f;
+    placeReal.fill (0.0f);
+    placeImaginary.fill (0.0f);
+
+    for (int p = 0; p < rest; ++p)
+        borders[static_cast<size_t> (p)] = borderOf (p);
+
     judge.reset();
 
     for (auto& r : real)
@@ -191,6 +230,14 @@ void PhaseAlign::reset() noexcept
     running = false;
     outputLive = false;
 }
+
+void PhaseAlign::recall (const PhaseMemory& m) noexcept
+{
+    reset();
+    judge.recall (m);
+}
+
+void PhaseAlign::forgetAll() noexcept       { recall ({}); }
 
 void PhaseAlign::setOn (bool shouldBeOn) noexcept       { wantOn = shouldBeOn; }
 void PhaseAlign::setAmount (float zeroToOne) noexcept   { amount = std::isfinite (zeroToOne) ? std::min (1.0f, std::max (0.0f, zeroToOne)) : 0.0f; }
@@ -408,53 +455,64 @@ void PhaseAlign::measure() noexcept
     for (int b = 0; b < numRanges - 1; ++b)
         layBorder (b);
 
+    layLowEnd();
+
     const auto slot = static_cast<size_t> (hopIndex % slots) * static_cast<size_t> (bins);
     const auto* lr = real[0].data() + slot;
     const auto* li = imaginary[0].data() + slot;
     const auto* rr = real[1].data() + slot;
     const auto* ri = imaginary[1].data() + slot;
 
-    for (size_t b = 0; b < numRanges; ++b)
+    const auto readingOf = [&] (int first, int end)
     {
         float power = 0.0f, along = 0.0f, across = 0.0f;
 
-        for (int k = firstBin[b]; k < firstBin[b + 1]; ++k)
+        for (int k = first; k < end; ++k)
         {
             power += lr[k] * lr[k] + li[k] * li[k] + rr[k] * rr[k] + ri[k] * ri[k];
             along += lr[k] * rr[k] + li[k] * ri[k];
             across += li[k] * rr[k] - lr[k] * ri[k];
         }
 
-        auto& r = readings[b];
-        r.power = static_cast<double> (power);
-        r.real = static_cast<double> (along);
-        r.imaginary = static_cast<double> (across);
-    }
+        return PhaseReading { powerScale * static_cast<double> (power), powerScale * static_cast<double> (along), powerScale * static_cast<double> (across) };
+    };
+
+    for (size_t b = 0; b < numRanges; ++b)
+        readings[b] = readingOf (firstBin[b], firstBin[b + 1]);
+
+    lowReading = readingOf (low, lowEnd + 1);
 }
 
 void PhaseAlign::decide() noexcept
 {
-    judge.hop (readings, wantOn ? amount : 0.0f);
+    judge.hop (readings, lowReading, wantOn ? amount : 0.0f);
 
     auto& newest = gates[static_cast<size_t> (hopIndex % slots)];
+    newest[0] = judge.lowGate();
 
-    for (int b = 0; b < numRanges; ++b)
-        newest[static_cast<size_t> (b)] = judge.gate (b);
+    for (int p = 1; p < rest; ++p)
+        newest[static_cast<size_t> (p)] = judge.gate (rangeOf (p));
 
     newest[static_cast<size_t> (rest)] = 1.0f;
     shown.whole = judge.whole();
 }
 
-// Moves every bin's turn towards what was decided, and gates it for the frame that has waited.
+// Where a part's turn passes into that of the next.
+float PhaseAlign::borderOf (int part) const noexcept
+{
+    return part == 0 ? static_cast<float> (lowEnd + place) + 0.5f : static_cast<float> (firstBin[static_cast<size_t> (rangeOf (part) + 1)]) - 0.5f;
+}
+
+// Moves every part's turn towards what was decided, and gates it for the frame that has waited.
 void PhaseAlign::turn() noexcept
 {
     const auto oldest = (hopIndex + 1) % slots;     // the slot of the frame that is turned now
-    bool any = false;
+    std::array<float, numParts> given;
+    anyTurn = false;
 
-    for (int b = 0; b <= numRanges; ++b)
+    for (int p = 0; p < numParts; ++p)
     {
-        const auto i = static_cast<size_t> (b);
-        const auto isRest = b == rest;
+        const auto i = static_cast<size_t> (p);
 
         // The gates of the frames behind it close ahead of a hit, a step a frame.
         auto open = 1.0f;
@@ -464,37 +522,124 @@ void PhaseAlign::turn() noexcept
 
         held[i] = std::min (open, held[i] + gateStep);
 
-        const auto side = (isRest ? judge.side() : judge.side (b)) < 0.0 ? -1.0f : 1.0f;
-        const auto wanted = (isRest ? judge.whole() : judge.turned (b)) ? pi : 0.0f;
-        const auto first = isRest ? high + 1 : firstBin[i];
-        const auto end = isRest ? high + 2 : firstBin[i + 1];
+        const auto isLow = p == 0, isRest = p == rest;
+        const auto side = (isLow && ! judge.whole() ? judge.lowRecently() : (isRest || isLow ? judge.side() : judge.side (rangeOf (p)))) < 0.0 ? -pi : pi;
+        const auto on = isLow ? judge.lowTurned() : (isRest ? judge.whole() : judge.turned (rangeOf (p)));
+        const auto now = isLow ? judge.lowAtOnce() : (isRest ? judge.atOnce() : judge.atOnce (rangeOf (p)));
+        const auto wanted = ! on ? 0.0f : (isLow && ! judge.whole() ? static_cast<float> (judge.lowAngle()) : side);
+        auto& t = turned[i];
 
-        for (int k = first; k < end; ++k)
+        // Behind a shut gate a turn is not heard: one that is let go there is gone at once. So is
+        // one that ends, or begins, with the music.
+        if (now || (! on && isZero (held[i])))
+            t = wanted;
+
+        // Half a turn is the same both ways round: the way back is free to choose again.
+        const auto letGo = isLow && lowWasOn && ! on;
+
+        if (std::abs (t) >= pi && (! isLow || letGo))
+            t = side;
+        else if (letGo)
         {
-            auto& t = turnRight[static_cast<size_t> (k)];
+            // A low end whose angle has gone on beyond its turn goes back that way, further round.
+            const auto beyond = wrapped (static_cast<float> (judge.lowRecently()) - t);
 
-            // Behind a shut gate a turn is not heard: one that is let go there is gone at once.
-            if (wanted < pi && isZero (held[i]))
-                t = 0.0f;
+            if (beyond * t > 0.0f && std::abs (beyond) > farBeyond)
+                t += t > 0.0f ? -2.0f * pi : 2.0f * pi;
+        }
 
-            // Half a turn is the same both ways round: the way back is free to choose again.
-            if (std::abs (t) >= pi && wanted < pi)
-                t = side * pi;
+        if (isLow)
+            lowWasOn = on;
 
-            const auto way = isZero (t) ? side : (t > 0.0f ? 1.0f : -1.0f);
-            t += std::min (slew, std::max (-slew, way * wanted - t));
-            appliedRight[static_cast<size_t> (k)] = t * held[i];
-            any = any || ! isZero (t);
+        const auto way = on ? wrapped (wanted - t) : -t;
+        t = std::abs (way) <= slew ? wanted : t + (way < 0.0f ? -slew : slew);
+
+        if (on)
+            t = wrapped (t);
+        given[i] = t * held[i];
+        anyTurn = anyTurn || ! isZero (t);
+    }
+
+    // DC and all above 20 kHz are the rest's; at each border between two parts the angle passes from
+    // the one to the other, the shorter way round.
+    auto* a = appliedRight.data();
+    a[0] = std::abs (given[0]) > 0.5f * pi ? pi : 0.0f;
+    std::fill (a + high + 1, a + bins, given[static_cast<size_t> (rest)]);
+    auto k = low;
+
+    for (int p = 0; p < rest; ++p)
+    {
+        const auto i = static_cast<size_t> (p);
+        const auto from = given[i];
+
+        if (p == rest - 1)
+        {
+            std::fill (a + std::min (k, high + 1), a + high + 1, from);
+            break;
+        }
+
+        borders[i] += std::min (borderStep, std::max (-borderStep, borderOf (p) - borders[i]));
+        const auto half = p == 0 ? lowEndHalf : (p == 1 ? nextHalf : rangeHalf);
+        const auto start = borders[i] - half;
+        const auto first = std::max (k, static_cast<int> (std::ceil (start)));
+        const auto end = std::max (first, static_cast<int> (std::ceil (start + 2.0f * half)));
+        const auto step = wrapped (given[i + 1] - from);
+
+        std::fill (a + k, a + first, from);
+
+        for (k = first; k < end; ++k)
+            a[k] = from + step * easing ((static_cast<float> (k) - start) / (2.0f * half));
+    }
+}
+
+// How much the mono sum gains over the low end when its turn passes into the next range's there.
+float PhaseAlign::gainOfPlace (int step) const noexcept
+{
+    const auto from = judge.lowTurned() ? static_cast<float> (judge.lowAngle()) : 0.0f;
+    const auto way = wrapped ((judge.turned (PhaseJudge::numLow) ? pi : 0.0f) - from);
+    const auto start = static_cast<float> (step) + 0.5f - lowEndHalf;
+    float sum = 0.0f;
+
+    for (int i = 0; i < borderBins; ++i)
+    {
+        const auto angle = from + way * easing ((static_cast<float> (i + 1) - start) / (2.0f * lowEndHalf));
+        sum += placeReal[static_cast<size_t> (i)] * std::cos (angle) + placeImaginary[static_cast<size_t> (i)] * std::sin (angle);
+    }
+
+    return sum;
+}
+
+// One place a hop is tried against the one it is at.
+void PhaseAlign::layLowEnd() noexcept
+{
+    const auto slot = static_cast<size_t> (hopIndex % slots) * static_cast<size_t> (bins);
+    float power = 0.0f;
+    std::array<float, borderBins> along {}, across {};
+
+    for (int i = 0; i < borderBins; ++i)
+    {
+        const auto k = slot + static_cast<size_t> (lowEnd + 1 + i);
+        const auto lr = real[0][k], li = imaginary[0][k], rr = real[1][k], ri = imaginary[1][k];
+        along[static_cast<size_t> (i)] = lr * rr + li * ri;
+        across[static_cast<size_t> (i)] = li * rr - lr * ri;
+        power += lr * lr + li * li + rr * rr + ri * ri;
+    }
+
+    if (power > 0.0f && ! judge.lowStruck() && ! judge.lowWaits() && ! judge.struck (PhaseJudge::numLow))
+    {
+        placeAll += leanBlend * (1.0f - placeAll);
+
+        for (size_t i = 0; i < placeReal.size(); ++i)
+        {
+            placeReal[i] += leanBlend * (along[i] / power - placeReal[i]);
+            placeImaginary[i] += leanBlend * (across[i] / power - placeImaginary[i]);
         }
     }
 
-    // The rest are the same at every moment: DC and all above 20 kHz.
-    const auto one = static_cast<size_t> (high + 1);
-    std::fill (turnRight.begin() + high + 1, turnRight.end(), turnRight[one]);
-    std::fill (appliedRight.begin() + high + 1, appliedRight.end(), appliedRight[one]);
-    turnRight[0] = turnRight[one];
-    appliedRight[0] = appliedRight[one];
-    anyTurn = any;
+    tried = (tried + 1) % numPlaces;
+
+    if (! judge.whole() && (judge.lowTurned() || judge.turned (PhaseJudge::numLow)) && gainOfPlace (tried) > gainOfPlace (place) + betterPlace * placeAll)
+        place = tried;
 }
 
 // What the turn adds to the frame that has waited: X (e^(j angle) - 1), for the right channel.
@@ -528,7 +673,7 @@ void PhaseAlign::correction() noexcept
 
         if (angle < lastAngle || angle > lastAngle)
         {
-            const auto flip = std::abs (angle) >= pi;       // exactly the other polarity: no turn goes further
+            const auto flip = isZero (std::abs (angle) - pi);       // exactly the other polarity
             c = flip ? -1.0f : std::cos (angle);
             s = flip ? 0.0f : std::sin (angle);
             lastAngle = angle;

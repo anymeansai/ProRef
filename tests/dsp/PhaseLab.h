@@ -1124,6 +1124,46 @@ inline int lastDifference (const std::vector<float>& a, const std::vector<float>
     return -1;
 }
 
+/** Left plus `right` times right. */
+inline std::vector<float> monoOf (const Stereo& s, double right = 1.0)
+{
+    auto mono = s.left;
+
+    for (size_t i = 0; i < mono.size(); ++i)
+        mono[i] += static_cast<float> (right) * s.right[i];
+
+    return mono;
+}
+
+/** v without what lies on the other side of `hz`, by a filter with no delay: 48 dB down an octave away. */
+inline std::vector<float> passed (const std::vector<float>& v, double rate, double hz, bool high)
+{
+    int n = 1024;
+
+    while (n < static_cast<int> (v.size()))
+        n *= 2;
+
+    proref::dsp::RealFft fft (n);
+    std::vector<float> x (static_cast<size_t> (n), 0.0f), re (static_cast<size_t> (n / 2 + 1)), im (re.size());
+    std::copy (v.begin(), v.end(), x.begin());
+    fft.forward (x.data(), re.data(), im.data());
+
+    for (size_t k = 0; k < re.size(); ++k)
+    {
+        const auto under = 1.0 / (1.0 + std::pow (static_cast<double> (k) * rate / n / hz, 8.0));
+        const auto gain = static_cast<float> (high ? 1.0 - under : under);
+        re[k] *= gain;
+        im[k] *= gain;
+    }
+
+    fft.inverse (re.data(), im.data(), x.data());
+    x.resize (v.size());
+    return x;
+}
+
+inline std::vector<float> lowPassed (const std::vector<float>& v, double rate, double hz)     { return passed (v, rate, hz, false); }
+inline std::vector<float> highPassed (const std::vector<float>& v, double rate, double hz)    { return passed (v, rate, hz, true); }
+
 /** Mono loss under 120 Hz, to 800 Hz, to 5 kHz, over, and of everything: 10 log10 (mid / (mid + side)).
     0 for a band that is the same in both channels; -3.01 for two unrelated channels.
 */
